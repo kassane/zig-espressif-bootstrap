@@ -99,6 +99,8 @@
 #define zig_x86
 #elif defined(__xtensa__)
 #define zig_xtensa
+#elif defined (__z80)
+#define zig_z80
 #elif defined (__ez80)
 #define zig_ez80
 #define zig_z80
@@ -261,6 +263,12 @@
 #define zig_no_builtin
 #endif
 
+#if zig_has_attribute(patchable_function_entry)
+#define zig_patchable_function_entry(count) __attribute__((patchable_function_entry(count)))
+#else
+#define zig_patchable_function_entry(count) zig_patchable_function_entry_unavailable
+#endif
+
 #if zig_has_attribute(aligned) || defined(zig_tinyc)
 #define zig_under_align(alignment) __attribute__((aligned(alignment)))
 #elif defined(zig_msvc)
@@ -404,6 +412,12 @@
 
 #if defined(zig_gnuc) || defined(zig_tinyc) || defined(zig_slimcc)
 #define zig_gnuc_asm
+#endif
+
+#if defined(zig_gcc) && defined(zig_arm)
+#define zig_arm_syntax_unified "\t.syntax unified\n"
+#else
+#define zig_arm_syntax_unified ""
 #endif
 
 #if zig_has_builtin(trap)
@@ -2153,7 +2167,7 @@ static inline zig_u128 zig_u128_intCast_i8(int8_t arg) {
     return zig_make_u128(UINT8_C(0), (uint8_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_i8(int8_t arg) {
-    return zig_make_i128(zig_shr_i64(arg, 63), (uint8_t)arg);
+    return zig_make_i128(zig_shr_i64(arg, 63), (uint64_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_u8(uint8_t arg) {
     return zig_make_i128(INT8_C(0), arg);
@@ -2166,7 +2180,7 @@ static inline zig_u128 zig_u128_intCast_i16(int16_t arg) {
     return zig_make_u128(UINT16_C(0), (uint16_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_i16(int16_t arg) {
-    return zig_make_i128(zig_shr_i64(arg, 63), (uint16_t)arg);
+    return zig_make_i128(zig_shr_i64(arg, 63), (uint64_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_u16(uint16_t arg) {
     return zig_make_i128(INT16_C(0), arg);
@@ -2179,7 +2193,7 @@ static inline zig_u128 zig_u128_intCast_i32(int32_t arg) {
     return zig_make_u128(UINT32_C(0), (uint32_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_i32(int32_t arg) {
-    return zig_make_i128(zig_shr_i64(arg, 63), (uint32_t)arg);
+    return zig_make_i128(zig_shr_i64(arg, 63), (uint64_t)arg);
 }
 static inline zig_i128 zig_i128_intCast_u32(uint32_t arg) {
     return zig_make_i128(INT32_C(0), arg);
@@ -5874,26 +5888,11 @@ typedef __float128 zig_f128;
 #define zig_make_special_f128(sign, name, arg, repr) sign __builtin_##name##f128(arg)
 #else
 #undef zig_has_f128
-#if defined(zig_x86_64) && defined(ZIG_TARGET_ABI_MSVC)
-#if defined(zig_msvc) && !defined(__clang__)
-#include <emmintrin.h>
-typedef __m128i zig_f128;
-#define zig_init_repr_f128(hi, lo) { .m128i_u64 = { lo, hi } }
-#define zig_lo_repr_f128(arg) (arg).m128i_u64[0]
-#define zig_hi_repr_f128(arg) (arg).m128i_u64[1]
-#else
-typedef __attribute__((__vector_size__(2 * sizeof(uint64_t)))) uint64_t zig_f128;
-#define zig_init_repr_f128(hi, lo) { lo, hi }
-#define zig_lo_repr_f128(arg) (arg)[0]
-#define zig_hi_repr_f128(arg) (arg)[1]
-#endif
-#else
 typedef zig_u128 zig_f128;
 #define zig_init_repr_f128(hi, lo) zig_init_u128(hi, lo)
 #define zig_make_repr_f128(hi, lo) zig_make_u128(hi, lo)
 #define zig_lo_repr_f128(arg) zig_lo_u128(arg)
 #define zig_hi_repr_f128(arg) zig_hi_u128(arg)
-#endif
 #endif
 #ifndef zig_has_f128
 #define zig_has_f128 0
@@ -6181,16 +6180,6 @@ static inline zig_f128 zig_floattitf(zig_i128 arg) {
 static inline zig_f128 zig_floatuntitf(zig_u128 arg) {
     extern zig_f128 __floatuntitf(zig_f128 arg);
     return __floatuntitf(zig_f128_bitCast_u128(arg));
-}
-#elif defined(zig_x86_64) && defined(zig_windows)
-zig_common_float_builtins(128)
-static inline zig_f128 zig_floattitf(zig_i128 arg) {
-    extern zig_f128 __floattitf(zig_i128 arg);
-    return __floattitf(arg);
-}
-static inline zig_f128 zig_floatuntitf(zig_u128 arg) {
-    extern zig_f128 __floatuntitf(uint64_t arg_lo, uint64_t arg_hi);
-    return __floatuntitf(zig_lo_u128(arg), zig_hi_u128(arg));
 }
 #else
 zig_float_builtins(128)
@@ -6678,7 +6667,6 @@ static inline void zig_msvc_atomic_store_i128(zig_i128 volatile* obj, zig_i128 a
 #endif
 
 static inline void* zig_e_zig_windows_teb(void) zig_mangled(zig_e_zig_windows_teb, "zig_windows_teb");
-static inline void* zig_e_zig_windows_peb(void) zig_mangled(zig_e_zig_windows_peb, "zig_windows_peb");
 
 #if defined(zig_thumb)
 
@@ -6716,16 +6704,6 @@ static inline void* zig_e_zig_windows_teb(void) {
     return teb;
 }
 
-static inline void* zig_e_zig_windows_peb(void) {
-    void* peb = 0;
-#if defined(zig_msvc)
-    peb = (void*)__readfsdword(0x30);
-#elif defined(zig_gnuc_asm)
-    __asm__ ("movl %%fs:0x30, %[ptr]" : [ptr] "=r" (peb));
-#endif
-    return peb;
-}
-
 #elif defined(zig_x86_64)
 
 static inline void* zig_e_zig_windows_teb(void) {
@@ -6738,31 +6716,9 @@ static inline void* zig_e_zig_windows_teb(void) {
     return teb;
 }
 
-static inline void* zig_e_zig_windows_peb(void) {
-    void* peb = 0;
-#if defined(zig_msvc)
-    peb = (void*)__readgsqword(0x60);
-#elif defined(zig_gnuc_asm)
-    __asm__ ("movq %%gs:0x60, %[ptr]" : [ptr] "=r" (peb));
-#endif
-    return peb;
-}
-
 #endif
 
-#if defined(zig_loongarch)
-
-static inline void zig_e_zig_loongarch_cpucfg(uint32_t word, uint32_t* result) zig_mangled(zig_e_zig_loongarch_cpucfg, "zig_loongarch_cpucfg");
-
-static inline void zig_e_zig_loongarch_cpucfg(uint32_t word, uint32_t* result) {
-#if defined(zig_gnuc_asm)
-    __asm__("cpucfg %[result], %[word]" : [result] "=r" (*result) : [word] "r" (word));
-#else
-    *result = 0;
-#endif
-}
-
-#elif defined(zig_x86) && !defined(zig_x86_16)
+#if defined(zig_x86) && !defined(zig_x86_16)
 
 static inline void zig_e_zig_x86_cpuid(uint32_t leaf_id, uint32_t subid, uint32_t* eax, uint32_t* ebx, uint32_t* ecx, uint32_t* edx) zig_mangled(zig_e_zig_x86_cpuid, "zig_x86_cpuid");
 static inline uint32_t zig_e_zig_x86_get_xcr0(void) zig_mangled(zig_e_zig_x86_get_xcr0, "zig_x86_get_xcr0");

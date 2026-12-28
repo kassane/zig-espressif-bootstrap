@@ -46,8 +46,11 @@ pub const Instruction = struct {
     capability: ?[]const u8 = null,
     extensions: [][]const u8 = &[_][]const u8{},
     version: ?[]const u8 = null,
-
     lastVersion: ?[]const u8 = null,
+
+    pub fn lessThan(_: void, a: Instruction, b: Instruction) bool {
+        return a.opcode < b.opcode;
+    }
 };
 
 pub const Operand = struct {
@@ -95,12 +98,11 @@ pub const Enumerant = struct {
         ) std.json.ParseError(@TypeOf(source.*))!@This() {
             _ = options;
             switch (try source.nextAlloc(allocator, .alloc_if_needed)) {
-                inline .string, .allocated_string => |s| return @This(){ .bitflag = s },
-                inline .number, .allocated_number => |s| return @This(){ .int = try std.fmt.parseInt(u31, s, 10) },
+                .string, .allocated_string => |s| return .{ .bitflag = s },
+                .number, .allocated_number => |s| return .{ .int = try std.fmt.parseInt(u31, s, 10) },
                 else => return error.UnexpectedToken,
             }
         }
-        pub const jsonStringify = @compileError("not supported");
     },
     capabilities: [][]const u8 = &[_][]const u8{},
     provisional: bool = false,

@@ -1,13 +1,14 @@
 const std = @import("std.zig");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Order = std.math.Order;
 const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;
 const expectError = testing.expectError;
 
-/// Priority Dequeue for storing generic data. Initialize with `init`.
+/// Priority Dequeue for storing generic data. Initialize with `empty`.
+/// Use `initContext` when a context is needed for comparison.
 /// Provide `compareFn` that returns `Order.lt` when its second
 /// argument should get min-popped before its third argument,
 /// `Order.eq` if the arguments are of equal priority, or `Order.gt`
@@ -837,16 +838,16 @@ test "min heap iterator" {
     const gpa = std.testing.allocator;
 
     var queue: MinHeap = .empty;
-    var map = std.AutoHashMap(u32, void).init(testing.allocator);
+    var map: std.AutoHashMap(u32, void) = .empty;
     defer {
         queue.deinit(gpa);
-        map.deinit();
+        map.deinit(gpa);
     }
 
     const items = [_]u32{ 54, 12, 7, 23, 25, 13 };
     for (items) |e| {
         _ = try queue.push(gpa, e);
-        _ = try map.put(e, {});
+        _ = try map.put(gpa, e, {});
     }
 
     var it = queue.iterator();
@@ -1020,16 +1021,16 @@ fn fuzzTestMinMax(rng: std.Random, queue_size: usize) !void {
 }
 
 fn generateRandomSlice(allocator: std.mem.Allocator, rng: std.Random, size: usize) ![]u32 {
-    var array = std.array_list.Managed(u32).init(allocator);
-    try array.ensureTotalCapacity(size);
+    var array: std.ArrayList(u32) = .empty;
+    try array.ensureTotalCapacity(allocator, size);
 
     var i: usize = 0;
     while (i < size) : (i += 1) {
         const elem = rng.int(u32);
-        try array.append(elem);
+        try array.append(allocator, elem);
     }
 
-    return array.toOwnedSlice();
+    return array.toOwnedSlice(allocator);
 }
 
 fn contextLessThanComparison(context: []const u32, a: usize, b: usize) Order {

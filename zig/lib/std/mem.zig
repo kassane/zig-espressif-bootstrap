@@ -5,18 +5,16 @@ const native_endian = builtin.cpu.arch.endian();
 
 const std = @import("std.zig");
 const debug = std.debug;
-const assert = debug.assert;
+const assert = std.safety.assert;
 const math = std.math;
 const testing = std.testing;
 const Endian = std.lang.Endian;
 const AbsorbSentinel = std.meta.AbsorbSentinel;
 
-/// The standard library currently thoroughly depends on byte size
-/// being 8 bits.  (see the use of u8 throughout allocation code as
-/// the "byte" type.)  Code which depends on this can reference this
-/// declaration.  If we ever try to port the standard library to a
-/// non-8-bit-byte platform, this will allow us to search for things
-/// which need to be updated.
+/// The Zig Standard Module currently thoroughly depends on byte size being 8 bits.  (see the use of
+/// u8 throughout allocation code as the "byte" type.)  Code which depends on this can reference
+/// this declaration.  If we ever try to port the Zig Standard Module to a non-8-bit-byte platform,
+/// this will allow us to search for things which need to be updated.
 pub const byte_size_in_bits = 8;
 
 pub const Allocator = @import("mem/Allocator.zig");
@@ -722,11 +720,12 @@ pub fn orderZ(comptime T: type, lhs: [*:0]const T, rhs: [*:0]const T) math.Order
     return boundedOrderZ(T, lhs, rhs, std.math.maxInt(usize));
 }
 
-/// Compares two many-item pointers with NUL-termination lexicographically until some specified bound.
-pub fn boundedOrderZ(comptime T: type, lhs: [*:0]const T, rhs: [*:0]const T, bound: usize) math.Order {
+/// Compares two many-item pointers in lexicographical order until some specified bound or
+/// a zero element is encountered in either sequence.
+pub fn boundedOrderZ(comptime T: type, lhs: [*]const T, rhs: [*]const T, bound: usize) math.Order {
     if (lhs == rhs) return .eq;
     var i: usize = 0;
-    while (lhs[i] == rhs[i] and lhs[i] != 0 and i < bound) : (i += 1) {}
+    while (i < bound and lhs[i] == rhs[i] and lhs[i] != 0) : (i += 1) {}
     return if (i < bound) math.order(lhs[i], rhs[i]) else .eq;
 }
 
@@ -751,6 +750,20 @@ test orderZ {
 
     const s: [*:0]const u8 = "abc";
     try testing.expect(orderZ(u8, s, s) == .eq);
+}
+
+test "boundedOrderZ compares inputs without NUL-termination, does not read past bound" {
+    var a: [4]u8 = undefined;
+    a[0] = 'a';
+    var b: [4]u8 = undefined;
+    b[0] = 'a';
+
+    std.valgrind.memcheck.makeMemNoAccess(a[1..]);
+    defer std.valgrind.memcheck.makeMemUndefined(a[1..]);
+    std.valgrind.memcheck.makeMemNoAccess(b[1..]);
+    defer std.valgrind.memcheck.makeMemUndefined(b[1..]);
+
+    try testing.expectEqual(.eq, boundedOrderZ(u8, &a, &b, 1));
 }
 
 /// Returns true if lhs < rhs, false otherwise
@@ -1191,13 +1204,163 @@ test len {
 pub const indexOfSentinel = findSentinel;
 
 /// Returns the index of the sentinel value in a sentinel-terminated pointer.
+///
 /// Linear search through memory until the sentinel is found.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
 pub fn findSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T) usize {
+    var r = p;
+    while (r[0] != sentinel) : (r += 1) {}
+    return r - p;
+}
+
+/// Returns the index of a particular value in a sentinel-terminated pointer, or the index of the
+/// sentinel, if the searched for value is not found.
+///
+/// To distinguish between these two scenarios, make an equality check of the element at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findScalarSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, value: T) usize {
+    if (value == sentinel) return findSentinel(T, sentinel, p);
     var i: usize = 0;
-    while (p[i] != sentinel) {
-        i += 1;
-    }
+    while (p[i] != sentinel and p[i] != value) : (i += 1) {}
     return i;
+}
+
+test findScalarSentinel {
+    try testing.expectEqual(3, findScalarSentinel(u8, 0, "foo bar", ' '));
+    try testing.expectEqual(7, findScalarSentinel(u8, 0, "foo bar", 'x'));
+    try testing.expectEqual(7, findScalarSentinel(u8, 0, "foo bar", 0));
+}
+
+/// Returns the last index of a particular value in a sentinel-terminated pointer, or the index of the
+/// sentinel, if the searched for value is not found.
+///
+/// To distinguish between these two scenarios, make an equality check of the element at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findScalarLastSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, value: T) usize {
+    if (value == sentinel) return findSentinel(T, sentinel, p);
+
+    var current = p;
+    var found: ?[*:sentinel]const T = null;
+    while (current[0] != sentinel) : (current += 1) {
+        if (current[0] == value) found = current;
+    }
+
+    return (found orelse current) - p;
+}
+
+test findScalarLastSentinel {
+    try testing.expectEqual(3, findScalarLastSentinel(u8, 0, "foo bar", ' '));
+    try testing.expectEqual(7, findScalarLastSentinel(u8, 0, "foo bar", 'x'));
+    try testing.expectEqual(7, findScalarLastSentinel(u8, 0, "foo bar", 0));
+    try testing.expectEqual(4, findScalarLastSentinel(u8, 0, "foo foo", 'f'));
+    try testing.expectEqual(6, findScalarLastSentinel(u8, 0, "foo foo", 'o'));
+}
+
+/// Returns the index of the first found value not equal to a particular value in a
+/// sentinel-terminated pointer, or the index of the sentinel, if no different value is found.
+///
+/// To distinguish between these two scenarios, make an equality check to the sentinel at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findDifferentSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, value: T) usize {
+    if (value == sentinel) return 0;
+    var i: usize = 0;
+    while (p[i] == value) : (i += 1) {}
+    return i;
+}
+
+test findDifferentSentinel {
+    try testing.expectEqual(0, findDifferentSentinel(u8, 0, "foo bar", 0));
+    try testing.expectEqual(6, findDifferentSentinel(u8, 0, "aaaaaabaaaaaa", 'a'));
+    try testing.expectEqual(13, findDifferentSentinel(u8, 0, "aaaaaaaaaaaaa", 'a'));
+    try testing.expectEqual(1, findDifferentSentinel(u8, 0, "baaaaaaa", 'b'));
+}
+
+/// Returns the index of any value in the provided list in a sentinel-terminated pointer, or the index of the
+/// sentinel, if no value is found.
+///
+/// To distinguish between these two scenarios, make an equality check to the sentinel at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findAnySentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    if (values[0] == sentinel or values[1] == sentinel) return findScalarSentinel(T, sentinel, p, values[0]);
+    if (@bitSizeOf(T) > 12) return findAnySentinelLinear(T, sentinel, p, values);
+
+    const Int = @Int(.unsigned, @bitSizeOf(T));
+    const Lookup = std.bit_set.Static(1 << @bitSizeOf(T));
+
+    const lut: Lookup = blk: {
+        var lut: Lookup = .empty;
+        var i: usize = 0;
+        while (values[i] != sentinel) : (i += 1) lut.set(@as(Int, @bitCast(values[i])));
+        break :blk lut;
+    };
+
+    var i: usize = 0;
+    while (p[i] != sentinel and !lut.isSet(@as(Int, @bitCast(p[i])))) : (i += 1) {}
+    return i;
+}
+
+pub fn findAnySentinelLinear(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    var i: usize = 0;
+    while (p[i] != sentinel and values[findScalarSentinel(T, sentinel, values, p[i])] == sentinel) : (i += 1) {}
+    return i;
+}
+
+test findAnySentinel {
+    try testing.expectEqual(5, findAnySentinel(u8, 0, "foo bar", "a"));
+    try testing.expectEqual(1, findAnySentinel(u8, 0, "foo bar", "oa"));
+    try testing.expectEqual(0, findAnySentinel(u8, 0, "foo bar", "fb"));
+    try testing.expectEqual(4, findAnySentinel(u8, 0, "foo bar", "bar"));
+    try testing.expectEqual(7, findAnySentinel(u8, 0, "foo bar", "\xFD\xFE\xFF"));
+}
+
+/// Returns the index the first found value not in the provided list in a
+/// sentinel-terminated pointer, or the index of the sentinel, if no value is found.
+///
+/// To distinguish between these two scenarios, make an equality check to the sentinel at the
+/// returned index.
+///
+/// https://codeberg.org/ziglang/zig/issues/31630
+pub fn findNoneSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    if (values[0] == sentinel or values[1] == sentinel) return findDifferentSentinel(T, sentinel, p, values[0]);
+    if (@bitSizeOf(T) > 12) return findNoneSentinelLinear(T, sentinel, p, values);
+
+    const Int = @Int(.unsigned, @bitSizeOf(T));
+    const Lookup = std.bit_set.Static(1 << @bitSizeOf(T));
+
+    const lut: Lookup = blk: {
+        var lut: Lookup = .empty;
+        var i: usize = 0;
+        while (values[i] != sentinel) : (i += 1) lut.set(@as(Int, @bitCast(values[i])));
+        break :blk lut;
+    };
+
+    var i: usize = 0;
+    while (p[i] != sentinel and lut.isSet(@as(Int, @bitCast(p[i])))) : (i += 1) {}
+    return i;
+}
+
+pub fn findNoneSentinelLinear(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T, values: [*:sentinel]const T) usize {
+    var i: usize = 0;
+    while (p[i] != sentinel and values[findScalarSentinel(T, sentinel, values, p[i])] != sentinel) : (i += 1) {}
+    return i;
+}
+
+test findNoneSentinel {
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "a"));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "oa"));
+    try testing.expectEqual(1, findNoneSentinel(u8, 0, "foo bar", "fb"));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "bar"));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", ""));
+    try testing.expectEqual(0, findNoneSentinel(u8, 0, "foo bar", "\xFD\xFE\xFF"));
 }
 
 test "findSentinel vector paths" {
@@ -1299,6 +1462,11 @@ pub fn findScalarLast(comptime T: type, slice: []const T, value: T) ?usize {
         if (slice[i] == value) return i;
     }
     return null;
+}
+
+test findScalarLast {
+    try testing.expectEqual(15, findScalarLast(u8, "catch me if you can", ' '));
+    try testing.expectEqual(null, findScalarLast(u8, "catch me if you can", 'x'));
 }
 
 /// Deprecated in favor of `findScalarPos`.
@@ -1508,8 +1676,9 @@ pub const indexOfPosLinear = findPosLinear;
 
 /// Consider using `findPos` instead of this, which will automatically use a
 /// more sophisticated algorithm on larger inputs.
+/// Asserts that start_index is in range
 pub fn findPosLinear(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize {
-    if (needle.len > haystack.len) return null;
+    if (needle.len > haystack.len - start_index) return null;
     var i: usize = start_index;
     const end = haystack.len - needle.len;
     while (i <= end) : (i += 1) {
@@ -1601,8 +1770,9 @@ pub fn findLast(comptime T: type, haystack: []const T, needle: []const T) ?usize
 pub const indexOfPos = findPos;
 
 /// Uses Boyer-Moore-Horspool algorithm on large inputs; `findPosLinear` on small inputs.
+/// Asserts that start_index is in range
 pub fn findPos(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize {
-    if (needle.len > haystack.len) return null;
+    if (needle.len > haystack.len - start_index) return null;
     if (needle.len < 2) {
         if (needle.len == 0) return start_index;
         // findScalarPos is significantly faster than findPosLinear
@@ -1627,6 +1797,16 @@ pub fn findPos(comptime T: type, haystack: []const T, start_index: usize, needle
     }
 
     return null;
+}
+
+test findPos {
+    try testing.expectEqual(4, findPos(u8, "one two three", 0, "two").?);
+    try testing.expectEqual(4, findPos(u8, "one two three", 3, "two").?);
+    try testing.expectEqual(4, findPos(u8, "one two three", 4, "two").?);
+    try testing.expectEqual(null, findPos(u8, "one two three", 5, "two"));
+    try testing.expectEqual(0, findPos(u8, "one two three", 0, "").?);
+    try testing.expectEqual(1, findPos(u8, "one two three", 1, "").?);
+    try testing.expectEqual(13, findPos(u8, "one two three", 13, "").?);
 }
 
 test find {
@@ -1945,7 +2125,7 @@ pub fn readVarPackedInt(
 }
 
 test readVarPackedInt {
-    const T = packed struct(u16) { a: u3, b: u7, c: u6 };
+    const T = bitpack struct(u16) { a: u3, b: u7, c: u6 };
     var st = T{ .a = 1, .b = 2, .c = 4 };
     const b_field = readVarPackedInt(u64, std.mem.asBytes(&st), @bitOffsetOf(T, "b"), 7, builtin.cpu.arch.endian(), .unsigned);
     try std.testing.expectEqual(st.b, b_field);
@@ -2054,7 +2234,7 @@ pub fn readPackedInt(comptime T: type, bytes: []const u8, bit_offset: usize, end
 }
 
 test readPackedInt {
-    const T = packed struct(u16) { a: u3, b: u7, c: u6 };
+    const T = bitpack struct(u16) { a: u3, b: u7, c: u6 };
     var st = T{ .a = 1, .b = 2, .c = 4 };
     const b_field = readPackedInt(u7, std.mem.asBytes(&st), @bitOffsetOf(T, "b"), builtin.cpu.arch.endian());
     try std.testing.expectEqual(st.b, b_field);
@@ -2202,7 +2382,7 @@ pub fn writePackedInt(comptime T: type, bytes: []u8, bit_offset: usize, value: T
 }
 
 test writePackedInt {
-    const T = packed struct(u16) { a: u3, b: u7, c: u6 };
+    const T = bitpack struct(u16) { a: u3, b: u7, c: u6 };
     var st = T{ .a = 1, .b = 2, .c = 4 };
     writePackedInt(u7, std.mem.asBytes(&st), @bitOffsetOf(T, "b"), 0x7f, builtin.cpu.arch.endian());
     try std.testing.expectEqual(T{ .a = 1, .b = 0x7f, .c = 4 }, st);
@@ -2265,7 +2445,7 @@ pub fn writeVarPackedInt(bytes: []u8, bit_offset: usize, bit_count: usize, value
 }
 
 test writeVarPackedInt {
-    const T = packed struct(u16) { a: u3, b: u7, c: u6 };
+    const T = bitpack struct(u16) { a: u3, b: u7, c: u6 };
     var st = T{ .a = 1, .b = 2, .c = 4 };
     const value: u64 = 0x7f;
     writeVarPackedInt(std.mem.asBytes(&st), @bitOffsetOf(T, "b"), 7, value, builtin.cpu.arch.endian());
@@ -2303,7 +2483,7 @@ pub fn byteSwapAligned(
                 ptr.* = @bitCast(@byteSwap(@as(Int, @bitCast(ptr.*))));
             } else {
                 if (@"struct".layout != .@"extern") {
-                    @compileError("byteSwapAligned expects a packed or extern struct");
+                    @compileError("byteSwapAligned expects a bitpack or extern struct");
                 }
                 inline for (@"struct".field_types, @"struct".field_names, @"struct".field_attrs) |f_type, f_name, f_attr| {
                     switch (@typeInfo(f_type)) {
@@ -2327,7 +2507,7 @@ pub fn byteSwapAligned(
             ptr.* = @bitCast(@byteSwap(@as(Int, @bitCast(ptr.*))));
         } else {
             if (@"union".layout != .@"extern") {
-                @compileError("byteSwapAligned expects a packed or extern union");
+                @compileError("byteSwapAligned expects a bitpack or extern union");
             }
 
             const first_size = @bitSizeOf(@"union".field_types[0]);
@@ -2376,7 +2556,7 @@ test byteSwap {
         f4: bool,
         f5: f32,
     };
-    const P = packed struct(u32) {
+    const P = bitpack struct(u32) {
         f0: u1,
         f1: u7,
         f2: u4,
@@ -3366,6 +3546,20 @@ test cutScalarLast {
     try testing.expectEqualStrings(" d", after);
 }
 
+/// Returns slice of `haystack` before and after first occurence of any element
+/// of `values`, or `null` if not found.
+pub fn cutAny(comptime T: type, haystack: []const T, values: []const T) ?struct { []const T, []const T } {
+    const index = findAny(T, haystack, values) orelse return null;
+    return .{ haystack[0..index], haystack[index + 1 ..] };
+}
+
+test cutAny {
+    try testing.expectEqual(null, cutAny(u8, "a b c", "B"));
+    const before, const after = cutAny(u8, "a b c", "Bb") orelse return error.TestFailed;
+    try testing.expectEqualStrings("a ", before);
+    try testing.expectEqualStrings(" c", after);
+}
+
 /// Delimiter type for tokenization and splitting operations.
 pub const DelimiterType = enum { sequence, any, scalar };
 
@@ -3934,17 +4128,38 @@ pub fn swap(comptime T: type, noalias a: *T, noalias b: *T) void {
         const tmp = a.*;
         a.* = b.*;
         b.* = tmp;
-    } else {
-        // Swapping in streaming nature from start to end instead of swapping
-        // everything in one step allows easier optimizations and less stack usage.
-        const a_bytes: []align(@alignOf(T)) u8 = @ptrCast(a);
-        const b_bytes: []align(@alignOf(T)) u8 = @ptrCast(b);
-        for (a_bytes, b_bytes) |*ab, *bb| {
+
+        return;
+    }
+
+    const a_bytes = asBytes(a);
+    const b_bytes = asBytes(b);
+
+    comptime var copy_size = if (math.isPowerOfTwo(@sizeOf(usize))) @sizeOf(usize) else 1;
+    comptime var remaining = @sizeOf(T);
+    inline while (remaining > 0) {
+        const n = remaining / copy_size;
+        const Chunk = *align(@min(@alignOf(T), copy_size)) [copy_size]u8;
+        for (0..n) |i| {
+            const at = @sizeOf(T) - remaining + i * copy_size;
+            const ab: Chunk = @alignCast(a_bytes[at..][0..copy_size]);
+            const bb: Chunk = @alignCast(b_bytes[at..][0..copy_size]);
+
             const tmp = ab.*;
             ab.* = bb.*;
             bb.* = tmp;
         }
+
+        remaining -= n * copy_size;
+        copy_size /= 2;
     }
+}
+
+test swap {
+    var buffer: [2]i32 = .{ 666, 42 };
+    swap(i32, &buffer[0], &buffer[1]);
+    try testing.expectEqual(42, buffer[0]);
+    try testing.expectEqual(666, buffer[1]);
 }
 
 test "swap works at comptime with types with no defined layout" {
@@ -4354,7 +4569,7 @@ pub fn alignPointerOffset(ptr: anytype, align_to: usize) ?usize {
         @compileError("expected many item pointer, got " ++ @typeName(T));
 
     // Do nothing if the pointer is already well-aligned.
-    if (align_to <= info.pointer.attrs.@"align" orelse @alignOf(info.pointer.child))
+    if (align_to <= (info.pointer.attrs.@"align" orelse @alignOf(info.pointer.child)))
         return 0;
 
     // Calculate the aligned base address with an eye out for overflow.
@@ -4444,7 +4659,7 @@ test asBytes {
         b.* = 0;
     try testing.expect(codeface == 0);
 
-    const S = packed struct {
+    const S = bitpack struct {
         a: u8,
         b: u8,
         c: u8,
@@ -4536,7 +4751,7 @@ test bytesAsValue {
     for (codeface_bytes) |b|
         try testing.expect(b == 0);
 
-    const S = packed struct {
+    const S = bitpack struct {
         a: u8,
         b: u8,
         c: u8,
@@ -4639,8 +4854,8 @@ test "bytesAsSlice keeps pointer alignment" {
     }
 }
 
-test "bytesAsSlice on a packed struct" {
-    const F = packed struct {
+test "bytesAsSlice on a bitpack struct" {
+    const F = bitpack struct {
         a: u8,
     };
 
@@ -4729,8 +4944,8 @@ test "sliceAsBytes with zero-bit element type" {
     try testing.expect(bytes.len == 0);
 }
 
-test "sliceAsBytes packed struct at runtime and comptime" {
-    const Foo = packed struct {
+test "sliceAsBytes bitpack struct at runtime and comptime" {
+    const Foo = bitpack struct {
         a: u4,
         b: u4,
     };
@@ -4889,7 +5104,7 @@ pub fn doNotOptimizeAway(val: anytype) void {
             // tied to IDs that can be passed to valid instructions. Some
             // SPIR-V targets do not define c_long, so we just allow any sized
             // integer on these targets
-            const val_fits_in_gp_register = builtin.target.cpu.arch.isSpirV() or fits: {
+            const val_fits_in_gp_register = builtin.target.cpu.arch.isSpirv() or fits: {
                 const max_gp_register_bits = @bitSizeOf(c_long);
                 break :fits int.bits <= max_gp_register_bits;
             };

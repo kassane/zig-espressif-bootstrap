@@ -7,7 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Path = std.Build.Cache.Path;
 const log = std.log.scoped(.object);
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 /// Wasm spec version used for this `Object`
 version: u32,
@@ -60,7 +60,7 @@ pub const SegmentInfo = struct {
     flags: Flags,
 
     /// Matches the ABI.
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         /// Signals that the segment contains only null terminated strings allowing
         /// the linker to perform merging.
         strings: bool,

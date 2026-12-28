@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Renderer = @import("renderer.zig").Renderer;
 
@@ -84,7 +84,7 @@ pub const Node = struct {
             children: ExtraIndex,
         },
         table_cell: struct {
-            info: packed struct {
+            info: bitpack struct {
                 alignment: TableCellAlignment,
                 header: bool,
             },
@@ -105,7 +105,7 @@ pub const Node = struct {
         },
 
         comptime {
-            // In Debug and ReleaseSafe builds, there may be hidden extra fields
+            // In -Odebug and -Osafe builds, there may be hidden extra fields
             // included for safety checks. Without such safety checks enabled,
             // we always want this union to be 8 bytes.
             if (builtin.mode != .debug and builtin.mode != .safe) {
@@ -160,8 +160,8 @@ pub fn deinit(doc: *Document, allocator: Allocator) void {
 }
 
 /// Renders a document directly to a writer using the default renderer.
-pub fn render(doc: Document, writer: anytype) @TypeOf(writer).Error!void {
-    const renderer: Renderer(@TypeOf(writer), void) = .{ .context = {} };
+pub fn render(doc: Document, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    const renderer: Renderer(void) = .{ .context = {} };
     try renderer.render(doc, writer);
 }
 

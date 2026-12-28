@@ -3,6 +3,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
+const assert = std.safety.assert;
 const Io = std.Io;
 const mem = std.mem;
 const time = std.time;
@@ -31,6 +32,8 @@ const hashes = [_]Crypto{
     Crypto{ .ty = crypto.hash.sha3.Shake256, .name = "shake-256" },
     Crypto{ .ty = crypto.hash.sha3.TurboShake128(null), .name = "turboshake-128" },
     Crypto{ .ty = crypto.hash.sha3.TurboShake256(null), .name = "turboshake-256" },
+    Crypto{ .ty = crypto.hash.sha3.MiniShake128(null), .name = "minishake-128" },
+    Crypto{ .ty = crypto.hash.sha3.MiniShake256(null), .name = "minishake-256" },
     Crypto{ .ty = crypto.hash.sha3.KT128, .name = "kt128" },
     Crypto{ .ty = crypto.hash.blake2.Blake2s256, .name = "blake2s" },
     Crypto{ .ty = crypto.hash.blake2.Blake2b512, .name = "blake2b" },
@@ -136,7 +139,7 @@ pub fn benchmarkMac(comptime Mac: anytype, comptime bytes: comptime_int, io: Io)
 const exchanges = [_]Crypto{Crypto{ .ty = crypto.dh.X25519, .name = "x25519" }};
 
 pub fn benchmarkKeyExchange(comptime DhKeyExchange: anytype, comptime exchange_count: comptime_int, io: Io) !u64 {
-    std.debug.assert(DhKeyExchange.shared_length >= DhKeyExchange.secret_length);
+    assert(DhKeyExchange.shared_length >= DhKeyExchange.secret_length);
 
     var secret: [DhKeyExchange.shared_length]u8 = undefined;
     random.bytes(secret[0..]);

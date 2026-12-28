@@ -1,4 +1,19 @@
 //! This file contains the functionality for emitting RISC-V MIR as machine code
+const Emit = @This();
+
+const std = @import("std");
+const assert = std.safety.assert;
+const mem = std.mem;
+const log = std.log.scoped(.emit);
+
+const codegen = @import("../../codegen.zig");
+const link = @import("../../link.zig");
+
+const Lower = @import("Lower.zig");
+const Mir = @import("Mir.zig");
+const riscv_util = @import("../../link/riscv.zig");
+const Elf = @import("../../link/Elf.zig");
+const encoding = @import("encoding.zig");
 
 bin_file: *link.File,
 lower: Lower,
@@ -18,7 +33,8 @@ pub const Error = Lower.Error || link.EmitError || error{
 };
 
 pub fn emitMir(emit: *Emit) Error!void {
-    const gpa = emit.bin_file.comp.gpa;
+    const comp = emit.bin_file.comp;
+    const gpa = comp.gpa;
     log.debug("mir instruction len: {}", .{emit.lower.mir.instructions.len});
     for (0..emit.lower.mir.instructions.len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
@@ -50,7 +66,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                     const atom_ptr = zo.symbol(@backingInt(symbol.atom_index)).atom(elf_file).?;
                     const sym = zo.symbol(@backingInt(symbol.sym_index));
 
-                    if (emit.lower.pic) {
+                    if (comp.config.pic) {
                         return emit.fail("know when to emit GOT relocation for symbol '{s}'", .{sym.name(elf_file)});
                     }
 
@@ -58,15 +74,15 @@ pub fn emitMir(emit: *Emit) Error!void {
                     const lo_r_type: u32 = @backingInt(std.elf.R_RISCV.LO12_I);
 
                     try atom_ptr.addReloc(gpa, .{
-                        .r_offset = start_offset,
-                        .r_info = (@as(u64, @backingInt(symbol.sym_index)) << 32) | hi_r_type,
-                        .r_addend = 0,
+                        .offset = start_offset,
+                        .info = .{ .sym = @backingInt(symbol.sym_index), .type = hi_r_type },
+                        .addend = 0,
                     }, zo);
 
                     try atom_ptr.addReloc(gpa, .{
-                        .r_offset = start_offset + 4,
-                        .r_info = (@as(u64, @backingInt(symbol.sym_index)) << 32) | lo_r_type,
-                        .r_addend = 0,
+                        .offset = start_offset + 4,
+                        .info = .{ .sym = @backingInt(symbol.sym_index), .type = lo_r_type },
+                        .addend = 0,
                     }, zo);
                 },
                 .load_tlv_reloc => |symbol| {
@@ -78,21 +94,21 @@ pub fn emitMir(emit: *Emit) Error!void {
                     const R_RISCV = std.elf.R_RISCV;
 
                     try atom_ptr.addReloc(gpa, .{
-                        .r_offset = start_offset,
-                        .r_info = (@as(u64, @backingInt(symbol.sym_index)) << 32) | @backingInt(R_RISCV.TPREL_HI20),
-                        .r_addend = 0,
+                        .offset = start_offset,
+                        .info = .{ .sym = @backingInt(symbol.sym_index), .type = @backingInt(R_RISCV.TPREL_HI20) },
+                        .addend = 0,
                     }, zo);
 
                     try atom_ptr.addReloc(gpa, .{
-                        .r_offset = start_offset + 4,
-                        .r_info = (@as(u64, @backingInt(symbol.sym_index)) << 32) | @backingInt(R_RISCV.TPREL_ADD),
-                        .r_addend = 0,
+                        .offset = start_offset + 4,
+                        .info = .{ .sym = @backingInt(symbol.sym_index), .type = @backingInt(R_RISCV.TPREL_ADD) },
+                        .addend = 0,
                     }, zo);
 
                     try atom_ptr.addReloc(gpa, .{
-                        .r_offset = start_offset + 8,
-                        .r_info = (@as(u64, @backingInt(symbol.sym_index)) << 32) | @backingInt(R_RISCV.TPREL_LO12_I),
-                        .r_addend = 0,
+                        .offset = start_offset + 8,
+                        .info = .{ .sym = @backingInt(symbol.sym_index), .type = @backingInt(R_RISCV.TPREL_LO12_I) },
+                        .addend = 0,
                     }, zo);
                 },
                 .call_extern_fn_reloc => |symbol| {
@@ -103,14 +119,14 @@ pub fn emitMir(emit: *Emit) Error!void {
                     const r_type: u32 = @backingInt(std.elf.R_RISCV.CALL_PLT);
 
                     try atom_ptr.addReloc(gpa, .{
-                        .r_offset = start_offset,
-                        .r_info = (@as(u64, @backingInt(symbol.sym_index)) << 32) | r_type,
-                        .r_addend = 0,
+                        .offset = start_offset,
+                        .info = .{ .sym = @backingInt(symbol.sym_index), .type = r_type },
+                        .addend = 0,
                     }, zo);
                 },
             };
         }
-        std.debug.assert(lowered_relocs.len == 0);
+        assert(lowered_relocs.len == 0);
 
         if (lowered.insts.len == 0) {
             const mir_inst = emit.lower.mir.instructions.get(mir_index);
@@ -207,16 +223,3 @@ fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
         else => |e| e,
     };
 }
-
-const codegen = @import("../../codegen.zig");
-const link = @import("../../link.zig");
-const log = std.log.scoped(.emit);
-const mem = std.mem;
-const std = @import("std");
-
-const Emit = @This();
-const Lower = @import("Lower.zig");
-const Mir = @import("Mir.zig");
-const riscv_util = @import("../../link/riscv.zig");
-const Elf = @import("../../link/Elf.zig");
-const encoding = @import("encoding.zig");

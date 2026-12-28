@@ -1,7 +1,8 @@
 const std = @import("std");
+const assert = std.safety.assert;
 const base64 = std.base64;
 const crypto = std.crypto;
-const debug = std.debug;
+const lang = std.lang;
 const fmt = std.fmt;
 const math = std.math;
 const mem = std.mem;
@@ -394,7 +395,7 @@ pub const State = struct {
     }
 
     fn encrypt(state: *const State, data: []u32) void {
-        debug.assert(data.len % 2 == 0);
+        assert(data.len % 2 == 0);
         var i: usize = 0;
         while (i < data.len) : (i += 2) {
             var halves = Halves{ .l = data[i], .r = data[i + 1] };
@@ -556,8 +557,7 @@ const pbkdf_prf = struct {
             std.mem.writeInt(u32, out[4 * i ..][0..4], v, .little);
         }
 
-        // zap
-        crypto.secureZero(u32, &cdata);
+        // Clear the key schedule, which is already stored in memory.
         crypto.secureZero(u32, &state.subkeys);
 
         return out;
@@ -611,8 +611,8 @@ pub fn opensshKdf(pass: []const u8, salt: []const u8, key: []u8, rounds: u32) !v
             key[dest] = tmp[i];
         } else amt;
     }
+    // Unlike these buffers, tmp2 can stay in registers; wiping it can force an extra copy into memory.
     crypto.secureZero(u8, &tmp);
-    crypto.secureZero(u8, &tmp2);
     crypto.secureZero(u8, &sha2pass);
 }
 
@@ -646,7 +646,7 @@ const crypt_format = struct {
             "{s}b${d}{d}${s}{s}",
             .{ prefix, params.rounds_log / 10, params.rounds_log % 10, salt_str, ct_str },
         ) catch unreachable;
-        debug.assert(s.len == s_buf.len);
+        assert(s.len == s_buf.len);
         return s_buf;
     }
 };

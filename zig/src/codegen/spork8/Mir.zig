@@ -3,7 +3,7 @@ const InternPool = @import("../../InternPool.zig");
 
 const builtin = @import("builtin");
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 instructions: std.MultiArrayList(Inst).Slice,
 
@@ -41,8 +41,8 @@ pub const Inst = struct {
 
         comptime {
             switch (builtin.mode) {
-                .Debug, .ReleaseSafe => {},
-                .ReleaseFast, .ReleaseSmall => assert(@sizeOf(Data) == 4),
+                .debug, .safe => {},
+                .fast, .small => assert(@sizeOf(Data) == 4),
             }
         }
     };

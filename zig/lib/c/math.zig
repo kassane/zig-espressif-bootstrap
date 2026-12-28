@@ -2,7 +2,6 @@ const builtin = @import("builtin");
 
 const std = @import("std");
 const math = std.math;
-const ld = math.long_double;
 
 const symbol = @import("../c.zig").symbol;
 
@@ -31,7 +30,7 @@ comptime {
         symbol(&math.snan(c_longdouble), "__SNANL");
     }
 
-    if (builtin.target.isMinGW() or builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isMinGW() or builtin.target.isMuslLibC()) {
         symbol(&frexpf, "frexpf");
         symbol(&frexpl, "frexpl");
         symbol(&hypotf, "hypotf");
@@ -42,14 +41,14 @@ comptime {
         symbol(&rintl, "rintl");
     }
 
-    if ((builtin.target.isMinGW() and @sizeOf(f64) != @sizeOf(c_longdouble)) or builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if ((builtin.target.isMinGW() and @sizeOf(f64) != @sizeOf(c_longdouble)) or builtin.target.isMuslLibC()) {
         symbol(&atanl, "atanl");
         symbol(&copysignl, "copysignl");
         symbol(&fdiml, "fdiml");
         symbol(&nanl, "nanl");
     }
 
-    if ((builtin.target.isMinGW() and builtin.cpu.arch == .x86) or builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if ((builtin.target.isMinGW() and builtin.cpu.arch == .x86) or builtin.target.isMuslLibC()) {
         symbol(&acosf, "acosf");
         symbol(&atanf, "atanf");
         symbol(&coshf, "coshf");
@@ -57,7 +56,7 @@ comptime {
         symbol(&tanhf, "tanhf");
     }
 
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isMuslLibC()) {
         symbol(&acos, "acos");
         symbol(&acoshf, "acoshf");
         symbol(&asin, "asin");
@@ -355,7 +354,7 @@ fn pow10f(x: f32) callconv(.c) f32 {
 fn rint(x: f64) callconv(.c) f64 {
     const toint: f64 = 1.0 / math.floatEps(f64);
     const a: u64 = @bitCast(x);
-    const e = a >> 52 & 0x7ff;
+    const e = (a >> 52) & 0x7ff;
     const s = a >> 63;
     var y: f64 = undefined;
 
@@ -376,7 +375,7 @@ fn rint(x: f64) callconv(.c) f64 {
 fn rintf(x: f32) callconv(.c) f32 {
     const toint: f32 = 1.0 / math.floatEps(f32);
     const a: u32 = @bitCast(x);
-    const e = a >> 23 & 0xff;
+    const e = (a >> 23) & 0xff;
     const s = a >> 31;
     var y: f32 = undefined;
 
@@ -401,7 +400,7 @@ fn rintl(x: c_longdouble) callconv(.c) c_longdouble {
         return rint(x);
 
     const toint: c_longdouble = 1 << math.floatFractionalBits(c_longdouble);
-    const se = ld.signExponent(x);
+    const se = signExponent(x);
 
     if (se & 0x7fff >= 0x3fff + math.floatFractionalBits(c_longdouble))
         return x;
@@ -424,4 +423,18 @@ fn tanh(x: f64) callconv(.c) f64 {
 
 fn tanhf(x: f32) callconv(.c) f32 {
     return math.tanh(x);
+}
+
+fn signExponent(x: anytype) u16 {
+    switch (@typeInfo(@TypeOf(x)).float.bits) {
+        80 => {
+            const bits: u80 = @bitCast(x);
+            return @intCast(bits >> 64);
+        },
+        128 => {
+            const bits: u128 = @bitCast(x);
+            return @intCast(bits >> 112);
+        },
+        else => comptime unreachable,
+    }
 }

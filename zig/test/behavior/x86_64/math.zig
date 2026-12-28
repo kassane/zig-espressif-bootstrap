@@ -1,16 +1,15 @@
 const builtin = @import("builtin");
-const math = std.math;
 const std = @import("std");
 
-pub const cast = math.cast;
-pub const fmax = math.floatMax;
-pub const fmin = math.floatMin;
-pub const imax = math.maxInt;
-pub const imin = math.minInt;
-pub const inf = math.inf;
-pub const nan = math.nan;
-pub const next = math.nextAfter;
-pub const tmin = math.floatTrueMin;
+pub const cast = std.math.cast;
+pub const fmax = std.math.float.max;
+pub const fmin = std.math.float.min;
+pub const imax = std.math.maxInt;
+pub const imin = std.math.minInt;
+pub const inf = std.math.float.inf;
+pub const nan = std.math.float.nan;
+pub const next = std.math.float.nextAfter;
+pub const tmin = std.math.float.trueMin;
 
 pub const Gpr = switch (builtin.cpu.arch) {
     else => unreachable,
@@ -21,6 +20,10 @@ pub const Sse = if (builtin.cpu.has(.x86, .avx))
     @Vector(32, u8)
 else
     @Vector(16, u8);
+
+pub fn fracBits(comptime Float: type) comptime_int {
+    return std.math.float.fractionalBits(Float);
+}
 
 pub fn Scalar(comptime Type: type) type {
     return switch (@typeInfo(Type)) {
@@ -63,16 +66,10 @@ pub fn RoundBitsUp(comptime Type: type, comptime multiple: u16) type {
     });
 }
 pub fn Log2Int(comptime Type: type) type {
-    return ChangeScalar(Type, math.Log2Int(Scalar(Type)));
+    return ChangeScalar(Type, std.math.Log2Int(Scalar(Type)));
 }
 pub fn Log2IntCeil(comptime Type: type) type {
-    return ChangeScalar(Type, math.Log2IntCeil(Scalar(Type)));
-}
-pub fn splat(comptime Type: type, scalar: Scalar(Type)) Type {
-    return switch (@typeInfo(Type)) {
-        else => scalar,
-        .vector => @splat(scalar),
-    };
+    return ChangeScalar(Type, std.math.Log2IntCeil(Scalar(Type)));
 }
 pub fn sign(rhs: anytype) ChangeScalar(@TypeOf(rhs), bool) {
     const Int = ChangeScalar(@TypeOf(rhs), switch (@typeInfo(Scalar(@TypeOf(rhs)))) {
@@ -80,7 +77,7 @@ pub fn sign(rhs: anytype) ChangeScalar(@TypeOf(rhs), bool) {
         .float => |float| @Int(.signed, float.bits),
         else => @compileError(@typeName(@TypeOf(rhs))),
     });
-    return @as(Int, @bitCast(rhs)) < splat(Int, 0);
+    return @as(Int, @bitCast(rhs)) < @as(Int, @splat(0));
 }
 pub fn select(cond: anytype, lhs: anytype, rhs: @TypeOf(lhs)) @TypeOf(lhs) {
     return switch (@typeInfo(@TypeOf(cond))) {
@@ -106,26 +103,26 @@ pub noinline fn checkExpected(expected: anytype, actual: @TypeOf(expected), comp
                 };
             },
             .approx, .approx_int, .approx_or_overflow => {
-                const epsilon = math.floatEps(Scalar(Expected));
+                const epsilon = std.math.float.epsilon(Scalar(Expected));
                 const tolerance = switch (compare) {
                     .strict, .relaxed => comptime unreachable,
                     .approx, .approx_int => @sqrt(epsilon),
                     .approx_or_overflow => @exp2(@log2(epsilon) * 0.4),
                 };
                 const approx_unequal = @abs(expected - actual) > @max(
-                    @abs(expected) * splat(Expected, tolerance),
-                    splat(Expected, switch (compare) {
+                    @abs(expected) * @as(Expected, @splat(tolerance)),
+                    @as(Expected, @splat(switch (compare) {
                         .strict, .relaxed => comptime unreachable,
                         .approx, .approx_or_overflow => tolerance,
                         .approx_int => 1,
-                    }),
+                    })),
                 );
                 break :unexpected switch (compare) {
                     .strict, .relaxed => comptime unreachable,
                     .approx, .approx_int => approx_unequal,
                     .approx_or_overflow => approx_unequal &
-                        (((@abs(expected) != splat(Expected, inf(Expected))) &
-                            (@abs(actual) != splat(Expected, inf(Expected)))) |
+                        (((@abs(expected) != @as(Expected, @splat(inf(Expected)))) &
+                            (@abs(actual) != @as(Expected, @splat(inf(Expected))))) |
                             (sign(expected) != sign(actual))),
                 };
             },

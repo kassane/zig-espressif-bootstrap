@@ -1,5 +1,5 @@
 const std = @import("std.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const mem = std.mem;
 const math = std.math;

@@ -41,36 +41,35 @@ const std = @import("std");
 const Io = std.Io;
 const fs = std.fs;
 const log = std.log.scoped(.fetch);
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const ascii = std.ascii;
 const Allocator = std.mem.Allocator;
 const Path = std.Build.Cache.Path;
 const Directory = std.Build.Cache.Directory;
-const git = @import("Fetch/git.zig");
-const Package = @import("Package.zig");
-const Manifest = Package.Manifest;
+const Package = std.Build.Package;
 const ErrorBundle = std.zig.ErrorBundle;
+
+const git = @import("Fetch/git.zig");
+const Manifest = @import("Manifest.zig");
 
 arena: std.heap.ArenaAllocator,
 location: Location,
-location_tok: std.zig.Ast.TokenIndex,
-hash_tok: std.zig.Ast.OptionalTokenIndex,
-name_tok: std.zig.Ast.TokenIndex,
+parent: ?Parent,
+name: []const u8,
 lazy_status: LazyStatus,
 /// Same as `parent_packge_root` except it is unchanged when recursing into
 /// relative file paths (as opposed to URL).
 remote_package_root: Path,
 parent_package_root: Path,
-parent_manifest_ast: ?*const std.zig.Ast,
 prog_node: std.Progress.Node,
 job_queue: *JobQueue,
 /// If true, don't add an error for a missing hash. This flag is not passed
 /// down to recursive dependencies. It's intended to be used only be the CLI.
 omit_missing_hash_error: bool,
-/// If true, don't fail when a manifest file is missing the `paths` field,
-/// which specifies inclusion rules. This is intended to be true for the first
-/// fetch task and false for the recursive dependencies.
-allow_missing_paths_field: bool,
+/// If true, don't fail when a manifest file is missing `name`, `version`, `fingerprint`, or `paths`
+/// fields, this is generally true for the root package only, but also not allowed when using
+/// `zig fetch`.
+allow_missing_package_fields: bool,
 /// If true and URL points to a Git repository, will use the latest commit.
 use_latest_commit: bool,
 
@@ -93,6 +92,32 @@ oom_flag: bool,
 /// will be left unchanged.
 latest_commit: ?git.Oid,
 
+/// Specifies a set of project ids that, when a dependency is found to match, the one here should be
+/// selected instead of fetching that other one. Key is index into `manifest.dependencies` whose
+/// `dep.hash` is the value being compared.
+selected_projects: std.array_hash_map.Custom(u32, void, struct {
+    fetch: *const Fetch,
+
+    pub fn hash(this: @This(), a: u32) u32 {
+        assert(this.fetch.have_manifest);
+        const dep = &this.fetch.manifest.dependencies.values()[a];
+        const package_hash: Package.Hash = .fromSlice(dep.hash.?);
+        const project_id = package_hash.projectIdOptional().?;
+        return @truncate(project_id.hash());
+    }
+
+    pub fn eql(this: @This(), a: u32, b: u32, _: usize) bool {
+        assert(this.fetch.have_manifest);
+        const a_dep = &this.fetch.manifest.dependencies.values()[a];
+        const b_dep = &this.fetch.manifest.dependencies.values()[b];
+        const a_package_hash: Package.Hash = .fromSlice(a_dep.hash.?);
+        const b_package_hash: Package.Hash = .fromSlice(b_dep.hash.?);
+        const a_project_id = a_package_hash.projectIdOptional().?;
+        const b_project_id = b_package_hash.projectIdOptional().?;
+        return a_project_id.eql(&b_project_id);
+    }
+}, false),
+
 // This field is used by the CLI only, untouched by this file.
 
 /// The module for this `Fetch` tasks's package, which exposes `build.zig` as
@@ -101,6 +126,30 @@ latest_commit: ?git.Oid,
 /// This could be an opaque "userdata" field because this code does not observe
 /// this data in any way but let's have some type safety because we can.
 cli_module: ?*@import("../Maker.zig").CliModule,
+
+pub const Parent = struct {
+    fetch: *const Fetch,
+    dep_index: u32,
+};
+
+const SelectedProjectHashAdapter = struct {
+    fetch: *const Fetch,
+
+    pub fn hash(this: @This(), package_hash: Package.Hash) u32 {
+        assert(this.fetch.have_manifest);
+        const project_id = package_hash.projectIdOptional().?;
+        return @truncate(project_id.hash());
+    }
+
+    pub fn eql(this: @This(), a_package_hash: Package.Hash, b: u32, _: usize) bool {
+        assert(this.fetch.have_manifest);
+        const b_dep = &this.fetch.manifest.dependencies.values()[b];
+        const b_package_hash: Package.Hash = .fromSlice(b_dep.hash.?);
+        const a_project_id = a_package_hash.projectIdOptional().?;
+        const b_project_id = b_package_hash.projectIdOptional().?;
+        return a_project_id.eql(&b_project_id);
+    }
+};
 
 pub const LazyStatus = enum {
     /// Not lazy.
@@ -124,7 +173,7 @@ pub const JobQueue = struct {
     /// It's an array hash map so that it can be sorted before rendering the
     /// dependencies.zig source file.
     /// Protected by `mutex`.
-    table: Table = .{},
+    table: Table = .empty,
     /// `table` may be missing some tasks such as ones that failed, so this
     /// field contains references to all of them.
     /// Protected by `mutex`.
@@ -153,11 +202,15 @@ pub const JobQueue = struct {
     debug_hash: bool,
     mode: Mode,
     /// Set of hashes that will be additionally fetched even if they are marked
-    /// as lazy.
-    unlazy_set: UnlazySet = .{},
+    /// as lazy. Read-only.
+    unlazy_set: UnlazySet = .empty,
     /// Identifies paths that override all packages in the tree with matching
     /// project ids.
-    fork_set: ForkSet = .{},
+    fork_set: ForkSet = .empty,
+    /// Set of package paths into the dependency tree that are exempt from the rule that prevents
+    /// packages from being instantiated with multiple different sets of options. Package names in
+    /// the path are separated by '.'.
+    unversioned: UnversionedSet = .empty,
 
     pub const Mode = enum {
         /// Non-lazy dependencies are always fetched.
@@ -170,10 +223,12 @@ pub const JobQueue = struct {
     pub const UnlazySet = std.array_hash_map.Auto(Package.Hash, void);
     pub const ForkSet = std.array_hash_map.Custom(Fork, void, Fork.Context, false);
 
+    pub const UnversionedSet = std.array_hash_map.String(void);
+
     pub const Fork = struct {
         path: Path,
         manifest_ast: std.zig.Ast,
-        manifest: Package.Manifest,
+        manifest: Manifest,
         uses: usize,
 
         pub const Context = struct {
@@ -207,6 +262,7 @@ pub const JobQueue = struct {
         if (jq.all_fetches.items.len == 0) return;
         const gpa = jq.all_fetches.items[0].arena.child_allocator;
         jq.table.deinit(gpa);
+        jq.unversioned.deinit(gpa);
         // These must be deinitialized in reverse order because subsequent
         // `Fetch` instances are allocated in prior ones' arenas.
         // Sorry, I know it's a bit weird, but it slightly simplifies the
@@ -240,7 +296,7 @@ pub const JobQueue = struct {
             return createEmptyDependenciesSource(w);
         }
 
-        try w.writeAll("pub const packages = struct {\n");
+        try w.writeAll("pub const Dep = struct { []const u8, []const u8 };\npub const packages = struct {\n");
 
         // Ensure the generated .zig file is deterministic.
         jq.table.sortUnstable(@as(struct {
@@ -285,29 +341,36 @@ pub const JobQueue = struct {
             }
 
             try w.print(
-                \\        pub const build_root = "{f}";
+                \\        pub const build_root = {qf};
                 \\
-            , .{std.fmt.alt(fetch.package_root, .formatEscapeString)});
+            , .{fetch.package_root});
 
-            if (fetch.has_build_zig) {
+            if (fetch.has_build_zig) b: {
+                if (fetch.have_manifest) {
+                    const project_id: Package.ProjectId = .init(fetch.manifest.name, fetch.manifest.id);
+                    if (jq.fork_set.getKeyPtrAdapted(project_id, @as(JobQueue.Fork.Adapter, .{}))) |fork| {
+                        try w.print(
+                            \\        pub const build_zig = @import({qf});
+                            \\
+                        , .{fork.path});
+                        break :b;
+                    }
+                }
                 try w.print(
-                    \\        pub const build_zig = @import("{f}");
+                    \\        pub const build_zig = @import({q});
                     \\
-                , .{std.zig.fmtString(hash_slice)});
+                , .{hash_slice});
             }
 
             if (fetch.have_manifest) {
                 const manifest = &fetch.manifest;
                 try w.writeAll(
-                    \\        pub const deps: []const struct { []const u8, []const u8 } = &.{
+                    \\        pub const deps: []const Dep = &.{
                     \\
                 );
-                for (manifest.dependencies.keys(), manifest.dependencies.values()) |name, dep| {
-                    const h = depDigest(fetch.package_root, jq.global_cache, dep) orelse continue;
-                    try w.print(
-                        "            .{{ \"{f}\", \"{f}\" }},\n",
-                        .{ std.zig.fmtString(name), std.zig.fmtString(h.toSlice()) },
-                    );
+                for (manifest.dependencies.keys(), manifest.dependencies.values()) |name, *dep| {
+                    const selected_hash = selectDep(fetch, dep) orelse continue;
+                    try w.print("            .{{ {q}, {q} }},\n", .{ name, selected_hash.toSlice() });
                 }
 
                 try w.writeAll(
@@ -317,7 +380,6 @@ pub const JobQueue = struct {
                 );
             } else {
                 try w.writeAll(
-                    \\        pub const deps: []const struct { []const u8, []const u8 } = &.{};
                     \\    };
                     \\
                 );
@@ -327,7 +389,7 @@ pub const JobQueue = struct {
         try w.writeAll(
             \\};
             \\
-            \\pub const root_deps: []const struct { []const u8, []const u8 } = &.{
+            \\pub const root_deps: []const Dep = &.{
             \\
         );
 
@@ -335,20 +397,18 @@ pub const JobQueue = struct {
         assert(root_fetch.have_manifest);
         const root_manifest = &root_fetch.manifest;
 
-        for (root_manifest.dependencies.keys(), root_manifest.dependencies.values()) |name, dep| {
+        for (root_manifest.dependencies.keys(), root_manifest.dependencies.values()) |name, *dep| {
             const h = depDigest(root_fetch.package_root, jq.global_cache, dep) orelse continue;
-            try w.print(
-                "    .{{ \"{f}\", \"{f}\" }},\n",
-                .{ std.zig.fmtString(name), std.zig.fmtString(h.toSlice()) },
-            );
+            try w.print("    .{{ {q}, {q} }},\n", .{ name, h.toSlice() });
         }
         try w.writeAll("};\n");
     }
 
     pub fn createEmptyDependenciesSource(w: *Io.Writer) Io.Writer.Error!void {
         try w.writeAll(
+            \\pub const Dep = struct { []const u8, []const u8 };
             \\pub const packages = struct {};
-            \\pub const root_deps: []const struct { []const u8, []const u8 } = &.{};
+            \\pub const root_deps: []const Dep = &.{};
             \\
         );
     }
@@ -404,7 +464,7 @@ pub const JobQueue = struct {
 
         {
             var walker = try pkg_dir.walk(gpa);
-            defer walker.deinit();
+            defer walker.deinit(io);
 
             while (try walker.next(io)) |entry| {
                 const symlink = switch (entry.kind) {
@@ -444,8 +504,10 @@ pub const JobQueue = struct {
             error.WriteFailed => return file_writer.err.?,
         };
 
-        var archiver: std.tar.Writer = .{ .underlying_writer = &compress.writer };
-        archiver.prefix = pkg_hash_slice;
+        var archiver: std.tar.Writer = .{
+            .underlying_writer = &compress.writer,
+            .prefix = pkg_hash_slice,
+        };
 
         var file_read_buffer: [4096]u8 = undefined;
         var link_buf: [fs.max_path_bytes]u8 = undefined;
@@ -462,7 +524,7 @@ pub const JobQueue = struct {
                 var file = try pkg_dir.openFile(io, entry_path, .{});
                 defer file.close(io);
                 var file_reader: Io.File.Reader = .init(file, io, &file_read_buffer);
-                archiver.writeFile(entry_path, &file_reader, 0) catch |err| switch (err) {
+                archiver.writeFile(entry_path, &file_reader, .{}) catch |err| switch (err) {
                     error.ReadFailed => return file_reader.err.?,
                     error.WriteFailed => return file_writer.err.?,
                     else => |e| return e,
@@ -497,12 +559,14 @@ pub const Location = union(enum) {
     relative_path: Path,
     /// Recursive Fetch tasks will never use this Location, but it may be
     /// passed in by the CLI. Indicates the file contents here should be copied
-    /// into the global package cache. It may be a file relative to the cwd or
-    /// absolute, in which case it should be treated exactly like a `file://`
-    /// URL, or a directory, in which case it should be treated as an
-    /// already-unpacked directory (but still needs to be copied into the
-    /// global package cache and have inclusion rules applied).
-    path_or_url: []const u8,
+    /// into the global package cache. It may be:
+    /// - a URL
+    /// - a file relative to the cwd or absolute, in which case it should be treated exactly like a
+    ///   `file://` URL
+    /// - a directory, in which case it should be treated as an already-unpacked directory (but
+    ///   still needs to be copied into the global package cache and have inclusion rules applied).
+    /// - a package hash, in which case it only succeeds if already globally-cached.
+    cli_arg: []const u8,
 
     pub const Remote = struct {
         url: []const u8,
@@ -513,12 +577,10 @@ pub const Location = union(enum) {
 };
 
 pub const RunError = error{
-    OutOfMemory,
-    Canceled,
     /// This error code is intended to be handled by inspecting the
     /// `error_bundle` field.
     FetchFailed,
-};
+} || Io.Cancelable || Allocator.Error;
 
 pub fn run(f: *Fetch) RunError!void {
     const job_queue = f.job_queue;
@@ -526,6 +588,8 @@ pub fn run(f: *Fetch) RunError!void {
     const eb = &f.error_bundle;
     const arena = f.arena.allocator();
     const gpa = f.arena.child_allocator;
+
+    var resource_buffer: [init_resource_buffer_size]u8 = undefined;
 
     eb.* = try .init(gpa);
 
@@ -537,10 +601,10 @@ pub fn run(f: *Fetch) RunError!void {
     const remote = switch (f.location) {
         .relative_path => |pkg_root| {
             if (fs.path.isAbsolute(pkg_root.sub_path)) return f.fail(
-                f.location_tok,
+                f.locationTok(),
                 try eb.addString("expected path relative to build root; found absolute path"),
             );
-            if (f.hash_tok.unwrap()) |hash_tok| return f.fail(
+            if (f.hashTok()) |hash_tok| return f.fail(
                 hash_tok,
                 try eb.addString("path-based dependencies are not hashed"),
             );
@@ -553,8 +617,8 @@ pub fn run(f: *Fetch) RunError!void {
             assert(job_queue.local_storage != null);
             assert(pkg_root.root_dir.eql(f.remote_package_root.root_dir));
             if (!std.mem.startsWith(u8, pkg_root.sub_path, f.remote_package_root.sub_path)) return f.fail(
-                f.location_tok,
-                try eb.printString("dependency path outside project: '{f}'", .{pkg_root}),
+                f.locationTok(),
+                try eb.printString("dependency path outside project: {qf}", .{pkg_root}),
             );
             f.package_root = pkg_root;
             try loadManifest(f, pkg_root);
@@ -563,39 +627,46 @@ pub fn run(f: *Fetch) RunError!void {
             return queueJobsForDeps(f);
         },
         .remote => |remote| remote,
-        .path_or_url => |path_or_url| {
-            if (Io.Dir.cwd().openDir(io, path_or_url, .{ .iterate = true })) |dir| {
+        .cli_arg => |cli_arg| {
+            const dir_err = if (Io.Dir.cwd().openDir(io, cli_arg, .{ .iterate = true })) |dir| {
                 var resource: Resource = .{ .dir = dir };
-                return f.runResource(path_or_url, &resource, null, false);
-            } else |dir_err| {
-                var server_header_buffer: [init_resource_buffer_size]u8 = undefined;
+                return f.runResource(cli_arg, &resource, null, false);
+            } else |err| err;
 
-                const file_err = if (dir_err == error.NotDir) e: {
-                    if (Io.Dir.cwd().openFile(io, path_or_url, .{})) |file| {
-                        var resource: Resource = .{ .file = file.reader(io, &server_header_buffer) };
-                        return f.runResource(path_or_url, &resource, null, false);
-                    } else |err| break :e err;
-                } else dir_err;
+            const file_err = if (dir_err == error.NotDir) e: {
+                if (Io.Dir.cwd().openFile(io, cli_arg, .{})) |file| {
+                    var resource: Resource = .{ .file = file.reader(io, &resource_buffer) };
+                    return f.runResource(cli_arg, &resource, null, false);
+                } else |err| break :e err;
+            } else dir_err;
 
-                const uri = std.Uri.parse(path_or_url) catch |uri_err| {
-                    return f.fail(0, try eb.printString(
-                        "'{s}' could not be recognized as a file path ({t}) or an URL ({t})",
-                        .{ path_or_url, file_err, uri_err },
-                    ));
-                };
+            const uri_err = if (std.Uri.parse(cli_arg)) |uri| {
                 var resource: Resource = undefined;
-                try f.initResource(uri, &resource, &server_header_buffer);
+                try f.initResource(uri, &resource, &resource_buffer);
                 return f.runResource(try uri.path.toRawMaybeAlloc(arena), &resource, null, false);
+            } else |err| err;
+
+            const package_hash_validation = Package.Hash.validate(cli_arg);
+            if (package_hash_validation == .ok) {
+                runResourceFromGlobalCache(f, .fromSlice(cli_arg), &resource_buffer) catch |err| switch (err) {
+                    else => |e| return e,
+                    error.FileNotFound => {
+                        return f.fail(0, try eb.printString("package {s} not found in global cache", .{cli_arg}));
+                    },
+                };
+                return;
             }
+            return f.fail(0, try eb.printString(
+                "{q} could not be recognized as a file path ({t}), an URL ({t}), or a package hash ({t})",
+                .{ cli_arg, file_err, uri_err, package_hash_validation },
+            ));
         },
     };
-
-    var resource_buffer: [init_resource_buffer_size]u8 = undefined;
 
     if (remote.hash) |expected_hash| {
         const expected_project_id: Package.ProjectId = expected_hash.projectId();
         if (job_queue.fork_set.getKeyPtrAdapted(expected_project_id, @as(JobQueue.Fork.Adapter, .{}))) |fork| {
-            log.debug("using fork {f} for {s}", .{ fork.path, fork.manifest.name });
+            log.debug("using fork {f} for {s} ({s})", .{ fork.path, f.name, expected_hash.toSlice() });
             fork.uses += 1;
             f.package_root = fork.path;
             f.remote_package_root = f.package_root;
@@ -621,8 +692,8 @@ pub fn run(f: *Fetch) RunError!void {
                 error.FileNotFound => {
                     log.debug("FileNotFound: {f}", .{package_root});
                     if (job_queue.read_only and f.lazy_status == .eager) return f.fail(
-                        f.name_tok,
-                        try eb.printString("package not found at '{f}'", .{package_root}),
+                        f.parentDep().?.name_tok,
+                        try eb.printString("package not found at {qf}", .{package_root}),
                     );
                 },
                 error.Canceled => |e| return e,
@@ -637,29 +708,8 @@ pub fn run(f: *Fetch) RunError!void {
             }
         }
 
-        // Check global cache before remote fetch.
-        const cached_tarball_sub_path = try std.fmt.allocPrint(arena, "p/{s}.tar.gz", .{expected_hash.toSlice()});
-        const cached_tarball_path: Path = .{
-            .root_dir = job_queue.global_cache,
-            .sub_path = cached_tarball_sub_path,
-        };
-        if (cached_tarball_path.root_dir.handle.openFile(io, cached_tarball_path.sub_path, .{})) |file| {
-            log.debug("found global cached tarball {f}", .{cached_tarball_path});
-            var resource: Resource = .{ .file = file.reader(io, &resource_buffer) };
-            return f.runResource(cached_tarball_sub_path, &resource, remote.hash, true);
-        } else |err| switch (err) {
-            error.FileNotFound => log.debug("FileNotFound: {f}", .{cached_tarball_path}),
-            error.Canceled => |e| return e,
-            else => |e| {
-                try eb.addRootErrorMessage(.{
-                    .msg = try eb.printString("unable to open globally cached package {f}: {t}", .{
-                        cached_tarball_path, e,
-                    }),
-                });
-                return error.FetchFailed;
-            },
-        }
-
+        // Even if the package is globally, cached, we do not want to copy lazy packages locally
+        // unless actually needed.
         switch (f.lazy_status) {
             .eager => {},
             .available => if (!job_queue.unlazy_set.contains(expected_hash)) {
@@ -668,22 +718,63 @@ pub fn run(f: *Fetch) RunError!void {
             },
             .unavailable => unreachable,
         }
+
+        if (runResourceFromGlobalCache(f, expected_hash, &resource_buffer)) |_| {
+            return;
+        } else |err| switch (err) {
+            else => |e| return e,
+            error.FileNotFound => {},
+        }
     } else if (job_queue.read_only) {
         try eb.addRootErrorMessage(.{
             .msg = try eb.addString("dependency is missing hash field"),
-            .src_loc = try f.srcLoc(f.location_tok),
+            .src_loc = try f.srcLoc(f.locationTok()),
         });
         return error.FetchFailed;
     }
 
     // Fetch and unpack the remote into a temporary directory.
     const uri = std.Uri.parse(remote.url) catch |err| return f.fail(
-        f.location_tok,
+        f.locationTok(),
         try eb.printString("invalid URI: {t}", .{err}),
     );
     var resource: Resource = undefined;
     try f.initResource(uri, &resource, &resource_buffer);
     return f.runResource(try uri.path.toRawMaybeAlloc(arena), &resource, remote.hash, false);
+}
+
+fn runResourceFromGlobalCache(
+    f: *Fetch,
+    expected_hash: Package.Hash,
+    resource_buffer: []u8,
+) (RunError || error{FileNotFound})!void {
+    const job_queue = f.job_queue;
+    const io = job_queue.io;
+    const arena = f.arena.allocator();
+    const eb = &f.error_bundle;
+    const cached_tarball_sub_path = try std.fmt.allocPrint(arena, "p{c}{s}.tar.gz", .{
+        fs.path.sep, expected_hash.toSlice(),
+    });
+    const cached_tarball_path: Path = .{
+        .root_dir = job_queue.global_cache,
+        .sub_path = cached_tarball_sub_path,
+    };
+    if (cached_tarball_path.root_dir.handle.openFile(io, cached_tarball_path.sub_path, .{})) |file| {
+        log.debug("found global cached tarball {f}", .{cached_tarball_path});
+        var resource: Resource = .{ .file = file.reader(io, resource_buffer) };
+        return f.runResource(cached_tarball_sub_path, &resource, expected_hash, true);
+    } else |err| switch (err) {
+        error.FileNotFound => log.debug("FileNotFound: {f}", .{cached_tarball_path}),
+        error.Canceled => |e| return e,
+        else => |e| {
+            try eb.addRootErrorMessage(.{
+                .msg = try eb.printString("unable to open globally cached package {f}: {t}", .{
+                    cached_tarball_path, e,
+                }),
+            });
+            return error.FetchFailed;
+        },
+    }
 }
 
 pub fn deinit(f: *Fetch) void {
@@ -730,7 +821,7 @@ fn runResource(
                     .open_options = .{ .iterate = true },
                 }) catch |err| {
                     try eb.addRootErrorMessage(.{
-                        .msg = try eb.printString("unable to create temporary directory '{f}': {t}", .{
+                        .msg = try eb.printString("failed to create temporary directory {qf}: {t}", .{
                             tmp_directory_path, err,
                         }),
                     });
@@ -752,7 +843,7 @@ fn runResource(
         try loadManifest(f, pkg_path);
 
         const filter: Filter = .{
-            .include_paths = if (f.have_manifest) f.manifest.paths else .{},
+            .include_paths = if (f.have_manifest) f.manifest.paths else if (f.parentDep()) |dep| dep.paths else .empty,
         };
 
         // Ignore errors that were excluded by manifest, such as failure to
@@ -807,22 +898,27 @@ fn runResource(
         };
     }
 
-    // Validate the computed hash against the expected hash. If invalid, this
-    // job is done.
+    // Validate the computed hash against the expected hash. If invalid, this job is done.
 
     if (remote_hash) |declared_hash| {
-        const hash_tok = f.hash_tok.unwrap().?;
         if (!computed_package_hash.eql(&declared_hash)) {
-            return f.fail(hash_tok, try eb.printString(
-                "hash mismatch: manifest declares {s} but the fetched package has {s}",
-                .{ declared_hash.toSlice(), computed_package_hash.toSlice() },
-            ));
+            if (f.hashTok()) |hash_tok| {
+                return f.fail(hash_tok, try eb.printString(
+                    "hash mismatch: manifest declares {s} but the fetched package has {s}",
+                    .{ declared_hash.toSlice(), computed_package_hash.toSlice() },
+                ));
+            } else {
+                return f.fail(0, try eb.printString(
+                    "global package {s} corrupt; computed hash is {s}",
+                    .{ declared_hash.toSlice(), computed_package_hash.toSlice() },
+                ));
+            }
         }
     } else if (!f.omit_missing_hash_error) {
         const notes_len = 1;
         try eb.addRootErrorMessage(.{
             .msg = try eb.addString("dependency is missing hash field"),
-            .src_loc = try f.srcLoc(f.location_tok),
+            .src_loc = try f.srcLoc(f.locationTok()),
             .notes_len = notes_len,
         });
         const notes_start = try eb.reserveNotes(notes_len);
@@ -846,9 +942,17 @@ pub fn computedPackageHash(f: *const Fetch) Package.Hash {
         const version: []const u8 = std.mem.print(&version_buffer, "{f}", .{man.version}) catch &version_buffer;
         return .init(f.computed_hash.digest, man.name, version, man.id, saturated_size);
     }
-    // In the future build.zig.zon fields will be added to allow overriding these values
-    // for naked tarballs.
-    return .init(f.computed_hash.digest, "N", "V", 0xffff, saturated_size);
+    // Previous version of Zig did not use f.name to affect the package hash, so
+    // allow the user to opt in by only doing that if they specify a version.
+    var version_buffer: [Manifest.max_version_len]u8 = undefined;
+    const no_fingerprint = Package.ProjectId.no_fingerprint;
+    if (f.parentDep()) |dep| {
+        if (dep.version_tok != .none) {
+            const v = std.mem.print(&version_buffer, "{f}", .{dep.version}) catch unreachable;
+            return .init(f.computed_hash.digest, f.depName(), v, no_fingerprint, saturated_size);
+        }
+    }
+    return .init(f.computed_hash.digest, "N", "V", no_fingerprint, saturated_size);
 }
 
 /// `computeHash` gets a free check for the existence of `build.zig`, but when
@@ -885,19 +989,29 @@ fn loadManifest(f: *Fetch, pkg_root: Path) RunError!void {
         &f.manifest_ast,
         eb,
         &f.manifest,
-        f.allow_missing_paths_field,
+        f.allow_missing_package_fields,
     ) catch |err| switch (err) {
         error.FileNotFound => return,
         error.Canceled => |e| return e,
         error.ErrorsBundled => return error.FetchFailed,
         else => |e| {
             try eb.addRootErrorMessage(.{
-                .msg = try eb.printString("unable to load package manifest '{f}': {t}", .{ manifest_path, e }),
+                .msg = try eb.printString("unable to load package manifest {qf}: {t}", .{ manifest_path, e }),
             });
             return error.FetchFailed;
         },
     };
     f.have_manifest = true;
+
+    if (f.parentDep()) |dep| {
+        if (dep.paths_tok.unwrap()) |tok| {
+            return f.fail(tok, try eb.printString("paths provided for package containing {s}", .{Manifest.basename}));
+        }
+
+        if (dep.version_tok.unwrap()) |tok| {
+            return f.fail(tok, try eb.printString("version provided for package containing {s}", .{Manifest.basename}));
+        }
+    }
 }
 
 fn queueJobsForDeps(f: *Fetch) RunError!void {
@@ -915,13 +1029,14 @@ fn queueJobsForDeps(f: *Fetch) RunError!void {
         const cache_root = f.job_queue.global_cache;
         const dep_names = manifest.dependencies.keys();
         const deps = manifest.dependencies.values();
-        // Grab the new tasks into a temporary buffer so we can unlock that mutex
-        // as fast as possible.
-        // This overallocates any fetches that get skipped by the `continue` in the
-        // loop below.
+        // Grab the new tasks into a temporary buffer so we can unlock that mutex as fast as
+        // possible.
+        // This overallocates any fetches that get skipped by the `continue` in the loop below.
         const new_fetches = try parent_arena.alloc(Fetch, deps.len);
         const prog_names = try parent_arena.alloc([]const u8, deps.len);
         var new_fetch_index: usize = 0;
+
+        try f.selected_projects.ensureUnusedCapacityContext(parent_arena, deps.len, .{ .fetch = f });
 
         try f.job_queue.mutex.lock(io);
         defer f.job_queue.mutex.unlock(io);
@@ -940,12 +1055,24 @@ fn queueJobsForDeps(f: *Fetch) RunError!void {
         //   - Hash is added to the table based on the path alone before
         //     calling run(); no need to add it again.
         //
-        // If we add a dep as lazy and then later try to add the same dep as eager,
-        // eagerness takes precedence and the existing entry is updated and re-scheduled
-        // for fetching.
+        // If we add a dep as lazy and then later try to add the same dep as eager, eagerness must
+        // take precedence. To implement this, a new fetch is created for the eager one and the old
+        // lazy entry is also kept around, however, the table is updated with the new one. This
+        // means that certain properties must be inherited.
 
-        for (dep_names, deps) |dep_name, dep| {
-            var promoted_existing_to_eager = false;
+        for (dep_names, deps, 0..) |dep_name, dep, dep_index_usize| {
+            const dep_index: u32 = @intCast(dep_index_usize);
+            const full_dep_name = if (f.name.len == 0)
+                dep_name
+            else
+                try std.mem.join(parent_arena, ".", &.{ f.name, dep_name });
+
+            try f.job_queue.unversioned.ensureUnusedCapacity(gpa, dep.unversioned.count());
+            for (dep.unversioned.keys()) |pkg_path| {
+                const full_pkg_path = try std.mem.join(parent_arena, ".", &.{ full_dep_name, pkg_path });
+                f.job_queue.unversioned.putAssumeCapacity(full_pkg_path, {});
+            }
+
             const new_fetch = &new_fetches[new_fetch_index];
             const location: Location = switch (dep.location) {
                 .url => |url| .{
@@ -955,17 +1082,27 @@ fn queueJobsForDeps(f: *Fetch) RunError!void {
                             const h = dep.hash orelse break :h null;
                             const pkg_hash: Package.Hash = .fromSlice(h);
                             if (h.len == 0) break :h pkg_hash;
-                            const gop = f.job_queue.table.getOrPutAssumeCapacity(pkg_hash);
+                            const selected_hash = s: {
+                                if (pkg_hash.projectId().isNaked()) break :s pkg_hash;
+                                if (selectPackageOptional(f, pkg_hash)) |selected| {
+                                    log.debug("package selection: {s} -> {s}", .{ h, selected.toSlice() });
+                                    break :s selected;
+                                }
+                                f.selected_projects.putAssumeCapacityContext(dep_index, {}, .{ .fetch = f });
+                                break :s pkg_hash;
+                            };
+                            const gop = f.job_queue.table.getOrPutAssumeCapacity(selected_hash);
                             if (gop.found_existing) {
                                 if (!dep.lazy and gop.value_ptr.*.lazy_status != .eager) {
-                                    gop.value_ptr.*.lazy_status = .eager;
-                                    promoted_existing_to_eager = true;
+                                    log.debug("promoting {s} to eager", .{selected_hash.toSlice()});
+                                    // Certain properties might need to be inherited here. No known
+                                    // properties exist currently.
                                 } else {
                                     continue;
                                 }
                             }
                             gop.value_ptr.* = new_fetch;
-                            break :h pkg_hash;
+                            break :h selected_hash;
                         },
                     },
                 },
@@ -975,40 +1112,33 @@ fn queueJobsForDeps(f: *Fetch) RunError!void {
                     const new_root = try f.package_root.resolvePosix(parent_arena, rel_path);
                     const pkg_hash = relativePathDigest(new_root, cache_root);
                     const gop = f.job_queue.table.getOrPutAssumeCapacity(pkg_hash);
-                    if (gop.found_existing) {
-                        if (!dep.lazy and gop.value_ptr.*.lazy_status != .eager) {
-                            gop.value_ptr.*.lazy_status = .eager;
-                            promoted_existing_to_eager = true;
-                        } else {
-                            continue;
-                        }
-                    }
+                    if (gop.found_existing) continue;
                     gop.value_ptr.* = new_fetch;
                     break :l .{ .relative_path = new_root };
                 },
             };
-            prog_names[new_fetch_index] = dep_name;
+            prog_names[new_fetch_index] = full_dep_name;
             new_fetch_index += 1;
-            if (!promoted_existing_to_eager) {
-                f.job_queue.all_fetches.appendAssumeCapacity(new_fetch);
-            }
+            f.job_queue.all_fetches.appendAssumeCapacity(new_fetch);
             new_fetch.* = .{
+                .parent = .{
+                    .fetch = f,
+                    .dep_index = dep_index,
+                },
+                .selected_projects = .empty,
                 .arena = std.heap.ArenaAllocator.init(gpa),
                 .location = location,
-                .location_tok = dep.location_tok,
-                .hash_tok = dep.hash_tok,
-                .name_tok = dep.name_tok,
+                .name = full_dep_name,
                 .lazy_status = switch (f.job_queue.mode) {
                     .needed => if (dep.lazy) .available else .eager,
                     .all => .eager,
                 },
                 .parent_package_root = f.package_root,
                 .remote_package_root = f.remote_package_root,
-                .parent_manifest_ast = &f.manifest_ast,
                 .prog_node = f.prog_node,
                 .job_queue = f.job_queue,
                 .omit_missing_hash_error = false,
-                .allow_missing_paths_field = true,
+                .allow_missing_package_fields = false,
                 .use_latest_commit = false,
 
                 .package_root = undefined,
@@ -1036,6 +1166,27 @@ fn queueJobsForDeps(f: *Fetch) RunError!void {
     }
 }
 
+fn selectPackageOptional(start: *const Fetch, pkg_hash: Package.Hash) ?Package.Hash {
+    if (start.parent) |parent| {
+        var fetch = parent.fetch;
+        while (true) {
+            if (fetch.selected_projects.getKeyAdapted(pkg_hash, @as(SelectedProjectHashAdapter, .{
+                .fetch = fetch,
+            }))) |selected_dep_index| {
+                const selected_dep = &fetch.manifest.dependencies.values()[selected_dep_index];
+                const selected_package_hash: Package.Hash = .fromSlice(selected_dep.hash.?);
+                return selected_package_hash;
+            }
+            fetch = if (fetch.parent) |p| p.fetch else break;
+        }
+    }
+    return null;
+}
+
+fn selectPackage(start: *const Fetch, pkg_hash: Package.Hash) Package.Hash {
+    return selectPackageOptional(start, pkg_hash) orelse pkg_hash;
+}
+
 pub fn relativePathDigest(pkg_root: Path, cache_root: Directory) Package.Hash {
     return .initPath(pkg_root.sub_path, pkg_root.root_dir.eql(cache_root));
 }
@@ -1058,7 +1209,7 @@ fn srcLoc(
     f: *Fetch,
     tok: std.zig.Ast.TokenIndex,
 ) Allocator.Error!ErrorBundle.SourceLocationIndex {
-    const ast = f.parent_manifest_ast orelse return .none;
+    const ast = if (f.parent) |p| p.fetch.manifest_ast else return .none;
     const eb = &f.error_bundle;
     const start_loc = ast.tokenLocation(0, tok);
     const src_path = try eb.printString("{f}" ++ fs.path.sep_str ++ Manifest.basename, .{f.parent_package_root});
@@ -1198,7 +1349,7 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
     if (ascii.eqlIgnoreCase(uri.scheme, "file")) {
         const path = try uri.path.toRawMaybeAlloc(arena);
         const file = f.parent_package_root.openFile(io, path, .{}) catch |err| {
-            return f.fail(f.location_tok, try eb.printString("unable to open {f}/{s}: {t}", .{
+            return f.fail(f.locationTok(), try eb.printString("unable to open {f}/{s}: {t}", .{
                 f.parent_package_root, path, err,
             }));
         };
@@ -1213,7 +1364,7 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
     {
         resource.* = .{ .http_request = .{
             .request = http_client.request(.GET, uri, .{}) catch |err|
-                return f.fail(f.location_tok, try eb.printString("server connection failed: {t}", .{err})),
+                return f.fail(f.locationTok(), try eb.printString("server connection failed: {t}", .{err})),
             .response = undefined,
             .transfer_buffer = reader_buffer,
             .decompress_buffer = &.{},
@@ -1223,20 +1374,20 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
         errdefer request.deinit();
 
         request.sendBodiless() catch |err|
-            return f.fail(f.location_tok, try eb.printString("HTTP request failed: {t}", .{err}));
+            return f.fail(f.locationTok(), try eb.printString("HTTP request failed: {t}", .{err}));
 
         var redirect_buffer: [8000]u8 = undefined;
         const response = &resource.http_request.response;
         response.* = request.receiveHead(&redirect_buffer) catch |err| switch (err) {
             error.ReadFailed => {
-                return f.fail(f.location_tok, try eb.printString("HTTP response read failure: {t}", .{
+                return f.fail(f.locationTok(), try eb.printString("HTTP response read failure: {t}", .{
                     request.connection.?.getReadError().?,
                 }));
             },
-            else => |e| return f.fail(f.location_tok, try eb.printString("invalid HTTP response: {t}", .{e})),
+            else => |e| return f.fail(f.locationTok(), try eb.printString("invalid HTTP response: {t}", .{e})),
         };
 
-        if (response.head.status != .ok) return f.fail(f.location_tok, try eb.printString(
+        if (response.head.status != .ok) return f.fail(f.locationTok(), try eb.printString(
             "bad HTTP response code: '{d} {s}'",
             .{ response.head.status, response.head.status.phrase() orelse "" },
         ));
@@ -1252,7 +1403,7 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
         transport_uri.scheme = uri.scheme["git+".len..];
         var session = git.Session.init(arena, http_client, transport_uri, reader_buffer) catch |err| {
             return f.fail(
-                f.location_tok,
+                f.locationTok(),
                 try eb.printString("unable to discover remote git server capabilities: {t}", .{err}),
             );
         };
@@ -1262,18 +1413,18 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
                 if (uri.fragment) |fragment| try fragment.toRawMaybeAlloc(arena) else "HEAD";
             if (git.Oid.parseAny(want_ref)) |oid| break :want_oid oid else |_| {}
 
-            const want_ref_head = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{want_ref});
-            const want_ref_tag = try std.fmt.allocPrint(arena, "refs/tags/{s}", .{want_ref});
+            const want_ref_head = try arena.print("refs/heads/{s}", .{want_ref});
+            const want_ref_tag = try arena.print("refs/tags/{s}", .{want_ref});
 
             var ref_iterator: git.Session.RefIterator = undefined;
             session.listRefs(&ref_iterator, .{
                 .ref_prefixes = &.{ want_ref, want_ref_head, want_ref_tag },
                 .include_peeled = true,
                 .buffer = reader_buffer,
-            }) catch |err| return f.fail(f.location_tok, try eb.printString("unable to list refs: {t}", .{err}));
+            }) catch |err| return f.fail(f.locationTok(), try eb.printString("unable to list refs: {t}", .{err}));
             defer ref_iterator.deinit();
             while (ref_iterator.next() catch |err| {
-                return f.fail(f.location_tok, try eb.printString(
+                return f.fail(f.locationTok(), try eb.printString(
                     "unable to iterate refs: {s}",
                     .{@errorName(err)},
                 ));
@@ -1285,7 +1436,7 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
                     break :want_oid ref.peeled orelse ref.oid;
                 }
             }
-            return f.fail(f.location_tok, try eb.printString("ref not found: {s}", .{want_ref}));
+            return f.fail(f.locationTok(), try eb.printString("ref not found: {s}", .{want_ref}));
         };
         if (f.use_latest_commit) {
             f.latest_commit = want_oid;
@@ -1293,7 +1444,7 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
             const notes_len = 1;
             try eb.addRootErrorMessage(.{
                 .msg = try eb.addString("url field is missing an explicit ref"),
-                .src_loc = try f.srcLoc(f.location_tok),
+                .src_loc = try f.srcLoc(f.locationTok()),
                 .notes_len = notes_len,
             });
             const notes_start = try eb.reserveNotes(notes_len);
@@ -1315,14 +1466,14 @@ fn initResource(f: *Fetch, uri: std.Uri, resource: *Resource, reader_buffer: []u
         } };
         const fetch_stream = &resource.git.fetch_stream;
         session.fetch(fetch_stream, &.{want_oid_hex}, reader_buffer) catch |err| {
-            return f.fail(f.location_tok, try eb.printString("unable to create fetch stream: {t}", .{err}));
+            return f.fail(f.locationTok(), try eb.printString("unable to create fetch stream: {t}", .{err}));
         };
         errdefer fetch_stream.deinit(fetch_stream);
 
         return;
     }
 
-    return f.fail(f.location_tok, try eb.printString("unsupported URL scheme: {s}", .{uri.scheme}));
+    return f.fail(f.locationTok(), try eb.printString("unsupported URL scheme: {s}", .{uri.scheme}));
 }
 
 fn unpackResource(
@@ -1334,14 +1485,14 @@ fn unpackResource(
     const eb = &f.error_bundle;
     const file_type = switch (resource.*) {
         .file => FileType.fromPath(uri_path) orelse
-            return f.fail(f.location_tok, try eb.printString("unknown file type: '{s}'", .{uri_path})),
+            return f.fail(f.locationTok(), try eb.printString("unknown file type: {q}", .{uri_path})),
 
         .http_request => |*http_request| ft: {
             const head = &http_request.response.head;
 
             // Content-Type takes first precedence.
             const content_type = head.content_type orelse
-                return f.fail(f.location_tok, try eb.addString("missing 'Content-Type' header"));
+                return f.fail(f.locationTok(), try eb.addString("missing Content-Type header"));
 
             // Extract the MIME type, ignoring charset and boundary directives
             const mime_type_end = std.mem.find(u8, content_type, ";") orelse content_type.len;
@@ -1375,8 +1526,8 @@ fn unpackResource(
             if (!ascii.eqlIgnoreCase(mime_type, "application/octet-stream") and
                 !ascii.eqlIgnoreCase(mime_type, "application/x-compressed"))
             {
-                return f.fail(f.location_tok, try eb.printString(
-                    "unrecognized 'Content-Type' header: '{s}'",
+                return f.fail(f.locationTok(), try eb.printString(
+                    "unrecognized Content-Type header: {q}",
                     .{content_type},
                 ));
             }
@@ -1384,8 +1535,8 @@ fn unpackResource(
             // Next, the filename from 'content-disposition: attachment' takes precedence.
             if (head.content_disposition) |cd_header| {
                 break :ft FileType.fromContentDisposition(cd_header) orelse {
-                    return f.fail(f.location_tok, try eb.printString(
-                        "unsupported Content-Disposition header value: '{s}' for Content-Type=application/octet-stream",
+                    return f.fail(f.locationTok(), try eb.printString(
+                        "unsupported Content-Disposition header value: {q} for Content-Type=application/octet-stream",
                         .{cd_header},
                     ));
                 };
@@ -1393,7 +1544,7 @@ fn unpackResource(
 
             // Finally, the path from the URI is used.
             break :ft FileType.fromPath(uri_path) orelse {
-                return f.fail(f.location_tok, try eb.printString("unknown file type: '{s}'", .{uri_path}));
+                return f.fail(f.locationTok(), try eb.printString("unknown file type: {q}", .{uri_path}));
             };
         },
 
@@ -1401,7 +1552,7 @@ fn unpackResource(
 
         .dir => |dir| {
             f.recursiveDirectoryCopy(dir, tmp_directory.handle) catch |err| {
-                return f.fail(f.location_tok, try eb.printString("unable to copy directory '{s}': {t}", .{
+                return f.fail(f.locationTok(), try eb.printString("unable to copy directory {q}: {t}", .{
                     uri_path, err,
                 }));
             };
@@ -1421,7 +1572,7 @@ fn unpackResource(
         .@"tar.xz" => {
             const gpa = f.arena.child_allocator;
             var decompress = std.compress.xz.Decompress.init(resource.reader(), gpa, &.{}) catch |err|
-                return f.fail(f.location_tok, try eb.printString("unable to decompress tarball: {t}", .{err}));
+                return f.fail(f.locationTok(), try eb.printString("unable to decompress tarball: {t}", .{err}));
             defer decompress.deinit();
             return try unpackTarball(f, tmp_directory.handle, &decompress.reader);
         },
@@ -1436,10 +1587,10 @@ fn unpackResource(
         },
         .git_pack => return unpackGitPack(f, tmp_directory.handle, &resource.git) catch |err| switch (err) {
             error.FetchFailed, error.OutOfMemory => |e| return e,
-            else => |e| return f.fail(f.location_tok, try eb.printString("unable to unpack git files: {t}", .{e})),
+            else => |e| return f.fail(f.locationTok(), try eb.printString("unable to unpack git files: {t}", .{e})),
         },
         .zip => return unzip(f, tmp_directory.handle, resource.reader()) catch |err| switch (err) {
-            error.ReadFailed => return f.fail(f.location_tok, try eb.printString(
+            error.ReadFailed => return f.fail(f.locationTok(), try eb.printString(
                 "failed reading resource: {t}",
                 .{err},
             )),
@@ -1453,15 +1604,14 @@ fn unpackTarball(f: *Fetch, out_dir: Io.Dir, reader: *Io.Reader) RunError!Unpack
     const arena = f.arena.allocator();
     const io = f.job_queue.io;
 
-    var diagnostics: std.tar.Diagnostics = .{ .allocator = arena };
+    var diagnostics: std.tar.Diagnostics = .{ .arena = arena };
 
-    std.tar.extract(io, out_dir, reader, .{
-        .diagnostics = &diagnostics,
+    std.tar.extractDiagnostics(io, out_dir, reader, &diagnostics, .{
         .strip_components = 0,
         .mode_mode = .ignore,
         .exclude_empty_directories = true,
     }) catch |err| return f.fail(
-        f.location_tok,
+        f.locationTok(),
         try eb.printString("unable to unpack tarball to temporary directory: {t}", .{err}),
     );
 
@@ -1470,10 +1620,17 @@ fn unpackTarball(f: *Fetch, out_dir: Io.Dir, reader: *Io.Reader) RunError!Unpack
         try res.allocErrors(arena, diagnostics.errors.items.len, "unable to unpack tarball");
         for (diagnostics.errors.items) |item| {
             switch (item) {
-                .unable_to_create_file => |i| res.unableToCreateFile(stripRoot(i.file_name, res.root_dir), i.code),
+                .create_file_failed => |i| res.unableToCreateFile(stripRoot(i.path, res.root_dir), i.code),
+                .create_dir_path_failed => |i| res.createDirPathFailed(stripRoot(i.path, res.root_dir), i.code),
+                .writing_file_failed => |i| res.writingFileFailed(stripRoot(i.path, res.root_dir), i.code),
                 .unable_to_create_sym_link => |i| res.unableToCreateSymLink(stripRoot(i.file_name, res.root_dir), i.link_name, i.code),
                 .unsupported_file_type => |i| res.unsupportedFileType(stripRoot(i.file_name, res.root_dir), @backingInt(i.file_type)),
-                .components_outside_stripped_prefix => unreachable, // unreachable with strip_components = 0
+                .components_outside_stripped_prefix => {
+                    // Safe to skip because, by definition, if it is outside the tarball prefix, it
+                    // cannot be included in the path filter.
+                    continue;
+                },
+                .link_target_escape => |i| res.linkTargetEscape(stripRoot(i.file_name, res.root_dir), i.link_name),
             }
         }
     }
@@ -1519,7 +1676,7 @@ fn unzip(
                     // error.PathAlreadyExists is considered a failure here because
                     // it implies that the prefix is not a directory.
                     else => |e| return f.fail(
-                        f.location_tok,
+                        f.locationTok(),
                         try eb.printString("failed to create temporary directory: {t}", .{e}),
                     ),
                 };
@@ -1527,7 +1684,7 @@ fn unzip(
             },
             error.Canceled => |e| return e,
             else => |e| return f.fail(
-                f.location_tok,
+                f.locationTok(),
                 try eb.printString("failed to create temporary zip file: {t}", .{e}),
             ),
         };
@@ -1540,12 +1697,12 @@ fn unzip(
         _ = reader.streamRemaining(&zip_file_writer.interface) catch |err| switch (err) {
             error.ReadFailed => |e| return e,
             error.WriteFailed => return f.fail(
-                f.location_tok,
+                f.locationTok(),
                 try eb.printString("failed writing temporary zip file: {t}", .{err}),
             ),
         };
         zip_file_writer.interface.flush() catch |err| return f.fail(
-            f.location_tok,
+            f.locationTok(),
             try eb.printString("failed writing temporary zip file: {t}", .{err}),
         );
         break :b zip_file_writer.moveToReader();
@@ -1555,14 +1712,14 @@ fn unzip(
     // no need to deinit since we are using an arena allocator
 
     zip_file_reader.seekTo(0) catch |err|
-        return f.fail(f.location_tok, try eb.printString("failed to seek temporary zip file: {t}", .{err}));
+        return f.fail(f.locationTok(), try eb.printString("failed to seek temporary zip file: {t}", .{err}));
     std.zip.extract(out_dir, &zip_file_reader, .{
         .allow_backslashes = true,
         .diagnostics = &diagnostics,
-    }) catch |err| return f.fail(f.location_tok, try eb.printString("zip extract failed: {t}", .{err}));
+    }) catch |err| return f.fail(f.locationTok(), try eb.printString("zip extract failed: {t}", .{err}));
 
     cache_root.handle.deleteFile(io, &zip_path) catch |err|
-        return f.fail(f.location_tok, try eb.printString("delete temporary zip failed: {t}", .{err}));
+        return f.fail(f.locationTok(), try eb.printString("delete temporary zip failed: {t}", .{err}));
 
     return .{ .root_dir = diagnostics.root_dir };
 }
@@ -1600,7 +1757,7 @@ fn unpackGitPack(f: *Fetch, out_dir: Io.Dir, resource: *Resource.Git) anyerror!U
         {
             const index_prog_node = f.prog_node.start("Index pack", 0);
             defer index_prog_node.end();
-            try git.indexPack(gpa, object_format, &pack_file_reader, &index_file_writer);
+            try git.indexPack(gpa, object_format, &pack_file_reader, &index_file_writer, .{});
         }
 
         {
@@ -1634,7 +1791,7 @@ fn recursiveDirectoryCopy(f: *Fetch, dir: Io.Dir, tmp_dir: Io.Dir) anyerror!void
     const io = f.job_queue.io;
     // Recursive directory copy.
     var it = try dir.walk(gpa);
-    defer it.deinit();
+    defer it.deinit(io);
     while (try it.next(io)) |entry| {
         switch (entry.kind) {
             .directory => {}, // omit empty directories
@@ -1718,11 +1875,11 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
     const root_dir = pkg_path.root_dir.handle;
 
     // Collect all files, recursively, then sort.
-    var all_files = std.array_list.Managed(*HashedFile).init(gpa);
-    defer all_files.deinit();
+    var all_files: std.ArrayList(*HashedFile) = .empty;
+    defer all_files.deinit(gpa);
 
-    var deleted_files = std.array_list.Managed(*DeletedFile).init(gpa);
-    defer deleted_files.deinit();
+    var deleted_files: std.ArrayList(*DeletedFile) = .empty;
+    defer deleted_files.deinit(gpa);
 
     // Track directories which had any files deleted from them so that empty directories
     // can be deleted.
@@ -1730,7 +1887,7 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
     defer sus_dirs.deinit(gpa);
 
     var walker = try root_dir.walk(gpa);
-    defer walker.deinit();
+    defer walker.deinit(io);
 
     // Total number of bytes of file contents included in the package.
     var total_size: u64 = 0;
@@ -1743,7 +1900,7 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
 
         while (walker.next(io) catch |err| {
             try eb.addRootErrorMessage(.{ .msg = try eb.printString(
-                "unable to walk temporary directory '{f}': {t}",
+                "unable to walk temporary directory {qf}: {t}",
                 .{ pkg_path, err },
             ) });
             return error.FetchFailed;
@@ -1765,7 +1922,7 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
                     .failure = undefined, // to be populated by the worker
                 };
                 group.async(io, workerDeleteFile, .{ io, root_dir, deleted_file });
-                try deleted_files.append(deleted_file);
+                try deleted_files.append(gpa, deleted_file);
                 continue;
             }
 
@@ -1773,8 +1930,8 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
                 .directory => unreachable,
                 .file => .file,
                 .sym_link => .link,
-                else => return f.fail(f.location_tok, try eb.printString(
-                    "package contains '{s}' which has illegal file type '{t}'",
+                else => return f.fail(f.locationTok(), try eb.printString(
+                    "package contains {q} which has illegal file type {t}",
                     .{ entry.path, entry.kind },
                 )),
             };
@@ -1793,7 +1950,7 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
                 .size = undefined, // to be populated by the worker
             };
             group.async(io, workerHashFile, .{ io, root_dir, hashed_file });
-            try all_files.append(hashed_file);
+            try all_files.append(gpa, hashed_file);
         }
 
         try group.await(io);
@@ -1816,10 +1973,9 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
                 error.DirNotEmpty => continue,
                 error.FileNotFound => continue,
                 else => |e| {
-                    try eb.addRootErrorMessage(.{ .msg = try eb.printString(
-                        "unable to delete empty directory '{s}': {s}",
-                        .{ sus_dir, @errorName(e) },
-                    ) });
+                    try eb.addRootErrorMessage(.{
+                        .msg = try eb.printString("unable to delete empty directory {q}: {t}", .{ sus_dir, e }),
+                    });
                     return error.FetchFailed;
                 },
             };
@@ -1837,9 +1993,7 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
         hashed_file.failure catch |err| {
             any_failures = true;
             try eb.addRootErrorMessage(.{
-                .msg = try eb.printString("unable to hash '{s}': {s}", .{
-                    hashed_file.fs_path, @errorName(err),
-                }),
+                .msg = try eb.printString("unable to hash {q}: {t}", .{ hashed_file.fs_path, err }),
             });
         };
         hasher.update(&hashed_file.hash);
@@ -1849,8 +2003,8 @@ fn computeHash(f: *Fetch, pkg_path: Path, filter: Filter) RunError!ComputedHash 
         deleted_file.failure catch |err| {
             any_failures = true;
             try eb.addRootErrorMessage(.{
-                .msg = try eb.printString("failed to delete excluded path '{s}' from package: {s}", .{
-                    deleted_file.fs_path, @errorName(err),
+                .msg = try eb.printString("failed to delete excluded path {q} from package: {t}", .{
+                    deleted_file.fs_path, err,
                 }),
             });
         };
@@ -2033,7 +2187,7 @@ const Filter = struct {
     }
 };
 
-pub fn depDigest(pkg_root: Path, cache_root: Directory, dep: Manifest.Dependency) ?Package.Hash {
+pub fn depDigest(pkg_root: Path, cache_root: Directory, dep: *const Manifest.Dependency) ?Package.Hash {
     if (dep.hash) |h| return .fromSlice(h);
 
     switch (dep.location) {
@@ -2048,8 +2202,37 @@ pub fn depDigest(pkg_root: Path, cache_root: Directory, dep: Manifest.Dependency
     }
 }
 
-// Detects executable header: ELF or Macho-O magic header or shebang line.
-const FileHeader = struct {
+pub fn selectDep(fetch: *const Fetch, dep: *const Manifest.Dependency) ?Package.Hash {
+    if (dep.hash) |dep_hash| {
+        const dep_pkg_hash: Package.Hash = .fromSlice(dep_hash);
+        if (!dep_pkg_hash.projectId().isNaked()) {
+            return selectPackage(fetch, dep_pkg_hash);
+        }
+    }
+    return depDigest(fetch.package_root, fetch.job_queue.global_cache, dep);
+}
+
+fn parentDep(f: *const Fetch) ?*const Manifest.Dependency {
+    const p = f.parent orelse return null;
+    assert(p.fetch.have_manifest);
+    return &p.fetch.manifest.dependencies.values()[p.dep_index];
+}
+
+fn locationTok(f: *const Fetch) std.zig.Ast.TokenIndex {
+    return parentDep(f).?.location_tok;
+}
+
+fn hashTok(f: *const Fetch) ?std.zig.Ast.TokenIndex {
+    const dep = parentDep(f) orelse return null;
+    return dep.hash_tok.unwrap();
+}
+
+fn depName(f: *const Fetch) []const u8 {
+    return if (std.mem.findScalarLast(u8, f.name, '.')) |start| f.name[start + 1 ..] else f.name;
+}
+
+// Detects executable header: ELF or MachO magic header or shebang line.
+pub const FileHeader = struct {
     header: [4]u8 = undefined,
     bytes_read: usize = 0,
 
@@ -2130,9 +2313,21 @@ const UnpackResult = struct {
             file_name: []const u8,
             link_name: []const u8,
         },
-        unable_to_create_file: struct {
-            code: anyerror,
+        link_target_escape: struct {
             file_name: []const u8,
+            link_name: []const u8,
+        },
+        create_file_failed: struct {
+            code: anyerror,
+            path: []const u8,
+        },
+        create_dir_path_failed: struct {
+            code: anyerror,
+            path: []const u8,
+        },
+        writing_file_failed: struct {
+            code: anyerror,
+            path: []const u8,
         },
         unsupported_file_type: struct {
             file_name: []const u8,
@@ -2141,9 +2336,12 @@ const UnpackResult = struct {
 
         fn excluded(self: Error, filter: Filter) bool {
             const file_name = switch (self) {
-                .unable_to_create_file => |info| info.file_name,
+                .create_file_failed => |info| info.path,
+                .create_dir_path_failed => |info| info.path,
+                .writing_file_failed => |info| info.path,
                 .unable_to_create_sym_link => |info| info.file_name,
                 .unsupported_file_type => |info| info.file_name,
+                .link_target_escape => |info| info.file_name,
             };
             return !filter.includePath(file_name);
         }
@@ -2158,10 +2356,26 @@ const UnpackResult = struct {
         return self.errors_count > 0;
     }
 
-    fn unableToCreateFile(self: *UnpackResult, file_name: []const u8, err: anyerror) void {
-        self.errors[self.errors_count] = .{ .unable_to_create_file = .{
+    fn unableToCreateFile(self: *UnpackResult, path: []const u8, err: anyerror) void {
+        self.errors[self.errors_count] = .{ .create_file_failed = .{
             .code = err,
-            .file_name = file_name,
+            .path = path,
+        } };
+        self.errors_count += 1;
+    }
+
+    fn createDirPathFailed(self: *UnpackResult, path: []const u8, err: anyerror) void {
+        self.errors[self.errors_count] = .{ .create_dir_path_failed = .{
+            .code = err,
+            .path = path,
+        } };
+        self.errors_count += 1;
+    }
+
+    fn writingFileFailed(self: *UnpackResult, path: []const u8, err: anyerror) void {
+        self.errors[self.errors_count] = .{ .writing_file_failed = .{
+            .code = err,
+            .path = path,
         } };
         self.errors_count += 1;
     }
@@ -2169,6 +2383,14 @@ const UnpackResult = struct {
     fn unableToCreateSymLink(self: *UnpackResult, file_name: []const u8, link_name: []const u8, err: anyerror) void {
         self.errors[self.errors_count] = .{ .unable_to_create_sym_link = .{
             .code = err,
+            .file_name = file_name,
+            .link_name = link_name,
+        } };
+        self.errors_count += 1;
+    }
+
+    fn linkTargetEscape(self: *UnpackResult, file_name: []const u8, link_name: []const u8) void {
+        self.errors[self.errors_count] = .{ .link_target_escape = .{
             .file_name = file_name,
             .link_name = link_name,
         } };
@@ -2197,7 +2419,7 @@ const UnpackResult = struct {
         const eb = &f.error_bundle;
         try eb.addRootErrorMessage(.{
             .msg = try eb.addString(self.root_error_message),
-            .src_loc = try f.srcLoc(f.location_tok),
+            .src_loc = try f.srcLoc(f.locationTok()),
             .notes_len = unfiltered_errors,
         });
         var note_i: u32 = try eb.reserveNotes(unfiltered_errors);
@@ -2206,21 +2428,36 @@ const UnpackResult = struct {
             switch (item) {
                 .unable_to_create_sym_link => |info| {
                     eb.extra.items[note_i] = @backingInt(try eb.addErrorMessage(.{
-                        .msg = try eb.printString("unable to create symlink from '{s}' to '{s}': {s}", .{
-                            info.file_name, info.link_name, @errorName(info.code),
+                        .msg = try eb.printString("unable to create symlink from {q} to {q}: {t}", .{
+                            info.file_name, info.link_name, info.code,
                         }),
                     }));
                 },
-                .unable_to_create_file => |info| {
+                .link_target_escape => |info| {
                     eb.extra.items[note_i] = @backingInt(try eb.addErrorMessage(.{
-                        .msg = try eb.printString("unable to create file '{s}': {s}", .{
-                            info.file_name, @errorName(info.code),
+                        .msg = try eb.printString("symlink {q} target {q} escapes the archive", .{
+                            info.file_name, info.link_name,
                         }),
+                    }));
+                },
+                .create_file_failed => |info| {
+                    eb.extra.items[note_i] = @backingInt(try eb.addErrorMessage(.{
+                        .msg = try eb.printString("failed to create file {q}: {t}", .{ info.path, info.code }),
+                    }));
+                },
+                .create_dir_path_failed => |info| {
+                    eb.extra.items[note_i] = @backingInt(try eb.addErrorMessage(.{
+                        .msg = try eb.printString("failed to create file {q}: {t}", .{ info.path, info.code }),
+                    }));
+                },
+                .writing_file_failed => |info| {
+                    eb.extra.items[note_i] = @backingInt(try eb.addErrorMessage(.{
+                        .msg = try eb.printString("failed to create file {q}: {t}", .{ info.path, info.code }),
                     }));
                 },
                 .unsupported_file_type => |info| {
                     eb.extra.items[note_i] = @backingInt(try eb.addErrorMessage(.{
-                        .msg = try eb.printString("file '{s}' has unsupported type '{c}'", .{
+                        .msg = try eb.printString("file {q} has unsupported type '{c}'", .{
                             info.file_name, info.file_type,
                         }),
                     }));
@@ -2254,8 +2491,6 @@ const UnpackResult = struct {
 
         // init Fetch
         var fetch: Fetch = undefined;
-        fetch.parent_manifest_ast = null;
-        fetch.location_tok = 0;
         try fetch.error_bundle.init(gpa);
         defer fetch.error_bundle.deinit();
 

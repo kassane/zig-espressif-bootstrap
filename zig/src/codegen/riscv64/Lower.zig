@@ -1,9 +1,6 @@
 //! This file contains the functionality for lowering RISC-V MIR to Instructions
 
 pt: Zcu.PerThread,
-output_mode: std.lang.OutputMode,
-link_mode: std.lang.LinkMode,
-pic: bool,
 allocator: Allocator,
 mir: Mir,
 cc: std.lang.CallingConvention,
@@ -595,7 +592,7 @@ fn hasFeature(lower: *Lower, feature: std.Target.riscv.Feature) bool {
 
 const Lower = @This();
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const log = std.log.scoped(.lower);
 
 const Allocator = std.mem.Allocator;

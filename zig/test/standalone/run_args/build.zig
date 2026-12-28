@@ -7,7 +7,7 @@ const std = @import("std");
 /// absolute paths when build is run from anywhere other than the build root.
 pub fn build(b: *std.Build) !void {
     const step = b.step("test", "Run artifact args standalone test cases");
-    b.default_step = step;
+    b.setDefaultStep(step);
 
     const exe = b.addExecutable(.{
         .name = "exe",
@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     // Arg

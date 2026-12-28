@@ -1,8 +1,12 @@
 const std = @import("std");
 
+pub const supports_skip_non_native = true;
+
 pub fn build(b: *std.Build) !void {
+    const skip_non_native = b.option(bool, "skip_non_native", "Skip non-native targets") orelse false;
+
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const optimize: std.builtin.Optimize = .debug;
     const target = b.resolveTargetQuery(.{
@@ -13,6 +17,8 @@ pub fn build(b: *std.Build) !void {
         },
     });
 
+    if (skip_non_native and !std.zig.target.isNative(&target.query, &target.result, &b.graph.host.result)) return;
+
     const kernel = b.addExecutable(.{
         .name = "kernel",
         .root_module = b.createModule(.{
@@ -20,6 +26,7 @@ pub fn build(b: *std.Build) !void {
             .optimize = optimize,
             .target = target,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
     kernel.root_module.addObjectFile(b.path("./boot.S"));
     kernel.setLinkerScript(b.path("./linker.ld"));

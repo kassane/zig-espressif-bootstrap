@@ -5,7 +5,7 @@ const native_os = builtin.os.tag;
 
 const std = @import("../std.zig");
 const Allocator = mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const unicode = std.unicode;
 const posix = std.posix;
@@ -24,11 +24,8 @@ pub const empty: Environ = .{ .block = .empty };
 /// operating system `void` is also used.
 pub const Block = switch (native_os) {
     .windows => GlobalBlock,
-    .wasi, .emscripten => switch (builtin.link_libc) {
-        false => GlobalBlock,
-        true => PosixBlock,
-    },
-    .freestanding, .other => GlobalBlock,
+    .emscripten => if (builtin.link_libc) PosixBlock else GlobalBlock,
+    .wasi, .freestanding, .other => GlobalBlock,
     else => PosixBlock,
 };
 
@@ -411,7 +408,7 @@ pub const Map = struct {
         }
 
         if (zig_progress_action == .add) {
-            envp[envp_len] = try std.fmt.allocPrintSentinel(gpa, "ZIG_PROGRESS={d}", .{options.zig_progress_fd.?}, 0);
+            envp[envp_len] = try gpa.printSentinel("ZIG_PROGRESS={d}", .{options.zig_progress_fd.?}, 0);
             envp_len += 1;
         }
 
@@ -420,7 +417,7 @@ pub const Map = struct {
                 .add => unreachable,
                 .delete => continue,
                 .edit => {
-                    envp[envp_len] = try std.fmt.allocPrintSentinel(gpa, "{s}={d}", .{
+                    envp[envp_len] = try gpa.printSentinel("{s}={d}", .{
                         key, options.zig_progress_fd.?,
                     }, 0);
                     envp_len += 1;
@@ -429,7 +426,7 @@ pub const Map = struct {
                 .nothing => {},
             };
 
-            envp[envp_len] = try std.fmt.allocPrintSentinel(gpa, "{s}={s}", .{ key, value }, 0);
+            envp[envp_len] = try gpa.printSentinel("{s}={s}", .{ key, value }, 0);
             envp_len += 1;
         }
 
@@ -513,7 +510,7 @@ pub fn createMap(env: Environ, allocator: Allocator) CreateMapError!Map {
         assert(std.os.windows.ntdll.RtlEnterCriticalSection(peb.FastPebLock) == .SUCCESS);
         defer assert(std.os.windows.ntdll.RtlLeaveCriticalSection(peb.FastPebLock) == .SUCCESS);
         try map.putWindowsBlock(.{ .ptr = peb.ProcessParameters.Environment });
-    } else if (native_os == .wasi and !builtin.link_libc) empty: {
+    } else if (native_os == .wasi) empty: {
         if (!env.block.use_global) break :empty;
 
         var environ_count: usize = undefined;
@@ -762,7 +759,7 @@ pub fn createPosixBlock(
         PosixBlock.deinit(.{ .slice = envp[0..envp_len :null] }, gpa);
     }
     if (zig_progress_action == .add) {
-        envp[envp_len] = try std.fmt.allocPrintSentinel(gpa, "ZIG_PROGRESS={d}", .{options.zig_progress_fd.?}, 0);
+        envp[envp_len] = try gpa.printSentinel("ZIG_PROGRESS={d}", .{options.zig_progress_fd.?}, 0);
         envp_len += 1;
     }
 
@@ -772,7 +769,7 @@ pub fn createPosixBlock(
             .add => unreachable,
             .delete => continue,
             .edit => {
-                envp[envp_len] = try std.fmt.allocPrintSentinel(gpa, "ZIG_PROGRESS={d}", .{options.zig_progress_fd.?}, 0);
+                envp[envp_len] = try gpa.printSentinel("ZIG_PROGRESS={d}", .{options.zig_progress_fd.?}, 0);
                 envp_len += 1;
                 continue;
             },
@@ -951,7 +948,7 @@ test Map {
 
 test "convert from Environ to Map and back again" {
     if (native_os == .windows) return;
-    if (native_os == .wasi and !builtin.link_libc) return;
+    if (native_os == .wasi) return;
 
     const gpa = testing.allocator;
 

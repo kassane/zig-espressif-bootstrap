@@ -8,7 +8,7 @@ const Coverage = std.debug.Coverage;
 const Configuration = std.Build.Configuration;
 const Io = std.Io;
 const abi = std.Build.abi.fuzz;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const fatal = std.process.fatal;
 const log = std.log;
 
@@ -210,7 +210,8 @@ fn rebuildTestsWorkerRunFallible(
         var buf: [256]u8 = undefined;
         const stderr = try io.lockStderr(&buf, graph.stderr_mode);
         defer io.unlockStderr();
-        maker.printErrorMessages(comp_index, .{}, stderr.terminal(), .verbose, .indent) catch {};
+        var terminal = stderr.terminal();
+        maker.printErrorMessages(comp_index, .{}, &terminal, .verbose, .indent) catch {};
     }
 
     const rebuilt_digest = result catch |err| switch (err) {
@@ -258,7 +259,8 @@ fn fuzzWorkerRun(fuzz: *Fuzz, run_index: Configuration.Step.Index) void {
                 error.Canceled => return,
             };
             defer io.unlockStderr();
-            maker.printErrorMessages(run_index, .{}, stderr.terminal(), .verbose, .indent) catch {};
+            var terminal = stderr.terminal();
+            maker.printErrorMessages(run_index, .{}, &terminal, .verbose, .indent) catch {};
             return;
         },
         else => {
@@ -482,7 +484,7 @@ fn prepareTables(fuzz: *Fuzz, run_index: Configuration.Step.Index, coverage_id: 
         });
         return error.AlreadyReported;
     };
-    defer debug_info.deinit(gpa);
+    defer debug_info.deinit(gpa, io);
 
     const coverage_file_path: Build.Cache.Path = .{
         .root_dir = cache_root,

@@ -16,7 +16,7 @@ test "parse and render IP addresses at comptime" {
         const ipv4addr = net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
         try testing.expectFmt("127.0.0.1:0", "{f}", .{ipv4addr});
 
-        try testing.expectError(error.ParseFailed, net.IpAddress.parse("::123.123.123.123", 0));
+        try testing.expectError(error.ParseFailed, net.IpAddress.parse("1::2::123.123.123.123", 0));
         try testing.expectError(error.ParseFailed, net.IpAddress.parse("127.01.0.1", 0));
     }
 }
@@ -59,7 +59,9 @@ test "parse and render IPv6 addresses" {
     try testParseAndRenderIp6Address("::1234:5678", "::1234:5678");
     try testParseAndRenderIp6Address("2001:db8::1234:5678", "2001:db8::1234:5678");
     try testParseAndRenderIp6Address("FF01::FB%1234", "ff01::fb%1234");
+    try testParseAndRenderIp6Address("::123.5.123.5", "::7b05:7b05");
     try testParseAndRenderIp6Address("::ffff:123.5.123.5", "::ffff:123.5.123.5");
+    try testParseAndRenderIp6Address("64:ff9b::123.5.123.5", "64:ff9b::123.5.123.5");
     try testParseAndRenderIp6Address("ff01::fb%12345678901234", "ff01::fb%12345678901234");
 }
 
@@ -80,7 +82,7 @@ test "IPv6 address parse failures" {
     try testing.expectEqual(Unresolved.Parsed{ .invalid_byte = 9 }, Unresolved.parse("FF01::Fb:zig"));
     try testing.expectEqual(Unresolved.Parsed{ .junk_after_end = 19 }, Unresolved.parse("FF01:0:0:0:0:0:0:FB:"));
     try testing.expectEqual(Unresolved.Parsed.incomplete, Unresolved.parse("FF01:"));
-    try testing.expectEqual(Unresolved.Parsed{ .invalid_byte = 5 }, Unresolved.parse("::123.123.123.123"));
+    try testing.expectEqual(Unresolved.Parsed{ .invalid_byte = 5 }, Unresolved.parse("1::2::123.123.123.123"));
     try testing.expectEqual(Unresolved.Parsed.incomplete, Unresolved.parse("1"));
     try testing.expectEqual(Unresolved.Parsed.incomplete, Unresolved.parse("ff01::fb%"));
 }
@@ -119,6 +121,22 @@ fn testIp4ParseAndRender(text: []const u8) !void {
     const rendered = try std.mem.print(&buffer, "{f}", .{addr});
     const without_port = rendered[0 .. rendered.len - 2];
     try testing.expectEqualStrings(text, without_port);
+}
+
+test "parse Ip4Address from IpAddress" {
+    try testIp4FromIpAddress("0.0.0.0:80", "0.0.0.0:80");
+    try testIp4FromIpAddress("255.255.255.255:0", "255.255.255.255:0");
+    try testIp4FromIpAddress("[::ffff:127.0.0.1]:80", "127.0.0.1:80");
+    try testIp4FromIpAddress("[::ffff:192.168.1.1]:443", "192.168.1.1:443");
+
+    try testing.expectEqual(null, net.Ip4Address.fromAny(try net.IpAddress.parseIp6("2001:db8::1", 443)));
+    try testing.expectEqual(null, net.Ip4Address.fromAny(try net.IpAddress.parseIp6("::c000:201", 80)));
+}
+
+fn testIp4FromIpAddress(any_address: []const u8, ip4_address: []const u8) !void {
+    const expected = try net.IpAddress.parseLiteral(ip4_address);
+    const actual = net.Ip4Address.fromAny(try net.IpAddress.parseLiteral(any_address)).?;
+    try testing.expectEqual(expected.ip4, actual);
 }
 
 test "resolve DNS" {
@@ -396,7 +414,7 @@ fn generateFileName(gpa: Allocator, io: Io, base_name: []const u8) ![]const u8 {
     io.random(&random_bytes);
     var sub_path: [sub_path_len]u8 = undefined;
     _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
-    return std.fmt.allocPrint(gpa, "{s}-{s}", .{ sub_path[0..], base_name });
+    return gpa.print("{s}-{s}", .{ sub_path[0..], base_name });
 }
 
 test "decompress compressed DNS name" {

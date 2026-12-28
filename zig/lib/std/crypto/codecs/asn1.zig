@@ -137,8 +137,8 @@ pub const Tag = struct {
     const max_continuations = max_encoded_len - 1;
     const high_tag_marker = std.math.maxInt(u5);
 
-    const FirstTag = packed struct(u8) { number: u5, constructed: bool, class: Tag.Class };
-    const NextTag = packed struct(u8) { number: u7, continues: bool };
+    const FirstTag = bitpack struct(u8) { number: u5, constructed: bool, class: Tag.Class };
+    const NextTag = bitpack struct(u8) { number: u7, continues: bool };
 
     pub fn toExpected(self: Tag) ExpectedTag {
         return ExpectedTag{
@@ -239,6 +239,13 @@ pub const Element = struct {
     /// - Ensures length is within `bytes`
     /// - Ensures length is less than `std.math.maxInt(Index)`
     pub fn decode(bytes: []const u8, index: Index) DecodeError!Element {
+        const element = try decodeHeader(bytes, index);
+        if (element.slice.end > bytes.len) return error.EndOfStream;
+        return element;
+    }
+
+    /// Like decode(), but the contents don't have to be in `bytes`.
+    pub fn decodeHeader(bytes: []const u8, index: Index) DecodeError!Element {
         if (index > bytes.len) return error.EndOfStream;
         var reader: std.Io.Reader = .fixed(bytes[index..]);
 
@@ -263,14 +270,13 @@ pub const Element = struct {
                 error.ReadFailed => unreachable, // it's all fixed buffers
                 else => |e| return e,
             };
-            if (len < 128) return error.EndOfStream; // should have used short form
+            if (len < 128 or std.math.shr(Index, len, 8 * (len_size - 1)) == 0) return error.InvalidEncoding; // not the shortest form
 
             break :blk len;
         };
 
-        const start = index + @as(Index, @intCast(reader.seek));
+        const start = std.math.add(Index, index, @intCast(reader.seek)) catch return error.EndOfStream;
         const end = std.math.add(Index, start, len) catch return error.EndOfStream;
-        if (end > bytes.len) return error.EndOfStream;
 
         return Element{ .tag = tag, .slice = Slice{ .start = start, .end = end } };
     }
@@ -289,11 +295,18 @@ test Element {
         .slice = Element.Slice{ .start = 3, .end = long_form.len },
     }, Element.decode(&long_form, 0));
 
+    for ([_][]const u8{ &.{ 0x30, 0x81, 0x7f }, &.{ 0x30, 0x82, 0x00, 0x81 } }) |non_minimal_length| {
+        try std.testing.expectError(error.InvalidEncoding, Element.decode(non_minimal_length, 0));
+    }
+
     const multi_byte_tag = [_]u8{ 0x1F, 0x20, 0x08, 0x30, 0x36, 0x3A, 0x32, 0x37, 0x3A, 0x31, 0x35 };
     try std.testing.expectEqual(Element{
         .tag = Tag.universal(.time_of_day, false),
         .slice = Element.Slice{ .start = 3, .end = multi_byte_tag.len },
     }, Element.decode(&multi_byte_tag, 0));
+
+    try std.testing.expectError(error.EndOfStream, Element.decode(long_form[0..10], 0));
+    try std.testing.expectEqual(long_form.len, (try Element.decodeHeader(long_form[0..10], 0)).slice.end);
 }
 
 /// For decoding.
@@ -393,6 +406,81 @@ test BitString {
     try std.testing.expectEqualDeep(bs, try der.decode(BitString, buf));
 }
 
+/// A nonnegative INTEGER of any size, such as an RSA modulus or an ECDSA signature component.
+pub const Unsigned = struct {
+    bytes: []const u8,
+
+    pub const asn1_tag = Tag.universal(.integer, false);
+
+    pub fn decodeDer(decoder: *der.Decoder) !Unsigned {
+        const ele = try decoder.element(asn1_tag.toExpected());
+        const bytes = decoder.view(ele);
+        if (bytes.len == 0) return error.NonCanonical;
+        if (bytes.len >= 2) {
+            if (bytes[0] == 0x00 and bytes[1] & 0x80 == 0) return error.NonCanonical;
+            if (bytes[0] == 0xff and bytes[1] & 0x80 != 0) return error.NonCanonical;
+        }
+        // Negative values are out of range, like for unsigned Zig integers.
+        if (bytes[0] & 0x80 != 0) return error.LargeValue;
+        return .{ .bytes = if (bytes.len >= 2 and bytes[0] == 0) bytes[1..] else bytes };
+    }
+
+    pub fn encodeDer(self: Unsigned, encoder: *der.Encoder) !void {
+        const start = encoder.buffer.data.len;
+        const trimmed = std.mem.trimStart(u8, self.bytes, &.{0});
+        try encoder.prependBytes(if (trimmed.len == 0) &.{0} else trimmed);
+        if (trimmed.len > 0 and trimmed[0] & 0x80 != 0) try encoder.prependBytes(&.{0});
+        try encoder.length(encoder.buffer.data.len - start);
+        try encoder.tag(asn1_tag);
+    }
+
+    /// Writes the value to `out` as a big-endian number padded with leading zeros.
+    pub fn copyPadded(self: Unsigned, out: []u8) error{LargeValue}!void {
+        const trimmed = std.mem.trimStart(u8, self.bytes, &.{0});
+        if (trimmed.len > out.len) return error.LargeValue;
+        @memset(out[0 .. out.len - trimmed.len], 0);
+        @memcpy(out[out.len - trimmed.len ..], trimmed);
+    }
+};
+
+test Unsigned {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { value: []const u8, encoded: []const u8 }{
+        .{ .value = &.{}, .encoded = &.{ 0x02, 0x01, 0x00 } },
+        .{ .value = &.{ 0x00, 0x00 }, .encoded = &.{ 0x02, 0x01, 0x00 } },
+        .{ .value = &.{ 0x00, 0x7f }, .encoded = &.{ 0x02, 0x01, 0x7f } },
+        .{ .value = &.{0x80}, .encoded = &.{ 0x02, 0x02, 0x00, 0x80 } },
+        .{ .value = &.{ 0x00, 0x01, 0x00 }, .encoded = &.{ 0x02, 0x02, 0x01, 0x00 } },
+    };
+    for (cases) |c| {
+        const buf = try der.encode(allocator, Unsigned{ .bytes = c.value });
+        defer allocator.free(buf);
+        try std.testing.expectEqualSlices(u8, c.encoded, buf);
+        const decoded = try der.decode(Unsigned, buf);
+        try std.testing.expectEqualSlices(u8, std.mem.trimStart(u8, c.value, &.{0}), std.mem.trimStart(u8, decoded.bytes, &.{0}));
+    }
+
+    const big = [_]u8{ 0x02, 0x81, 0x81, 0x00 } ++ @as([128]u8, @splat(0xff));
+    try std.testing.expectEqual(128, (try der.decode(Unsigned, &big)).bytes.len);
+    const buf = try der.encode(allocator, Unsigned{ .bytes = big[4..] });
+    defer allocator.free(buf);
+    try std.testing.expectEqualSlices(u8, &big, buf);
+
+    try std.testing.expectError(error.NonCanonical, der.decode(Unsigned, &.{ 0x02, 0x00 }));
+    try std.testing.expectError(error.NonCanonical, der.decode(Unsigned, &.{ 0x02, 0x02, 0x00, 0x7f }));
+    try std.testing.expectError(error.NonCanonical, der.decode(Unsigned, &.{ 0x02, 0x02, 0xff, 0x80 }));
+    try std.testing.expectError(error.LargeValue, der.decode(Unsigned, &.{ 0x02, 0x01, 0x80 }));
+    try std.testing.expectError(error.LargeValue, der.decode(Unsigned, &.{ 0x02, 0x02, 0xff, 0x7f }));
+    try std.testing.expectError(error.UnexpectedElement, der.decode(Unsigned, &.{ 0x0a, 0x01, 0x01 }));
+
+    var out: [3]u8 = undefined;
+    try (Unsigned{ .bytes = &.{ 0x00, 0x01, 0x02 } }).copyPadded(&out);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x01, 0x02 }, &out);
+    try (Unsigned{ .bytes = &.{ 0x00, 0x00, 0x00, 0x00, 0x05 } }).copyPadded(&out);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x05 }, &out);
+    try std.testing.expectError(error.LargeValue, (Unsigned{ .bytes = &.{ 1, 2, 3, 4 } }).copyPadded(&out));
+}
+
 pub fn Opaque(comptime tag: Tag) type {
     return struct {
         bytes: []const u8,
@@ -416,6 +504,7 @@ pub const Any = struct {
 
     pub fn decodeDer(decoder: *der.Decoder) !@This() {
         const ele = try decoder.element(ExpectedTag{});
+        decoder.index = ele.slice.end;
         return .{ .tag = ele.tag, .bytes = decoder.view(ele) };
     }
 

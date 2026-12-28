@@ -2,7 +2,7 @@ const Step = @This();
 
 const std = @import("../std.zig");
 const Build = std.Build;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Configuration = std.Build.Configuration;
 
 tag: Configuration.Step.Tag,
@@ -36,6 +36,11 @@ max_rss: u64,
 /// to print along with debugging messages.
 debug_stack_trace: std.debug.StackTrace,
 
+/// Managed by:
+/// * `Build.declareDependencyStep`
+/// * `Build.dependencyStep`
+unlazy_deps: std.array_hash_map.Auto(Configuration.String, void),
+
 pub const Tag = Configuration.Step.Tag;
 
 pub fn Type(comptime tag: Tag) type {
@@ -53,12 +58,12 @@ pub fn Type(comptime tag: Tag) type {
         .options => Options,
         .run => Run,
         .top_level => TopLevel,
-        .translate_c => TranslateC,
         .update_source_files => UpdateSourceFiles,
         .write_file => WriteFile,
     };
 }
 
+pub const Archive = @import("Step/Archive.zig");
 pub const CheckFile = @import("Step/CheckFile.zig");
 pub const Compile = @import("Step/Compile.zig");
 pub const ConfigHeader = @import("Step/ConfigHeader.zig");
@@ -71,7 +76,6 @@ pub const InstallFile = @import("Step/InstallFile.zig");
 pub const ObjCopy = @import("Step/ObjCopy.zig");
 pub const Options = @import("Step/Options.zig");
 pub const Run = @import("Step/Run.zig");
-pub const TranslateC = @import("Step/TranslateC.zig");
 pub const UpdateSourceFiles = @import("Step/UpdateSourceFiles.zig");
 pub const WriteFile = @import("Step/WriteFile.zig");
 
@@ -92,18 +96,20 @@ pub const StepOptions = struct {
 
 pub fn init(options: StepOptions) Step {
     const arena = options.owner.allocator;
+    const graph = options.owner.graph;
 
     return .{
         .tag = options.tag,
-        .name = options.owner.graph.dupeString(options.name),
+        .name = graph.dupeString(options.name),
         .owner = options.owner,
         .dependencies = .empty,
         .max_rss = options.max_rss,
         .debug_stack_trace = blk: {
-            const addr_buf = arena.alloc(usize, options.owner.debug_stack_frames_count) catch @panic("OOM");
+            const addr_buf = arena.alloc(usize, graph.debug_stack_frames_count) catch @panic("OOM");
             const first_ret_addr = options.first_ret_addr orelse @returnAddress();
             break :blk std.debug.captureCurrentStackTrace(.{ .first_address = first_ret_addr }, addr_buf);
         },
+        .unlazy_deps = .empty,
     };
 }
 
@@ -118,16 +124,18 @@ pub fn cast(step: *Step, comptime T: type) ?*T {
 }
 
 /// For debugging purposes, prints identifying information about this Step.
-pub fn dump(step: *Step, t: std.Io.Terminal) void {
+pub fn dump(step: *Step, t: *std.Io.Terminal) void {
     const w = t.writer;
     if (step.debug_stack_trace.return_addresses.len > 0) {
-        w.print("name: '{s}'. creation stack trace:\n", .{step.name}) catch {};
+        w.print("name: {q}. creation stack trace:\n", .{step.name}) catch {};
         std.debug.writeStackTrace(&step.debug_stack_trace, t) catch {};
     } else {
         const field = "debug_stack_frames_count";
-        comptime assert(@hasField(Build, field));
+        comptime assert(@hasField(Build.Graph, field));
         t.setColor(.yellow) catch {};
-        w.print("name: '{s}'. no stack trace collected for this step, see std.Build." ++ field ++ "\n", .{step.name}) catch {};
+        w.print("name: {q}. no stack trace collected for this step, see std.Build.Graph." ++ field ++ "\n", .{
+            step.name,
+        }) catch {};
         t.setColor(.reset) catch {};
     }
 }
@@ -145,7 +153,6 @@ test {
     _ = ObjCopy;
     _ = Options;
     _ = Run;
-    _ = TranslateC;
     _ = UpdateSourceFiles;
     _ = WriteFile;
 }

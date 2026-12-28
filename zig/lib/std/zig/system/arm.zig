@@ -121,11 +121,13 @@ pub const cpu_models = struct {
     // implementer = 0x48
     const HiSilicon = [_]E{
         E{ .part = 0xd01, .m64 = &A64.tsv110 },
+        E{ .part = 0xd06, .m64 = &A64.hip12 },
     };
     // implementer = 0x4e
     const Nvidia = [_]E{
         E{ .part = 0x004, .m64 = &A64.carmel },
         E{ .part = 0x010, .m64 = &A64.olympus },
+        E{ .part = 0x011, .m64 = &A64.rigel },
     };
     // implementer = 0x50
     const Ampere = [_]E{
@@ -259,9 +261,9 @@ pub const aarch64 = struct {
     /// 9  -> ID_AA64MMFR0_EL1
     /// 10 -> ID_AA64MMFR1_EL1
     /// 11 -> ID_AA64MMFR2_EL1
-    pub fn detectNativeCpuAndFeatures(arch: Target.Cpu.Arch, registers: [12]u64) Target.Cpu {
-        const info = detectNativeCoreInfo(registers[0]);
-        const model = cpu_models.isKnown(info, true) orelse Target.Cpu.Model.generic(arch);
+    pub fn detectCpuAndFeatures(arch: Target.Cpu.Arch, registers: [12]u64) Target.Cpu {
+        const info = detectCoreInfo(registers[0]);
+        const model = cpu_models.isKnown(info, true) orelse Target.Cpu.Model.generic(arch).?;
 
         var cpu = Target.Cpu{
             .arch = arch,
@@ -271,7 +273,7 @@ pub const aarch64 = struct {
 
         cpu.features.addFeatureSet(model.features);
 
-        detectNativeCpuFeatures(&cpu, registers[1..12]);
+        detectCpuFeatures(&cpu, registers[1..12]);
         addInstructionFusions(&cpu);
 
         cpu.features.populateDependencies(cpu.arch.allFeaturesList());
@@ -291,14 +293,14 @@ pub const aarch64 = struct {
     /// 8  -> ID_AA64MMFR0_EL1
     /// 9 -> ID_AA64MMFR1_EL1
     /// 10 -> ID_AA64MMFR2_EL1
-    pub fn detectNativeFeatures(arch: Target.Cpu.Arch, model: *const Target.Cpu.Model, registers: [11]u64) Target.Cpu {
+    pub fn detectFeatures(arch: Target.Cpu.Arch, model: *const Target.Cpu.Model, registers: [11]u64) Target.Cpu {
         var cpu: Target.Cpu = .{
             .arch = arch,
             .model = model,
             .features = model.features,
         };
 
-        detectNativeCpuFeatures(&cpu, registers[0..]);
+        detectCpuFeatures(&cpu, registers[0..]);
         addInstructionFusions(&cpu);
 
         cpu.features.populateDependencies(cpu.arch.allFeaturesList());
@@ -307,7 +309,7 @@ pub const aarch64 = struct {
     }
 
     /// Takes readout of MIDR_EL1 register as input.
-    fn detectNativeCoreInfo(midr: u64) CoreInfo {
+    fn detectCoreInfo(midr: u64) CoreInfo {
         var info = CoreInfo{
             .implementer = @as(u8, @truncate(midr >> 24)),
             .part = @as(u12, @truncate(midr >> 4)),
@@ -323,8 +325,7 @@ pub const aarch64 = struct {
                 }
             }
 
-            info.variant |= @as(u8, @intCast(@as(u4, @truncate(midr >> 20)))) << 4;
-            info.variant |= @as(u4, @truncate(midr));
+            info.variant = @as(u4, @truncate(midr >> 20));
             info.architecture = @as(u4, @truncate(midr >> 16));
         }
 
@@ -343,7 +344,7 @@ pub const aarch64 = struct {
     /// 8  -> ID_AA64MMFR0_EL1
     /// 9  -> ID_AA64MMFR1_EL1
     /// 10 -> ID_AA64MMFR2_EL1
-    fn detectNativeCpuFeatures(cpu: *Target.Cpu, registers: *const [11]u64) void {
+    fn detectCpuFeatures(cpu: *Target.Cpu, registers: *const [11]u64) void {
         // ID_AA64PFR0_EL1
         setFeature(cpu, .dit, bitField(registers[0], 48) >= 1);
         setFeature(cpu, .am, bitField(registers[0], 44) >= 1);
@@ -351,7 +352,6 @@ pub const aarch64 = struct {
         setFeature(cpu, .mpam, bitField(registers[0], 40) >= 1); // MPAM v1.0
         setFeature(cpu, .sel2, bitField(registers[0], 36) >= 1);
         setFeature(cpu, .sve, bitField(registers[0], 32) >= 1);
-        setFeature(cpu, .el3, bitField(registers[0], 12) >= 1);
         setFeature(cpu, .ras, bitField(registers[0], 28) >= 1);
         setFeature(cpu, .fp_armv8, signedBitField(registers[0], 16) >= 0);
         setFeature(cpu, .neon, signedBitField(registers[0], 20) >= 0);

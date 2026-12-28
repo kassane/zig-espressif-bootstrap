@@ -1,7 +1,7 @@
 //! Ingests an `Ast` and produces a `Zoir`.
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const StringIndexAdapter = std.hash_map.StringIndexAdapter;
@@ -165,7 +165,7 @@ fn expr(zg: *ZonGen, node: Ast.Node.Index, dest_node: Zoir.Node.Index) Allocator
         .greater_or_equal,
         .less_than,
         .less_or_equal,
-        .array_cat,
+        .cat,
         .bool_and,
         .bool_or,
         .bool_not,

@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const crypto = std.crypto;
 const math = std.math;
 const mem = std.mem;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const maxInt = math.maxInt;
 const Poly1305 = crypto.onetimeauth.Poly1305;
@@ -711,7 +711,6 @@ fn ChaChaPoly1305(comptime rounds_nb: usize) type {
 
             const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
             if (!verify) {
-                crypto.secureZero(u8, &computed_tag);
                 @memset(m, undefined);
                 return error.AuthenticationFailed;
             }

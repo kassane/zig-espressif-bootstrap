@@ -1,6 +1,8 @@
 const std = @import("../../std.zig");
+const assert = std.safety.assert;
 const math = std.math;
 const mem = std.mem;
+
 const bitsliced = @import("bitsliced.zig");
 
 const side_channels_mitigations = std.options.side_channels_mitigations;
@@ -477,7 +479,7 @@ pub fn BlockVec(comptime blocks_count: comptime_int) type {
 }
 
 fn KeySchedule(comptime Aes: type) type {
-    std.debug.assert(Aes.rounds == 10 or Aes.rounds == 14);
+    assert(Aes.rounds == 10 or Aes.rounds == 14);
     const key_length = Aes.key_bits / 8;
     const rounds = Aes.rounds;
 
@@ -565,6 +567,7 @@ fn bitslicedOperation(
         const hi = lo + n * 16;
         var buf: [w * 16]u8 = undefined;
         @memcpy(buf[0 .. n * 16], src[lo..hi]);
+        @memset(buf[n * 16 ..], 0);
         if (operation == .decrypt) {
             bitsliced.Wide.decrypt(rounds, keys, &buf);
         } else {
@@ -576,7 +579,7 @@ fn bitslicedOperation(
 
 /// A context to perform encryption using the standard AES key schedule.
 pub fn AesEncryptCtx(comptime Aes: type) type {
-    std.debug.assert(Aes.key_bits == 128 or Aes.key_bits == 256);
+    assert(Aes.key_bits == 128 or Aes.key_bits == 256);
     const rounds = Aes.rounds;
 
     return struct {
@@ -638,7 +641,7 @@ pub fn AesEncryptCtx(comptime Aes: type) type {
 
 /// A context to perform decryption using the standard AES key schedule.
 pub fn AesDecryptCtx(comptime Aes: type) type {
-    std.debug.assert(Aes.key_bits == 128 or Aes.key_bits == 256);
+    assert(Aes.key_bits == 128 or Aes.key_bits == 256);
     const rounds = Aes.rounds;
 
     return struct {
@@ -728,7 +731,7 @@ pub const Aes256 = struct {
 // constants
 
 // Rijndael's irreducible polynomial.
-const poly: u9 = 1 << 8 | 1 << 4 | 1 << 3 | 1 << 1 | 1 << 0; // x⁸ + x⁴ + x³ + x + 1
+const poly: u9 = (1 << 8) | (1 << 4) | (1 << 3) | (1 << 1) | (1 << 0); // x⁸ + x⁴ + x³ + x + 1
 
 // Powers of x mod poly in GF(2).
 const powx = init: {

@@ -37,6 +37,8 @@ comptime {
         symbol(&getpidLinux, "getpid");
         symbol(&getppidLinux, "getppid");
         symbol(&getuidLinux, "getuid");
+        symbol(&getresuidLinux, "getresuid");
+        symbol(&getresgidLinux, "getresgid");
 
         symbol(&rmdirLinux, "rmdir");
         symbol(&linkLinux, "link");
@@ -51,11 +53,8 @@ comptime {
 
         symbol(&execveLinux, "execve");
     }
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isMuslLibC()) {
         symbol(&swab, "swab");
-    }
-    if (builtin.target.isWasiLibC()) {
-        symbol(&closeWasi, "close");
     }
 }
 
@@ -177,6 +176,14 @@ fn getuidLinux() callconv(.c) linux.uid_t {
     return linux.getuid();
 }
 
+fn getresuidLinux(ruid: *linux.uid_t, euid: *linux.uid_t, suid: *linux.uid_t) callconv(.c) c_int {
+    return errno(linux.getresuid(ruid, euid, suid));
+}
+
+fn getresgidLinux(rgid: *linux.gid_t, egid: *linux.gid_t, sgid: *linux.gid_t) callconv(.c) c_int {
+    return errno(linux.getresgid(rgid, egid, sgid));
+}
+
 fn linkLinux(old: [*:0]const c_char, new: [*:0]const c_char) callconv(.c) c_int {
     return errno(linux.link(@ptrCast(old), @ptrCast(new)));
 }
@@ -247,14 +254,4 @@ fn close(fd: std.c.fd_t) callconv(.c) c_int {
 
 fn posix_close(fd: std.c.fd_t, _: c_int) callconv(.c) c_int {
     return close(fd);
-}
-
-fn closeWasi(fd: std.c.fd_t) callconv(.c) c_int {
-    switch (std.os.wasi.fd_close(fd)) {
-        .SUCCESS => return 0,
-        else => |e| {
-            std.c._errno().* = @backingInt(e);
-            return -1;
-        },
-    }
 }

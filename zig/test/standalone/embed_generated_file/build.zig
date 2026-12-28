@@ -1,26 +1,38 @@
 const std = @import("std");
 
+pub const supports_skip_non_native = true;
+
 pub fn build(b: *std.Build) void {
+    const skip_non_native = b.option(bool, "skip_non_native", "Skip non-native targets") orelse false;
+
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86,
+        .os_tag = .freestanding,
+    });
+
+    if (skip_non_native and !std.zig.target.isNative(&target.query, &target.result, &b.graph.host.result)) return;
+
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const bootloader = b.addExecutable(.{
         .name = "bootloader",
         .root_module = b.createModule(.{
             .root_source_file = b.path("bootloader.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .x86,
-                .os_tag = .freestanding,
-            }),
+            .target = target,
             .optimize = .small,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
-    const exe = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("main.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-    }) });
+    const exe = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+        .zig_lib_dir = b.path("../../../lib"),
+    });
     exe.root_module.addAnonymousImport("bootloader.elf", .{
         .root_source_file = bootloader.getEmittedBin(),
     });

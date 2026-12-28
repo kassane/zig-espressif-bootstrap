@@ -1,7 +1,7 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const crypto = std.crypto;
-const debug = std.debug;
+const lang = std.lang;
 const mem = std.mem;
 const math = std.math;
 const modes = crypto.core.modes;
@@ -45,7 +45,7 @@ pub const Aes256Siv = AesSiv(crypto.core.aes.Aes256);
 ///
 /// Defined in RFC 5297.
 fn AesSiv(comptime Aes: anytype) type {
-    debug.assert(Aes.block.block_length == 16);
+    assert(Aes.block.block_length == 16);
 
     return struct {
         pub const tag_length = 16;
@@ -62,13 +62,6 @@ fn AesSiv(comptime Aes: anytype) type {
             assert(strings.len <= 127); // S2V limitation
 
             var d: [16]u8 = undefined;
-
-            // Special case: single empty string
-            if (strings.len == 1 and strings[0].len == 0) {
-                CmacImpl.create(&d, &[_]u8{}, &key);
-                iv.* = d;
-                return;
-            }
 
             // Initialize with CMAC of zero block
             const zero_block: [16]u8 = @splat(0);
@@ -139,7 +132,7 @@ fn AesSiv(comptime Aes: anytype) type {
         /// `nonce`: Optional nonce (if provided, will be added as last AD component)
         /// `key`: Combined key (2x AES key size)
         pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: ?[]const u8, nonce: ?[]const u8, key: [key_length]u8) void {
-            debug.assert(c.len == m.len);
+            assert(c.len == m.len);
 
             // Split key into K1 (for S2V) and K2 (for CTR)
             const k1 = key[0 .. Aes.key_bits / 8];
@@ -218,7 +211,6 @@ fn AesSiv(comptime Aes: anytype) type {
             // Verify tag
             const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
             if (!verify) {
-                crypto.secureZero(u8, &computed_tag);
                 @memset(m, undefined);
                 return error.AuthenticationFailed;
             }
@@ -228,8 +220,8 @@ fn AesSiv(comptime Aes: anytype) type {
         /// This is the most general form of AES-SIV encryption that accepts
         /// a vector of up to 126 associated data strings as specified in RFC 5297.
         pub fn encryptWithAdVector(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const []const u8, key: [key_length]u8) void {
-            debug.assert(c.len == m.len);
-            debug.assert(ad.len <= 126); // AES-SIV supports at most 126 associated data components
+            assert(c.len == m.len);
+            assert(ad.len <= 126); // AES-SIV supports at most 126 associated data components
 
             // Split key into K1 (for S2V) and K2 (for CTR)
             const k1 = key[0 .. Aes.key_bits / 8];
@@ -297,7 +289,6 @@ fn AesSiv(comptime Aes: anytype) type {
             // Verify tag
             const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
             if (!verify) {
-                crypto.secureZero(u8, &computed_tag);
                 @memset(m, undefined);
                 return error.AuthenticationFailed;
             }
@@ -414,6 +405,19 @@ test "Aes128Siv - empty plaintext" {
 
     var decrypted: [plaintext.len]u8 = undefined;
     try Aes128Siv.decrypt(&decrypted, &ciphertext, tag, ad, null, key);
+}
+
+test "Aes128Siv - empty plaintext without associated data" {
+    const key: [Aes128Siv.key_length]u8 = @splat(0x42);
+    var ciphertext: [0]u8 = undefined;
+    var tag: [Aes128Siv.tag_length]u8 = undefined;
+
+    Aes128Siv.encrypt(&ciphertext, &tag, "", null, null, key);
+
+    try testing.expectEqual([_]u8{
+        0x23, 0xef, 0x43, 0xc1, 0x08, 0x55, 0x68, 0x98,
+        0x27, 0x56, 0xaf, 0x5c, 0x9f, 0xda, 0x7e, 0xab,
+    }, tag);
 }
 
 test "Aes128Siv - with nonce" {

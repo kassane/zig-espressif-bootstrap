@@ -1,6 +1,6 @@
 const std = @import("std.zig");
 const debug = std.debug;
-const assert = debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const mem = std.mem;
 const math = std.math;
@@ -774,7 +774,7 @@ pub fn Aligned(comptime T: type, comptime alignment: ?mem.Alignment) type {
         /// The caller owns the returned memory. Empties this ArrayList.
         /// Its capacity is cleared, making deinit() safe but unnecessary to call.
         ///
-        /// Asserts what the capacity is equal to the length.
+        /// Asserts that the capacity is equal to the length.
         /// Never invalidates element pointers.
         ///
         /// See also:
@@ -787,10 +787,10 @@ pub fn Aligned(comptime T: type, comptime alignment: ?mem.Alignment) type {
         }
 
         /// The caller owns the returned memory. ArrayList becomes empty.
-        /// Asserts what the capacity is equal to the length + 1.
+        /// Asserts that the capacity is equal to the length + 1.
         /// Never invalidates element pointers.
         pub fn toOwnedSliceSentinelAssert(self: *Self, comptime sentinel: T) SentinelSlice(sentinel) {
-            std.debug.assert(self.items.len + 1 == self.capacity);
+            assert(self.items.len + 1 == self.capacity);
             self.appendAssumeCapacity(sentinel);
             const result = self.toOwnedSliceAssert();
             return result[0 .. result.len - 1 :sentinel];
@@ -997,7 +997,7 @@ pub fn Aligned(comptime T: type, comptime alignment: ?mem.Alignment) type {
             len: usize,
             new_items: []const T,
         ) void {
-            std.debug.assert(self.capacity - self.items.len >= new_items.len -| len);
+            assert(self.capacity - self.items.len >= new_items.len -| len);
             self.pointer_stability.assertUnlocked();
             const tail = self.items[start + len ..];
             const vacated = self.items[self.items.len - (len -| new_items.len) ..];
@@ -1246,6 +1246,14 @@ pub fn Aligned(comptime T: type, comptime alignment: ?mem.Alignment) type {
             self.items.len = new_len;
         }
 
+        /// Adjust the list length to `new_len`.
+        /// Additional elements contain the value `undefined`.
+        /// Never invalidates element pointers.
+        pub fn resizeAssumeCapacity(self: *Self, new_len: usize) void {
+            assert(new_len <= self.capacity);
+            self.items.len = new_len;
+        }
+
         /// Reduce allocated capacity to `new_len`.
         /// May invalidate element pointers.
         /// Asserts that the new length is less than or equal to the previous length.
@@ -1298,7 +1306,7 @@ pub fn Aligned(comptime T: type, comptime alignment: ?mem.Alignment) type {
         /// May invalidate element pointers.
         /// If succeds it is safe to call `toOwnedSliceSentinelAssert`.
         pub fn shrinkToLenSentinel(self: *Self, gpa: Allocator) Allocator.Error!void {
-            std.debug.assert(self.items.len <= self.capacity);
+            assert(self.items.len <= self.capacity);
             const required_len = self.items.len + 1;
             switch (std.math.order(required_len, self.capacity)) {
                 .eq => return,
@@ -2376,6 +2384,23 @@ test "fromOwnedSlice" {
         defer unmanaged.deinit(a);
         try testing.expectEqualStrings(unmanaged.items, "foobar");
     }
+}
+
+test "toOwnedSlice at capacity should not allocate" {
+    const gpa = testing.allocator;
+
+    var original: Aligned(u32, null) = try .initCapacity(gpa, 3);
+    try original.append(gpa, 1);
+    try original.append(gpa, 2);
+    try original.append(gpa, 3);
+    const original_items = original.items;
+
+    const copy = try original.toOwnedSlice(.failing);
+    defer gpa.free(copy);
+
+    try std.testing.expectEqual(original_items.ptr, copy.ptr);
+    try std.testing.expectEqual(original_items.len, copy.len);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, copy);
 }
 
 test "fromOwnedSliceSentinel" {

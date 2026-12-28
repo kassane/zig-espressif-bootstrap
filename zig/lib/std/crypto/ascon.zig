@@ -7,14 +7,16 @@
 //!
 //! It is not meant to be used directly, but as a building block for symmetric cryptography.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const native_endian = builtin.cpu.arch.endian();
+
+const std = @import("std");
+const assert = std.safety.assert;
 const crypto = std.crypto;
-const debug = std.debug;
+const lang = std.lang;
 const mem = std.mem;
 const testing = std.testing;
 const rotr = std.math.rotr;
-const native_endian = builtin.cpu.arch.endian();
 
 /// An Ascon state.
 ///
@@ -174,7 +176,7 @@ pub fn State(comptime endian: std.builtin.Endian) type {
         ///
         /// Requires: out.len == in.len
         pub fn xorBytes(self: *Self, out: []u8, in: []const u8) void {
-            debug.assert(out.len == in.len);
+            assert(out.len == in.len);
 
             var i: usize = 0;
             while (i + 8 <= in.len) : (i += 8) {
@@ -239,7 +241,7 @@ pub fn State(comptime endian: std.builtin.Endian) type {
         /// provide forward security (ratcheting).
         pub fn permuteRatchet(state: *Self, comptime rounds: u4, comptime rate: u6) void {
             const capacity = block_bytes - rate;
-            debug.assert(capacity > 0 and capacity % 8 == 0); // capacity must be a multiple of 64 bits
+            assert(capacity > 0 and capacity % 8 == 0); // capacity must be a multiple of 64 bits
             var mask: [capacity / 8]u64 = undefined;
             inline for (&mask, state.st[state.st.len - mask.len ..]) |*m, x| m.* = x;
             state.permuteR(rounds);
@@ -386,6 +388,9 @@ pub const AsconAead128 = struct {
                     self.st.st[0] ^= mem.readInt(u64, &buf, .little);
                 }
                 self.st.permuteR(8);
+            } else {
+                self.st.st[0] ^= 0x01;
+                self.st.permuteR(8);
             }
         }
 
@@ -416,7 +421,7 @@ pub const AsconAead128 = struct {
     ///
     /// Note: The ciphertext and tag must be transmitted together for decryption
     pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) void {
-        debug.assert(c.len == m.len);
+        assert(c.len == m.len);
 
         var state = AeadState.init(k, npub);
 
@@ -497,7 +502,7 @@ pub const AsconAead128 = struct {
     ///
     /// Note: On authentication failure, the output buffer is securely zeroed
     pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) AuthenticationError!void {
-        debug.assert(m.len == c.len);
+        assert(m.len == c.len);
 
         var state = AeadState.init(k, npub);
 
@@ -589,6 +594,7 @@ pub const AsconHash256 = struct {
     pub const block_length = 8;
 
     st: AsconState,
+    offset: usize,
 
     pub const Options = struct {};
 
@@ -606,7 +612,7 @@ pub const AsconHash256 = struct {
         const words: [5]u64 = .{ iv, 0, 0, 0, 0 };
         var st = AsconState.initFromWords(words);
         st.permuteR(12);
-        return AsconHash256{ .st = st };
+        return AsconHash256{ .st = st, .offset = 0 };
     }
 
     /// Compute Ascon-Hash256 hash of input data in one call.
@@ -630,6 +636,13 @@ pub const AsconHash256 = struct {
     pub fn update(self: *AsconHash256, b: []const u8) void {
         var i: usize = 0;
 
+        // Finish the block left partially absorbed by a previous call
+        while (self.offset > 0 and i < b.len) : (i += 1) {
+            self.st.addByte(b[i], self.offset);
+            self.offset = (self.offset + 1) % block_length;
+            if (self.offset == 0) self.st.permuteR(12);
+        }
+
         // Process full 64-bit blocks
         while (i + 8 <= b.len) : (i += 8) {
             self.st.addBytes(b[i..][0..8]);
@@ -638,16 +651,8 @@ pub const AsconHash256 = struct {
 
         // Store partial block for finalization
         if (i < b.len) {
-            var padded: [8]u8 = @splat(0);
-            const remaining = b.len - i;
-            @memcpy(padded[0..remaining], b[i..]);
-            padded[remaining] = 0x01;
-            self.st.addBytes(&padded);
-        } else {
-            // Add padding block
-            var padded: [8]u8 = @splat(0);
-            padded[0] = 0x01;
-            self.st.addBytes(&padded);
+            self.st.addBytes(b[i..]);
+            self.offset = b.len - i;
         }
     }
 
@@ -658,6 +663,7 @@ pub const AsconHash256 = struct {
     ///
     /// Note: After calling final(), the hasher should not be used again
     pub fn final(self: *AsconHash256, out: *[digest_length]u8) void {
+        self.st.addByte(0x01, self.offset);
         // Final permutation after padding
         self.st.permuteR(12);
 
@@ -730,7 +736,7 @@ pub const AsconXof128 = struct {
     ///
     /// Note: Cannot be called after squeeze() has been called
     pub fn update(self: *AsconXof128, b: []const u8) void {
-        debug.assert(!self.squeezed); // Cannot update after squeezing
+        assert(!self.squeezed); // Cannot update after squeezing
 
         var i: usize = 0;
 
@@ -772,19 +778,21 @@ pub const AsconXof128 = struct {
             self.st.addBytes(&padded);
             self.st.permuteR(12);
             self.squeezed = true;
+            self.buf_len = 0;
         }
 
         var i: usize = 0;
         while (i < out.len) {
-            const to_copy = @min(8, out.len - i);
+            if (self.buf_len == block_length) {
+                self.st.permuteR(12);
+                self.buf_len = 0;
+            }
+            const to_copy = @min(block_length - self.buf_len, out.len - i);
             var block: [8]u8 = undefined;
             mem.writeInt(u64, &block, self.st.st[0], .little);
-            @memcpy(out[i..][0..to_copy], block[0..to_copy]);
+            @memcpy(out[i..][0..to_copy], block[self.buf_len..][0..to_copy]);
             i += to_copy;
-
-            if (i < out.len) {
-                self.st.permuteR(12);
-            }
+            self.buf_len += to_copy;
         }
     }
 };
@@ -811,7 +819,7 @@ pub const AsconCxof128 = struct {
     ///
     /// Note: Different customization strings produce independent XOF instances
     pub fn init(options: Options) AsconCxof128 {
-        debug.assert(options.custom.len <= max_custom_length);
+        assert(options.custom.len <= max_custom_length);
 
         // IV for Ascon-CXOF128: 0x0000080000cc0004
         const iv: u64 = 0x0000080000cc0004;
@@ -882,7 +890,7 @@ pub const AsconCxof128 = struct {
     ///
     /// Note: Cannot be called after squeeze() has been called
     pub fn update(self: *AsconCxof128, b: []const u8) void {
-        debug.assert(!self.squeezed); // Cannot update after squeezing
+        assert(!self.squeezed); // Cannot update after squeezing
 
         var i: usize = 0;
 
@@ -924,19 +932,21 @@ pub const AsconCxof128 = struct {
             self.st.addBytes(&padded);
             self.st.permuteR(12);
             self.squeezed = true;
+            self.buf_len = 0;
         }
 
         var i: usize = 0;
         while (i < out.len) {
-            const to_copy = @min(8, out.len - i);
+            if (self.buf_len == block_length) {
+                self.st.permuteR(12);
+                self.buf_len = 0;
+            }
+            const to_copy = @min(block_length - self.buf_len, out.len - i);
             var block: [8]u8 = undefined;
             mem.writeInt(u64, &block, self.st.st[0], .little);
-            @memcpy(out[i..][0..to_copy], block[0..to_copy]);
+            @memcpy(out[i..][0..to_copy], block[self.buf_len..][0..to_copy]);
             i += to_copy;
-
-            if (i < out.len) {
-                self.st.permuteR(12);
-            }
+            self.buf_len += to_copy;
         }
     }
 };
@@ -949,6 +959,11 @@ test "Ascon-Hash256 basic test" {
 
     // Verify hash is generated (exact value depends on test vectors)
     try testing.expect(hash.len == 32);
+
+    var h = AsconHash256.init(.{});
+    h.update(message[0..5]);
+    h.update(message[5..]);
+    try testing.expectEqualSlices(u8, &hash, &h.finalResult());
 }
 
 test "Ascon-XOF128 basic test" {
@@ -1121,6 +1136,10 @@ test "Ascon-AEAD128 official test vectors" {
 
         var expected_tag: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&expected_tag, "CCCB674FE18A09A285D6AB11B35675C0") catch unreachable;
+        try testing.expectEqualSlices(u8, &expected_tag, &tag);
+
+        AsconAead128.encrypt(&ciphertext, &tag, plaintext, "0123456789:;<=>?", nonce, key);
+        _ = std.fmt.hexToBytes(&expected_tag, "E4230CDB8330EE9DC0CFD7C7B346E6DC") catch unreachable;
         try testing.expectEqualSlices(u8, &expected_tag, &tag);
     }
 
@@ -1297,7 +1316,8 @@ test "Ascon-XOF128/CXOF128 streaming chunking invariance" {
     var xof2 = AsconXof128.init(.{});
     xof2.update("Hello, ");
     xof2.update("World!");
-    xof2.squeeze(&out2);
+    xof2.squeeze(out2[0..3]);
+    xof2.squeeze(out2[3..]);
     try testing.expectEqualSlices(u8, &out1, &out2);
 
     // CXOF128: one-shot vs split must match
@@ -1309,7 +1329,8 @@ test "Ascon-XOF128/CXOF128 streaming chunking invariance" {
     var cxof2 = AsconCxof128.init(.{ .custom = "cust" });
     cxof2.update("Hello, ");
     cxof2.update("World!");
-    cxof2.squeeze(&cout2);
+    cxof2.squeeze(cout2[0..8]);
+    cxof2.squeeze(cout2[8..]);
     try testing.expectEqualSlices(u8, &cout1, &cout2);
 }
 

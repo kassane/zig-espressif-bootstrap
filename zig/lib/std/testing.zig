@@ -3,12 +3,12 @@ const builtin = @import("builtin");
 const std = @import("std.zig");
 const Io = std.Io;
 const Environ = std.process.Environ;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const math = std.math;
 
 /// Provides deterministic randomness in unit tests.
 /// Initialized on startup. Read-only after that.
-pub var random_seed: u32 = 0;
+pub var random_seed: u64 = 0;
 
 pub const FailingAllocator = @import("testing/FailingAllocator.zig");
 pub const failing_allocator = failing_allocator_instance.allocator();
@@ -36,6 +36,7 @@ pub const backend_can_print = switch (builtin.zig_backend) {
     .stage2_riscv64,
     .stage2_spirv,
     => false,
+    .stage2_llvm => !builtin.cpu.arch.isSpirv(),
     else => true,
 };
 
@@ -132,7 +133,7 @@ fn expectEqualInner(comptime T: type, expected: T, actual: T) !void {
         .@"union" => |@"union"| if (@"union".backing_integer) |Int| {
             try expectEqual(@as(Int, @bitCast(expected)), @as(Int, @bitCast(actual)));
         } else switch (@"union".layout) {
-            .@"packed" => {
+            .@"bitpack" => {
                 const Int = @Int(.unsigned, @bitSizeOf(T));
                 try expectEqual(@as(Int, @bitCast(expected)), @as(Int, @bitCast(actual)));
             },
@@ -152,7 +153,7 @@ fn expectEqualInner(comptime T: type, expected: T, actual: T) !void {
                 );
             },
             .auto => {
-                const Tag = @"union".tag_type orelse @compileError("byteSwapAllFields expects packed, extern, or tagged union");
+                const Tag = @"union".tag_type orelse @compileError("expectEqual expects bitpack, extern, or tagged union");
 
                 try expectEqual(@as(Tag, expected), @as(Tag, actual));
                 switch (expected) {
@@ -442,17 +443,21 @@ fn SliceDiffer(comptime T: type) type {
         const Self = @This();
 
         pub fn write(self: Self, writer: *Io.Writer) !void {
-            const t: Io.Terminal = .{ .writer = writer, .mode = self.terminal_mode };
+            var t: Io.Terminal = .{
+                .writer = writer,
+                .mode = self.terminal_mode,
+                .style = .reset,
+            };
             for (self.expected, 0..) |value, i| {
                 const full_index = self.start_index + i;
                 const diff = if (i < self.actual.len) !std.meta.eql(self.actual[i], value) else true;
-                if (diff) try t.setColor(.red);
+                if (diff) try t.setStyle(.{ .color = .red });
                 if (@typeInfo(T) == .pointer) {
                     try writer.print("[{}]{*}: {any}\n", .{ full_index, value, value });
                 } else {
                     try writer.print("[{}]: {any}\n", .{ full_index, value });
                 }
-                if (diff) try t.setColor(.reset);
+                if (diff) try t.setStyle(.reset);
             }
         }
     };
@@ -510,13 +515,14 @@ const BytesDiffer = struct {
     }
 
     fn terminal(self: *const BytesDiffer, writer: *Io.Writer) Io.Terminal {
-        return .{ .writer = writer, .mode = self.terminal_mode };
+        return .{ .writer = writer, .mode = self.terminal_mode, .style = .reset };
     }
 
     fn writeDiff(self: BytesDiffer, writer: *Io.Writer, comptime fmt: []const u8, args: anytype, diff: bool) !void {
-        if (diff) try self.terminal(writer).setColor(.red);
+        var t = self.terminal(writer);
+        if (diff) try t.setStyle(.{ .color = .red });
         try writer.print(fmt, args);
-        if (diff) try self.terminal(writer).setColor(.reset);
+        if (diff) try t.setStyle(.reset);
     }
 };
 
@@ -661,7 +667,7 @@ pub fn expectFmt(expected: []const u8, comptime template: []const u8, args: anyt
         var buffer: [std.fmt.count(template, args)]u8 = undefined;
         return expectEqualStrings(expected, try std.mem.print(&buffer, template, args));
     }
-    const actual = try std.fmt.allocPrint(allocator, template, args);
+    const actual = try allocator.print(template, args);
     defer allocator.free(actual);
     return expectEqualStrings(expected, actual);
 }
@@ -681,10 +687,7 @@ pub fn expectEqualStrings(expected: []const u8, actual: []const u8) !void {
         failPrintWithVisibleNewlines(actual);
         failPrint("\n======================================\n", .{});
 
-        var diff_line_number: usize = 1;
-        for (expected[0..diff_index]) |value| {
-            if (value == '\n') diff_line_number += 1;
-        }
+        const diff_line_number = 1 + std.mem.countScalar(u8, expected[0..diff_index], '\n');
         failPrint("First difference occurs on line {d}:\n", .{diff_line_number});
 
         failPrint("expected:\n", .{});
@@ -1149,7 +1152,9 @@ pub fn checkAllAllocationFailures(
 ) !void {
     // Try it once with unlimited memory, make sure it works
     const needed_alloc_count = x: {
-        var failing_allocator_inst = std.testing.FailingAllocator.init(backing_allocator, .{});
+        var failing_allocator_inst = std.testing.FailingAllocator.init(backing_allocator, .{
+            .resize_fail_index = 0,
+        });
 
         try @call(.auto, test_fn, .{failing_allocator_inst.allocator()} ++ extra_args);
         break :x failing_allocator_inst.alloc_index;
@@ -1158,6 +1163,7 @@ pub fn checkAllAllocationFailures(
     for (0..needed_alloc_count) |fail_index| {
         var failing_allocator_inst = std.testing.FailingAllocator.init(backing_allocator, .{
             .fail_index = fail_index,
+            .resize_fail_index = 0,
         });
 
         if (@call(.auto, test_fn, .{failing_allocator_inst.allocator()} ++ extra_args)) |_| {
@@ -1237,6 +1243,24 @@ test "checkAllAllocationFailures provide result type to 'extra_args' argument" {
             },
         },
     );
+}
+
+test "checkAllAllocationFailures does not depend on in-place resizes" {
+    // `std.testing.allocator` never reuses memory, so whether a list can grow in place depends
+    // on where in its bucket it landed, which differs from one run to the next.
+    const S = struct {
+        fn f(gpa: std.mem.Allocator) !void {
+            var a: std.ArrayList(u8) = .empty;
+            defer a.deinit(gpa);
+            var b: std.ArrayList(u8) = .empty;
+            defer b.deinit(gpa);
+            for (0..2000) |i| {
+                try a.append(gpa, @truncate(i));
+                try b.append(gpa, @truncate(i));
+            }
+        }
+    };
+    try checkAllAllocationFailures(std.testing.allocator, S.f, .{});
 }
 
 /// Given a type, references all the declarations inside, so that the semantic analyzer sees them.

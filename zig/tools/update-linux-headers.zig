@@ -19,7 +19,7 @@ const Io = std.Io;
 const Dir = std.Io.Dir;
 const Arch = std.Target.Cpu.Arch;
 const Abi = std.Target.Abi;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Blake3 = std.crypto.hash.Blake3;
 
 const LibCTarget = struct {
@@ -148,7 +148,7 @@ pub fn main(init: std.process.Init) !void {
     const environ_map = init.environ_map;
     const cwd = try std.process.currentPathAlloc(io, arena);
 
-    var search_paths = std.array_list.Managed([]const u8).init(arena);
+    var search_paths: std.ArrayList([]const u8) = .empty;
     var opt_out_dir: ?[]const u8 = null;
 
     var arg_i: usize = 1;
@@ -161,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (std.mem.eql(u8, args[arg_i], "--search-path")) {
-            try search_paths.append(args[arg_i + 1]);
+            try search_paths.append(arena, args[arg_i + 1]);
         } else if (std.mem.eql(u8, args[arg_i], "--out")) {
             assert(opt_out_dir == null);
             opt_out_dir = args[arg_i + 1];
@@ -176,8 +176,8 @@ pub fn main(init: std.process.Init) !void {
     const out_dir = opt_out_dir orelse usageAndExit(args[0]);
     const generic_name = "any-linux-any";
 
-    var path_table = PathTable.init(arena);
-    var hash_to_contents = HashToContents.init(arena);
+    var path_table: PathTable = .empty;
+    var hash_to_contents: HashToContents = .empty;
     var max_bytes_saved: usize = 0;
     var total_bytes: usize = 0;
 
@@ -191,8 +191,8 @@ pub fn main(init: std.process.Init) !void {
             const target_include_dir = try Dir.path.join(arena, &.{
                 search_path, linux_target.name, "include",
             });
-            var dir_stack = std.array_list.Managed([]const u8).init(arena);
-            try dir_stack.append(target_include_dir);
+            var dir_stack: std.ArrayList([]const u8) = .empty;
+            try dir_stack.append(arena, target_include_dir);
 
             while (dir_stack.pop()) |full_dir_name| {
                 var dir = Dir.cwd().openDir(io, full_dir_name, .{ .iterate = true }) catch |err| switch (err) {
@@ -207,7 +207,7 @@ pub fn main(init: std.process.Init) !void {
                 while (try dir_it.next(io)) |entry| {
                     const full_path = try Dir.path.join(arena, &[_][]const u8{ full_dir_name, entry.name });
                     switch (entry.kind) {
-                        .directory => try dir_stack.append(full_path),
+                        .directory => try dir_stack.append(arena, full_path),
                         .file => {
                             const rel_path = try Dir.path.relative(arena, cwd, environ_map, target_include_dir, full_path);
                             const max_size = 2 * 1024 * 1024 * 1024;
@@ -219,7 +219,7 @@ pub fn main(init: std.process.Init) !void {
                             hasher.update(rel_path);
                             hasher.update(trimmed);
                             hasher.final(hash);
-                            const gop = try hash_to_contents.getOrPut(hash);
+                            const gop = try hash_to_contents.getOrPut(arena, hash);
                             if (gop.found_existing) {
                                 max_bytes_saved += raw_bytes.len;
                                 gop.value_ptr.hit_count += 1;
@@ -236,7 +236,7 @@ pub fn main(init: std.process.Init) !void {
                                     .is_generic = false,
                                 };
                             }
-                            const path_gop = try path_table.getOrPut(rel_path);
+                            const path_gop = try path_table.getOrPut(arena, rel_path);
                             const target_to_hash = if (path_gop.found_existing) path_gop.value_ptr.* else blk: {
                                 const ptr = try arena.create(TargetToHash);
                                 ptr.* = .empty;
@@ -266,12 +266,12 @@ pub fn main(init: std.process.Init) !void {
     // gets their header in a separate arch directory.
     var path_it = path_table.iterator();
     while (path_it.next()) |path_kv| {
-        var contents_list = std.array_list.Managed(*Contents).init(arena);
+        var contents_list: std.ArrayList(*Contents) = .empty;
         {
             var hash_it = path_kv.value_ptr.*.iterator();
             while (hash_it.next()) |hash_kv| {
                 const contents = hash_to_contents.getPtr(hash_kv.value_ptr.*).?;
-                try contents_list.append(contents);
+                try contents_list.append(arena, contents);
             }
         }
         std.mem.sort(*Contents, contents_list.items, {}, Contents.hitCountLessThan);
@@ -303,7 +303,7 @@ pub fn main(init: std.process.Init) !void {
                 .specific => |a| @tagName(a),
                 else => @tagName(dest_target.arch),
             };
-            const out_subpath = try std.fmt.allocPrint(arena, "{s}-linux-any", .{arch_name});
+            const out_subpath = try arena.print("{s}-linux-any", .{arch_name});
             const full_path = try Dir.path.join(arena, &[_][]const u8{ out_dir, out_subpath, path_kv.key_ptr.* });
             try Dir.cwd().createDirPath(io, Dir.path.dirname(full_path).?);
             try Dir.cwd().writeFile(io, .{ .sub_path = full_path, .data = contents.bytes });

@@ -31,6 +31,7 @@ pub const Tag = enum {
     c_va_copy,
     c_va_end,
     c_va_start,
+    deprecated,
     div_ceil,
     div_exact,
     div_floor,
@@ -51,6 +52,7 @@ pub const Tag = enum {
     frame,
     Frame,
     frame_address,
+    freeze,
     has_decl,
     has_field,
     import,
@@ -402,6 +404,13 @@ pub const list = list: {
             },
         },
         .{
+            "@deprecated",
+            .{
+                .tag = .deprecated,
+                .param_count = 1,
+            },
+        },
+        .{
             "@divCeil",
             .{
                 .tag = .div_ceil,
@@ -529,6 +538,13 @@ pub const list = list: {
                 .tag = .frame_address,
                 .param_count = 0,
                 .illegal_outside_function = true,
+            },
+        },
+        .{
+            "@freeze",
+            .{
+                .tag = .freeze,
+                .param_count = 1,
             },
         },
         .{

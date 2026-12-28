@@ -19,25 +19,44 @@ include_guard: Configuration.OptionalString,
 pub const base_tag: Step.Tag = .config_header;
 
 pub const Style = union(enum) {
-    /// A configure format supported by autotools that uses `#undef foo` to
-    /// mark lines that can be substituted with different values.
-    autoconf_undef: std.Build.LazyPath,
-    /// A configure format supported by autotools that uses `@FOO@` output variables.
-    autoconf_at: std.Build.LazyPath,
-    /// The configure format supported by CMake. It uses `@FOO@`, `${}` and
-    /// `#cmakedefine` for template substitution.
+    /// The autotools configure header format.
+    ///
+    /// - Replaces `#undef VAR` with `#define VAR value`.
+    autoconf_header: std.Build.LazyPath,
+    /// The autotools configure file format.
+    ///
+    /// - Replaces `@VAR@` with `value`.
+    /// - Replaces `@@` with `@`
+    autoconf_file: std.Build.LazyPath,
+    /// The CMAKE configure header format.
+    ///
+    /// - Replaces `@VAR@` with `value`
+    /// - Replaces `${VAR}` with `value`
+    /// - Replaces `#cmakedefine01 VAR` with `#define VAR 1` if value is truthy, or `#define VAR 0`
+    ///   if it is falsy or unspecified.
+    /// - Replaces `#cmakedefine VAR` with `#define VAR` if value is truthy, or `/* #undef VAR */ if
+    ///   it is falsy or unspecified.
+    ///
+    /// False, null, 0, and the empty string are considered falsy. All other values are considered
+    /// truthy.
     cmake: std.Build.LazyPath,
-    /// The configure format supported by Meson. It uses `@FOO@`, and
-    /// `#mesondefine` for template substitution.
+    /// The meson configure header format.
+    ///
+    /// - Replaces `@VAR@` with `value`
+    /// - Replaces `#mesondefine VAR` with `#define VAR value`.
     meson: std.Build.LazyPath,
-    /// Instead of starting with an input file, start with nothing.
+    /// Build a header file from scratch.
+    ///
+    /// Emits all variables as defines.
     blank,
-    /// Start with nothing, like blank, and output a nasm .asm file.
+    /// Build a nasm .asm file from scratch.
+    ///
+    /// Emits all variables as defines.
     nasm,
 
     pub fn getPath(style: Style) ?std.Build.LazyPath {
         switch (style) {
-            .autoconf_undef, .autoconf_at, .cmake, .meson => |s| return s,
+            .autoconf_header, .autoconf_file, .cmake, .meson => |s| return s,
             .blank, .nasm => return null,
         }
     }
@@ -50,6 +69,8 @@ pub const Value = union(enum) {
     int: i64,
     ident: []const u8,
     string: []const u8,
+    lazy_path: std.Build.LazyPath,
+    file_content: std.Build.LazyPath,
 };
 
 pub const Options = struct {
@@ -115,6 +136,26 @@ pub fn addIdent(config_header: *ConfigHeader, name: []const u8, value: []const u
     config_header.values.put(arena, name, .{ .ident = value }) catch @panic("OOM");
 }
 
+pub fn addPath(
+    config_header: *ConfigHeader,
+    name: []const u8,
+    value: std.Build.LazyPath,
+) void {
+    const arena = config_header.step.owner.allocator;
+    value.addStepDependencies(&config_header.step);
+    config_header.values.put(arena, name, .{ .lazy_path = value }) catch @panic("OOM");
+}
+
+pub fn addFileContent(
+    config_header: *ConfigHeader,
+    name: []const u8,
+    value: std.Build.LazyPath,
+) void {
+    const arena = config_header.step.owner.allocator;
+    value.addStepDependencies(&config_header.step);
+    config_header.values.put(arena, name, .{ .file_content = value }) catch @panic("OOM");
+}
+
 pub fn addValue(config_header: *ConfigHeader, name: []const u8, comptime T: type, value: T) void {
     return addValueInner(config_header, name, T, value) catch @panic("OOM");
 }
@@ -166,7 +207,13 @@ fn addValueInner(config_header: *ConfigHeader, name: []const u8, comptime T: typ
 
             @compileError("unsupported ConfigHeader value type: " ++ @typeName(T));
         },
-        else => @compileError("unsupported ConfigHeader value type: " ++ @typeName(T)),
+        else => {
+            if (T == std.Build.LazyPath) {
+                @compileError("Use addPath or addFileContent when passing a LazyPath to ConfigHeader");
+            } else {
+                @compileError("unsupported ConfigHeader value type: " ++ @typeName(T));
+            }
+        },
     }
 }
 

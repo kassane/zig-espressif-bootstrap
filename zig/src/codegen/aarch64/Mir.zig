@@ -207,9 +207,9 @@ fn emitReloc(
                 },
             };
             try atom.addReloc(gpa, .{
-                .r_offset = offset,
-                .r_info = @as(u64, @backingInt(sym_index)) << 32 | @backingInt(r_type),
-                .r_addend = @bitCast(addend),
+                .offset = offset,
+                .info = .{ .sym = @backingInt(sym_index), .type = @backingInt(r_type) },
+                .addend = @bitCast(addend),
             }, zo);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
@@ -264,9 +264,9 @@ fn emitReloc(
                 .bl => .CALL26,
             };
             try atom.addReloc(gpa, .{
-                .r_offset = offset,
-                .r_info = @as(u64, @backingInt(sym_index)) << 32 | @backingInt(r_type),
-                .r_addend = @bitCast(addend),
+                .offset = offset,
+                .info = .{ .sym = @backingInt(sym_index), .type = @backingInt(r_type) },
+                .addend = @bitCast(addend),
             }, zo);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
@@ -327,9 +327,9 @@ fn emitReloc(
                 },
             };
             try atom.addReloc(gpa, .{
-                .r_offset = offset,
-                .r_info = @as(u64, @backingInt(sym_index)) << 32 | @backingInt(r_type),
-                .r_addend = @bitCast(addend),
+                .offset = offset,
+                .info = .{ .sym = @backingInt(sym_index), .type = @backingInt(r_type) },
+                .addend = @bitCast(addend),
             }, zo);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
@@ -355,7 +355,7 @@ fn emitReloc(
 }
 
 const Air = @import("../../Air.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mir_log = std.log.scoped(.mir);
 const Instruction = @import("encoding.zig").Instruction;
 const InternPool = @import("../../InternPool.zig");

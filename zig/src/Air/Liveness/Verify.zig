@@ -4,7 +4,7 @@ gpa: std.mem.Allocator,
 zcu: *Zcu,
 air: Air,
 liveness: Liveness,
-live: LiveMap = .{},
+live: LiveMap = .empty,
 blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, LiveMap) = .empty,
 loops: std.AutoHashMapUnmanaged(Air.Inst.Index, LiveMap) = .empty,
 intern_pool: *const InternPool,
@@ -164,6 +164,7 @@ fn verifyBody(self: *Verify, body: []const Air.Inst.Index) Error!void {
             .cmp_lte_errors_len,
             .set_err_return_trace,
             .c_va_end,
+            .freeze,
             => {
                 const un_op = data[@backingInt(inst)].un_op;
                 try self.verifyInstOperands(inst, .{ un_op, .none, .none });
@@ -638,7 +639,7 @@ fn invalid(comptime fmt: []const u8, args: anytype) error{LivenessInvalid} {
 }
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const log = std.log.scoped(.liveness_verify);
 
 const Air = @import("../../Air.zig");

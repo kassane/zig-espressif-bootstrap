@@ -1,7 +1,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const div_t = std.c.div_t;
 const ldiv_t = std.c.ldiv_t;
 const lldiv_t = std.c.lldiv_t;
@@ -12,8 +12,8 @@ comptime {
     _ = @import("stdlib/rand.zig");
     _ = @import("stdlib/drand48.zig");
 
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
-        // Functions specific to musl and wasi-libc.
+    if (builtin.target.isMuslLibC()) {
+        // Functions specific to musl.
         symbol(&abs, "abs");
         symbol(&labs, "labs");
         symbol(&llabs, "llabs");
@@ -235,10 +235,22 @@ fn parseDigitsWithSignGenericCharacter(
         const c: u8 = std.math.cast(u8, current[0]) orelse break;
 
         const digit: u6 = @intCast(std.fmt.charToDigit(c, base) catch break);
-        defer current += 1;
 
-        value = try std.math.mul(T, value, base);
-        value = try add(T, value, digit);
+        _ = err: {
+            value = std.math.mul(T, value, base) catch |e| break :err e;
+            value = add(T, value, digit) catch |e| break :err e;
+        } catch |e| switch (e) {
+            error.Overflow => {
+                while (std.math.cast(u8, current[0])) |cur| {
+                    _ = std.fmt.charToDigit(cur, base) catch break;
+                    current += 1;
+                }
+
+                return e;
+            },
+        };
+
+        current += 1;
     }
 
     return value;

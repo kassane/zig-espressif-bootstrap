@@ -1,13 +1,14 @@
 const std = @import("std.zig");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Order = std.math.Order;
 const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;
 const expectError = testing.expectError;
 
-/// Priority queue for storing generic data. Initialize with `init`.
+/// Priority queue for storing generic data. Initialize with `empty`.
+/// Use `initContext` when a context is needed for comparison.
 /// Provide `compareFn` that returns `Order.lt` when its second
 /// argument should get popped before its third argument,
 /// `Order.eq` if the arguments are of equal priority, or `Order.gt`
@@ -47,10 +48,13 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         /// Insert a new element, maintaining priority.
         pub fn push(self: *Self, allocator: Allocator, elem: T) !void {
             try self.ensureUnusedCapacity(allocator, 1);
-            pushUnchecked(self, elem);
+            pushAssumeCapacity(self, elem);
         }
 
-        fn pushUnchecked(self: *Self, elem: T) void {
+        /// Insert a new element, maintaining priority.
+        /// Asserts that the queue can hold one additional item.
+        pub fn pushAssumeCapacity(self: *Self, elem: T) void {
+            assert(self.items.len < self.cap);
             self.items.len += 1;
             self.items[self.items.len - 1] = elem;
             siftUp(self, self.items.len - 1);
@@ -72,9 +76,7 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         /// Add each element in `items` to the queue.
         pub fn pushSlice(self: *Self, allocator: Allocator, items: []const T) !void {
             try self.ensureUnusedCapacity(allocator, items.len);
-            for (items) |e| {
-                self.pushUnchecked(e);
-            }
+            for (items) |e| self.pushAssumeCapacity(e);
         }
 
         /// Look at the highest priority element in the queue. Returns
@@ -486,16 +488,16 @@ test "iterator" {
     const gpa = testing.allocator;
 
     var queue: MinHeap = .empty;
-    var map = std.AutoHashMap(u32, void).init(testing.allocator);
+    var map: std.AutoHashMap(u32, void) = .empty;
     defer {
         queue.deinit(gpa);
-        map.deinit();
+        map.deinit(gpa);
     }
 
     const items = [_]u32{ 54, 12, 7, 23, 25, 13 };
     for (items) |e| {
         _ = try queue.push(gpa, e);
-        try map.put(e, {});
+        try map.put(gpa, e, {});
     }
 
     var it = queue.iterator();

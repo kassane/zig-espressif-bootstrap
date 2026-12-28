@@ -1,7 +1,7 @@
 const Alignment = std.mem.Alignment;
 const Allocator = std.mem.Allocator;
 const Argv0 = Io.Threaded.Argv0;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const builtin = @import("builtin");
 const c = std.c;
 const ChdirError = Io.Threaded.ChdirError;
@@ -110,7 +110,7 @@ const Fiber = struct {
 
     var next_name: u64 = 0;
 
-    const CancelStatus = packed struct(usize) {
+    const CancelStatus = bitpack struct(usize) {
         requested: bool,
         awaiting: Awaiting,
 
@@ -150,7 +150,7 @@ const Fiber = struct {
         }
     };
 
-    const CancelProtection = packed struct {
+    const CancelProtection = bitpack struct {
         user: Io.CancelProtection,
         acknowledged: bool,
 
@@ -234,13 +234,13 @@ const Fiber = struct {
     const Queue = struct { head: *Fiber, tail: *Fiber };
 
     /// Like a `*Fiber`, but 2 bits smaller than a pointer (because the LSBs are always 0 due to
-    /// alignment) so that those two bits can be used in a `packed struct`.
+    /// alignment) so that those two bits can be used in a `bitpack struct`.
     const PackedPtr = enum(@Int(.unsigned, @bitSizeOf(usize) - 2)) {
         null = 0,
         all_ones = std.math.maxInt(@Int(.unsigned, @bitSizeOf(usize) - 2)),
         _,
 
-        const Split = packed struct(usize) { low: u2, high: PackedPtr };
+        const Split = bitpack struct(usize) { low: u2, high: PackedPtr };
         fn pack(ptr: ?*Fiber) PackedPtr {
             const split: Split = @bitCast(@intFromPtr(ptr));
             assert(split.low == 0);
@@ -436,9 +436,7 @@ pub fn io(ev: *Evented) Io {
             .processSetCurrentDir = processSetCurrentDir,
             .processSetCurrentPath = processSetCurrentPath,
             .processReplace = processReplace,
-            .processReplacePath = processReplacePath,
             .processSpawn = processSpawn,
-            .processSpawnPath = processSpawnPath,
             .childWait = childWait,
             .childKill = childKill,
 
@@ -452,7 +450,6 @@ pub fn io(ev: *Evented) Io {
             .randomSecure = randomSecure,
 
             .netListenIp = netListenIpUnavailable,
-            .netAccept = netAcceptUnavailable,
             .netBindIp = netBindIpUnavailable,
             .netConnectIp = netConnectIpUnavailable,
             .netListenUnix = netListenUnixUnavailable,
@@ -464,6 +461,8 @@ pub fn io(ev: *Evented) Io {
             .netInterfaceNameResolve = netInterfaceNameResolveUnavailable,
             .netInterfaceName = netInterfaceNameUnavailable,
             .netLookup = netLookupUnavailable,
+            .inheritParentDir = Io.failingInheritParentDir,
+            .inheritParentFile = Io.failingInheritParentFile,
         },
     };
 }
@@ -717,7 +716,7 @@ const Cancelable = struct {
     queue: c.dispatch.queue_t,
     cancel: c.dispatch.function_t,
 
-    const fn_ptr_align = std.meta.alignment(c.dispatch.function_t);
+    const fn_ptr_align = @typeInfo(c.dispatch.function_t).pointer.alignment().toByteUnits();
     const is_blocked: c.dispatch.function_t = @ptrFromInt(fn_ptr_align * 1);
     const is_requested: c.dispatch.function_t = @ptrFromInt(fn_ptr_align * 2);
 
@@ -813,7 +812,7 @@ const Mutex = struct {
     queue: c.dispatch.queue_t,
     waiters: std.DoublyLinkedList,
 
-    const State = packed struct(usize) {
+    const State = bitpack struct(usize) {
         locked: bool,
         num_waiters: NumWaiters,
 
@@ -1127,7 +1126,7 @@ fn cancel(
 const Group = struct {
     ptr: *Io.Group,
 
-    const List = packed struct(usize) {
+    const List = bitpack struct(usize) {
         cancel_requested: bool,
         awaiter_delayed: bool,
         fibers: Fiber.PackedPtr,
@@ -1136,7 +1135,7 @@ const Group = struct {
         return @ptrCast(&group.ptr.token);
     }
 
-    const Mutex = packed struct(u32) {
+    const Mutex = bitpack struct(u32) {
         locked: bool,
         contended: bool,
         shared2: u30,
@@ -1150,7 +1149,7 @@ const Group = struct {
         };
     }
 
-    const Awaiter = packed struct(usize) {
+    const Awaiter = bitpack struct(usize) {
         locked: bool,
         contended: bool,
         awaiter: Fiber.PackedPtr,
@@ -1712,6 +1711,7 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
         .device_io_control => |*o| return .{ .device_io_control = try deviceIoControl(o) },
         .net_receive => @panic("TODO implement net_receive operation"),
         .net_send => @panic("TODO implement net_send operation"),
+        .net_accept => @panic("TODO implement net_accept operation"),
         .net_read => @panic("TODO implement net_read operation"),
         .net_write => @panic("TODO implement net_write operation"),
     }
@@ -1931,10 +1931,10 @@ const BatchWaiter = struct {
 
 fn batchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    const queue = ev.batchDrainSubmitted(batch, false) catch |err| switch (err) {
+    const queue = (ev.batchDrainSubmitted(batch, false) catch |err| switch (err) {
         error.ConcurrencyUnavailable => unreachable, // passed concurrency=false
         error.Canceled => |e| return e,
-    } orelse return;
+    }) orelse return;
     if (batch.pending.head == .none) return;
     var waiter: BatchWaiter = .{
         .sleeper = .init(ev.queue, Thread.current().currentFiber()),
@@ -2134,6 +2134,7 @@ fn batchDrainSubmitted(
                     break :result null;
                 },
                 .device_io_control => {},
+                .net_accept => @panic("TODO implement batched net_accept"),
                 .net_receive => @panic("TODO implement batched net_receive"),
                 .net_send => @panic("TODO implement batched net_send"),
                 .net_read => @panic("TODO implement batched net_read"),
@@ -2196,6 +2197,7 @@ fn batchSourceEvent(context: ?*anyopaque) callconv(.c) void {
             } };
         },
         .device_io_control => unreachable,
+        .net_accept => @panic("TODO implement batched net_accept"),
         .net_receive => @panic("TODO implement batched net_receive"),
         .net_send => @panic("TODO implement batched net_send"),
         .net_read => @panic("TODO implement batched net_read"),
@@ -4546,7 +4548,7 @@ fn execvPath(
     _ = ev;
     switch (c.errno(c.execve(path, child_argv, env_block.slice.ptr))) {
         .FAULT => |err| return errnoBug(err), // Bad pointer parameter.
-        .@"2BIG" => return error.SystemResources,
+        .@"2BIG" => return error.ArgumentListTooLong,
         .MFILE => return error.ProcessFdQuotaExceeded,
         .NAMETOOLONG => return error.NameTooLong,
         .NFILE => return error.SystemFdQuotaExceeded,
@@ -4569,7 +4571,6 @@ fn execvPath(
 
 fn childWait(userdata: ?*anyopaque, child: *process.Child) process.Child.WaitError!process.Child.Term {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    defer ev.childCleanup(child);
     const pid = child.id.?;
     const source = c.dispatch.source_create(
         .PROC,
@@ -4586,6 +4587,7 @@ fn childWait(userdata: ?*anyopaque, child: *process.Child) process.Child.WaitErr
     const ru_ptr = if (child.request_resource_usage_statistics) &ru else null;
     while (true) switch (c.errno(c.wait4(pid, &status, 0, ru_ptr))) {
         .SUCCESS => {
+            ev.childCleanup(child);
             if (ru_ptr) |p| child.resource_usage_statistics.rusage = p.*;
             return statusToTerm(@bitCast(status));
         },
@@ -4599,7 +4601,7 @@ fn childKill(userdata: ?*anyopaque, child: *process.Child) void {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     defer ev.childCleanup(child);
     const pid = child.id.?;
-    while (true) switch (c.errno(c.kill(pid, .TERM))) {
+    while (true) switch (c.errno(c.kill(pid, .KILL))) {
         .SUCCESS => break,
         .INTR => {},
         .PERM => return,
@@ -4646,7 +4648,7 @@ fn scanEnviron(context: ?*anyopaque) callconv(.c) void {
 fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     _ = ev;
-    const clock_id: c.clockid_t = clockToPosix(clock);
+    const clock_id: c.clockid_t = clockToPosix(clock).?; // All clocks are available on darwin
     var timespec: c.timespec = undefined;
     switch (c.errno(c.clock_gettime(clock_id, &timespec))) {
         .SUCCESS => return timestampFromPosix(&timespec),
@@ -4657,7 +4659,7 @@ fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
 fn clockResolution(userdata: ?*anyopaque, clock: Io.Clock) Io.Clock.ResolutionError!Io.Duration {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     _ = ev;
-    const clock_id: c.clockid_t = clockToPosix(clock);
+    const clock_id: c.clockid_t = clockToPosix(clock).?; // All clocks are available on darwin
     var timespec: c.timespec = undefined;
     return switch (c.errno(c.clock_getres(clock_id, &timespec))) {
         .SUCCESS => .fromNanoseconds(nanosecondsFromPosix(&timespec)),
@@ -4799,18 +4801,6 @@ fn netListenIpUnavailable(
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     _ = ev;
     _ = address;
-    _ = options;
-    return error.NetworkDown;
-}
-
-fn netAcceptUnavailable(
-    userdata: ?*anyopaque,
-    listen_handle: net.Socket.Handle,
-    options: net.Server.AcceptOptions,
-) net.Server.AcceptError!net.Socket {
-    const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
-    _ = listen_handle;
     _ = options;
     return error.NetworkDown;
 }

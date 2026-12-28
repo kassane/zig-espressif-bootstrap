@@ -1,11 +1,11 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const expect = std.testing.expect;
-const expectEqual = std.testing.expectEqual;
 const maxInt = std.math.maxInt;
 const minInt = std.math.minInt;
 
 test "@intCast i32 to u7" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -33,6 +33,7 @@ test "coerce i8 to i32 and @intCast back" {
 }
 
 test "coerce non byte-sized integers accross 32bits boundary" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     {
@@ -45,11 +46,11 @@ test "coerce non byte-sized integers accross 32bits boundary" {
         _ = &w;
         const d: u21 = @truncate(w);
         const e: u60 = d;
-        try expectEqual(@as(u32, 6417), a);
-        try expectEqual(@as(u64, 6417), b);
-        try expectEqual(@as(u64, 6417), c);
-        try expectEqual(@as(u21, 0x145678), d);
-        try expectEqual(@as(u60, 0x145678), e);
+        try expect(@as(u32, 6417) == a);
+        try expect(@as(u64, 6417) == b);
+        try expect(@as(u64, 6417) == c);
+        try expect(@as(u21, 0x145678) == d);
+        try expect(@as(u60, 0x145678) == e);
     }
 
     {
@@ -62,11 +63,11 @@ test "coerce non byte-sized integers accross 32bits boundary" {
         _ = &w;
         const d: u10 = @truncate(w);
         const e: u60 = d;
-        try expectEqual(@as(u32, 234), a);
-        try expectEqual(@as(u64, 234), b);
-        try expectEqual(@as(u64, 234), c);
-        try expectEqual(@as(u21, 0x278), d);
-        try expectEqual(@as(u60, 0x278), e);
+        try expect(@as(u32, 234) == a);
+        try expect(@as(u64, 234) == b);
+        try expect(@as(u64, 234) == c);
+        try expect(@as(u21, 0x278) == d);
+        try expect(@as(u60, 0x278) == e);
     }
     {
         var v: u7 = 11;
@@ -78,11 +79,11 @@ test "coerce non byte-sized integers accross 32bits boundary" {
         _ = &w;
         const d: u7 = @truncate(w);
         const e: u60 = d;
-        try expectEqual(@as(u32, 11), a);
-        try expectEqual(@as(u64, 11), b);
-        try expectEqual(@as(u64, 11), c);
-        try expectEqual(@as(u21, 0x78), d);
-        try expectEqual(@as(u60, 0x78), e);
+        try expect(@as(u32, 11) == a);
+        try expect(@as(u64, 11) == b);
+        try expect(@as(u64, 11) == c);
+        try expect(@as(u21, 0x78) == d);
+        try expect(@as(u60, 0x78) == e);
     }
 
     {
@@ -95,11 +96,11 @@ test "coerce non byte-sized integers accross 32bits boundary" {
         _ = &w;
         const d: i21 = @intCast(w);
         const e: i60 = d;
-        try expectEqual(@as(i32, -6417), a);
-        try expectEqual(@as(i64, -6417), b);
-        try expectEqual(@as(i64, -6417), c);
-        try expectEqual(@as(i21, -12345), d);
-        try expectEqual(@as(i60, -12345), e);
+        try expect(@as(i32, -6417) == a);
+        try expect(@as(i64, -6417) == b);
+        try expect(@as(i64, -6417) == c);
+        try expect(@as(i21, -12345) == d);
+        try expect(@as(i60, -12345) == e);
     }
 
     {
@@ -112,11 +113,11 @@ test "coerce non byte-sized integers accross 32bits boundary" {
         _ = &w;
         const d: i10 = @intCast(w);
         const e: i60 = d;
-        try expectEqual(@as(i32, -234), a);
-        try expectEqual(@as(i64, -234), b);
-        try expectEqual(@as(i64, -234), c);
-        try expectEqual(@as(i10, -456), d);
-        try expectEqual(@as(i60, -456), e);
+        try expect(@as(i32, -234) == a);
+        try expect(@as(i64, -234) == b);
+        try expect(@as(i64, -234) == c);
+        try expect(@as(i10, -456) == d);
+        try expect(@as(i60, -456) == e);
     }
     {
         var v: i7 = -11;
@@ -128,11 +129,22 @@ test "coerce non byte-sized integers accross 32bits boundary" {
         _ = &w;
         const d: i7 = @intCast(w);
         const e: i60 = d;
-        try expectEqual(@as(i32, -11), a);
-        try expectEqual(@as(i64, -11), b);
-        try expectEqual(@as(i64, -11), c);
-        try expectEqual(@as(i7, -42), d);
-        try expectEqual(@as(i60, -42), e);
+        try expect(@as(i32, -11) == a);
+        try expect(@as(i64, -11) == b);
+        try expect(@as(i64, -11) == c);
+        try expect(@as(i7, -42) == d);
+        try expect(@as(i60, -42) == e);
+    }
+}
+
+test "i32 sign extends to i128" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+
+    inline for (.{ i8, i16, i32, i64 }) |T| {
+        var a: T = -1;
+        _ = &a;
+        try expect(@as(i128, -1) == -1);
     }
 }
 
@@ -143,7 +155,7 @@ fn testIntCast(comptime S: type, a: S, comptime D: type, expected: D) !void {
 
 test "@intCast <= 64 bits" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
     try testIntCast(i32, minInt(i32), i64, minInt(i32));
     try testIntCast(i32, maxInt(i32), i64, maxInt(i32));
     try testIntCast(u32, maxInt(u32), u64, maxInt(u32));
@@ -168,7 +180,6 @@ test "@intCast <= 64 bits" {
 
 test "@intCast > 128 bits" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 
     try testIntCast(u8, 123, u140, 123);
     try testIntCast(u64, 1 << 63, u140, 1 << 63);

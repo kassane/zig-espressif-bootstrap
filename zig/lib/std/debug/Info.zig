@@ -11,7 +11,7 @@ const std = @import("../std.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Path = std.Build.Cache.Path;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Coverage = std.debug.Coverage;
 const SourceLocation = std.debug.Coverage.SourceLocation;
 const ElfFile = std.debug.ElfFile;
@@ -27,7 +27,7 @@ coverage: *Coverage,
 pub const LoadError = error{
     MissingDebugInfo,
     UnsupportedDebugInfo,
-} || Io.File.OpenError || ElfFile.LoadError || MachOFile.Error || std.debug.Dwarf.ScanError;
+} || Io.File.OpenError || ElfFile.LoadError || MachOFile.Error || std.debug.Dwarf.OpenError;
 
 pub fn load(
     gpa: Allocator,
@@ -43,11 +43,10 @@ pub fn load(
             defer file.close(io);
 
             var elf_file: ElfFile = try .load(gpa, io, file, null, &.none);
-            errdefer elf_file.deinit(gpa);
+            errdefer elf_file.deinit(gpa, io);
 
             if (elf_file.dwarf == null) return error.MissingDebugInfo;
-            try elf_file.dwarf.?.open(gpa, elf_file.endian);
-            try elf_file.dwarf.?.populateRanges(gpa, elf_file.endian);
+            try elf_file.dwarf.?.open(gpa, .{});
 
             return .{
                 .impl = .{ .elf = elf_file },
@@ -70,10 +69,10 @@ pub fn load(
     }
 }
 
-pub fn deinit(info: *Info, gpa: Allocator) void {
+pub fn deinit(info: *Info, gpa: Allocator, io: std.Io) void {
     switch (info.impl) {
-        .elf => |*ef| ef.deinit(gpa),
-        .macho => |*mf| mf.deinit(gpa),
+        .elf => |*ef| ef.deinit(gpa, io),
+        .macho => |*mf| mf.deinit(gpa, io),
     }
     info.* = undefined;
 }
@@ -93,7 +92,7 @@ pub fn resolveAddresses(
 ) ResolveAddressesError!void {
     assert(sorted_pc_addrs.len == output.len);
     switch (info.impl) {
-        .elf => |*ef| return info.coverage.resolveAddressesDwarf(gpa, io, ef.endian, sorted_pc_addrs, output, &ef.dwarf.?),
+        .elf => |*ef| return info.coverage.resolveAddressesDwarf(gpa, io, sorted_pc_addrs, output, &ef.dwarf.?),
         .macho => |*mf| {
             // Resolving all of the addresses at once unfortunately isn't so easy in Mach-O binaries
             // due to split debug information. For now, we'll just resolve the addreses one by one.
@@ -106,8 +105,8 @@ pub fn resolveAddresses(
                     error.InvalidMachO, error.InvalidDwarf => return error.InvalidDebugInfo,
                     else => |e| return e,
                 };
-                if (dwarf.ranges.items.len == 0) {
-                    dwarf.populateRanges(gpa, .little) catch |err| switch (err) {
+                if (dwarf.compile_units_by_pc.len == 0) {
+                    dwarf.populateRanges(gpa) catch |err| switch (err) {
                         error.EndOfStream,
                         error.Overflow,
                         error.StreamTooLong,
@@ -116,7 +115,7 @@ pub fn resolveAddresses(
                         else => |e| return e,
                     };
                 }
-                try info.coverage.resolveAddressesDwarf(gpa, io, .little, &.{dwarf_pc_addr}, src_loc[0..1], dwarf);
+                try info.coverage.resolveAddressesDwarf(gpa, io, &.{dwarf_pc_addr}, src_loc[0..1], dwarf);
             }
         },
     }

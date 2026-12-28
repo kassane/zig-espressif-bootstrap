@@ -21,6 +21,6 @@ pub fn main() !void {
 }
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 // exe=fail

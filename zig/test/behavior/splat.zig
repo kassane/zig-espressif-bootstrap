@@ -2,9 +2,10 @@ const builtin = @import("builtin");
 
 const std = @import("std");
 const expect = std.testing.expect;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 test "@splat array" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -33,7 +34,7 @@ test "@splat array" {
 }
 
 test "@splat array with sentinel" {
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -56,7 +57,7 @@ test "@splat array with sentinel" {
 }
 
 test "@splat zero-length array" {
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -79,6 +80,7 @@ test "@splat zero-length array" {
 }
 
 test "splat with an error union or optional result type" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     const S = struct {
@@ -92,7 +94,7 @@ test "splat with an error union or optional result type" {
 }
 
 test "read/write through global variable array of struct fields initialized via splat" {
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -113,18 +115,12 @@ test "read/write through global variable array of struct fields initialized via 
 }
 
 test "vector @splat" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     const S = struct {
-        fn testForT(comptime N: comptime_int, v: anytype) !void {
-            const T = @TypeOf(v);
-            var vec: @Vector(N, T) = @splat(v);
-            _ = &vec;
-            const as_array = @as([N]T, vec);
-            for (as_array) |elem| try expect(v == elem);
-        }
         fn doTheTest() !void {
             // Splats with multiple-of-8 bit types that fill a 128bit vector.
             try testForT(16, @as(u8, 0xEE));
@@ -145,8 +141,90 @@ test "vector @splat" {
             try testForT(8 * 2, @as(f16, 3.1415));
             try testForT(4 * 2, @as(f32, 3.1415));
             try testForT(2 * 2, @as(f64, 3.1415));
+
+            // Splats into one-element vectors.
+            try testForT(1, @as(u8, 0xEE));
+            try testForT(1, @as(u16, 0xBEEF));
+            try testForT(1, @as(u32, 0xDEADBEEF));
+            try testForT(1, @as(u64, 0xCAFEF00DDEADBEEF));
+
+            try testForT(1, @as(f16, 3.1415));
+            try testForT(1, @as(f32, 3.1415));
+            try testForT(1, @as(f64, 3.1415));
         }
     };
     try S.doTheTest();
     try comptime S.doTheTest();
+}
+
+test "vector @splat (f80, f128)" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // SPIR-V does not have f80 or f128.
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        fn doTheTest() !void {
+            try testForT(2, @as(f80, 3.1415));
+            try testForT(2, @as(f128, 3.1415));
+
+            // Same but fill more than 128 bits.
+            try testForT(2 * 2, @as(f80, 3.1415));
+            try testForT(2 * 2, @as(f128, 3.1415));
+
+            // Splats into one-element vectors.
+            try testForT(1, @as(f80, 3.1415));
+            try testForT(1, @as(f128, 3.1415));
+        }
+    };
+
+    try S.doTheTest();
+    try comptime S.doTheTest();
+}
+
+fn testForT(comptime N: comptime_int, v: anytype) !void {
+    const T = @TypeOf(v);
+    var vec: @Vector(N, T) = @splat(v);
+    _ = &vec;
+    const as_array = @as([N]T, vec);
+    for (as_array) |elem| try expect(v == elem);
+}
+
+test "scalar @splat" {
+    const S = struct {
+        fn testForTypes(R: type, result: R, Op: type, op: Op) !void {
+            try expect(@as(R, result) == @as(Op, @splat(op)));
+        }
+        fn doTheTest() !void {
+            try testForTypes(comptime_float, 3.1415, comptime_float, 3.1415);
+            try testForTypes(f32, 3.1415, comptime_float, 3.1415);
+            try testForTypes(f32, 3.1415, f32, 3.1415);
+            try testForTypes(u8, 31, u8, 31);
+            try testForTypes(u8, 31, u16, 31);
+            try testForTypes(i16, 31, i16, 31);
+            try testForTypes(i16, 31, i8, 31);
+        }
+    };
+    try S.doTheTest();
+    try comptime S.doTheTest();
+}
+
+test "vector @splat of a u1 known to be zero" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    const S = struct {
+        fn doTheTest(x: u1, d: u1) !void {
+            const vec: @Vector(8, u1) = @splat(x % (d | 1));
+            for (@as([8]u1, vec)) |elem| try expect(elem == 0);
+        }
+    };
+    var x: u1 = 1;
+    var d: u1 = 0;
+    _ = .{ &x, &d };
+    try S.doTheTest(x, d);
+    try comptime S.doTheTest(1, 0);
 }

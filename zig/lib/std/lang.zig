@@ -209,8 +209,9 @@ pub const CallingConvention = union(enum(u8)) {
     x86_64_vectorcall: CommonOptions,
     x86_64_interrupt: CommonOptions,
     x86_64_preserve_none: CommonOptions,
+    x86_64_preserve_most: CommonOptions,
 
-    // Calling conventions for the `x86` architecture.
+    // Calling conventions for the `x86` and `x86c16` architectures.
     x86_sysv: X86RegparmOptions,
     x86_win: X86RegparmOptions,
     x86_mingw: X86RegparmOptions,
@@ -230,13 +231,14 @@ pub const CallingConvention = union(enum(u8)) {
     x86_16_regparmcall: CommonOptions,
     x86_16_interrupt: CommonOptions,
 
-    // Calling conventions for the `aarch64` and `aarch64_be` architectures.
+    // Calling conventions for the `aarch64` and `aarch64be` architectures.
     aarch64_aapcs: CommonOptions,
     aarch64_aapcs_darwin: CommonOptions,
     aarch64_aapcs_win: CommonOptions,
     aarch64_vfabi: CommonOptions,
     aarch64_vfabi_sve: CommonOptions,
     aarch64_preserve_none: CommonOptions,
+    aarch64_preserve_most: CommonOptions,
 
     /// The standard `alpha` calling convention.
     alpha_osf: CommonOptions,
@@ -261,11 +263,13 @@ pub const CallingConvention = union(enum(u8)) {
     riscv64_lp64: CommonOptions,
     riscv64_lp64_v: CommonOptions,
     riscv64_interrupt: RiscvInterruptOptions,
+    riscv64_preserve_most: CommonOptions,
 
     // Calling conventions for the `riscv32` architecture.
     riscv32_ilp32: CommonOptions,
     riscv32_ilp32_v: CommonOptions,
     riscv32_interrupt: RiscvInterruptOptions,
+    riscv32_preserve_most: CommonOptions,
 
     // Calling conventions for the `sparc64` architecture.
     sparc64_sysv: CommonOptions,
@@ -322,9 +326,13 @@ pub const CallingConvention = union(enum(u8)) {
 
     /// The standard `loongarch64` calling convention.
     loongarch64_lp64: CommonOptions,
+    loongarch64_preserve_none: CommonOptions,
+    loongarch64_preserve_most: CommonOptions,
 
     /// The standard `loongarch32` calling convention.
     loongarch32_ilp32: CommonOptions,
+    loongarch32_preserve_none: CommonOptions,
+    loongarch32_preserve_most: CommonOptions,
 
     // Calling conventions for the `m68k` architecture.
     m68k_sysv: CommonOptions,
@@ -384,6 +392,10 @@ pub const CallingConvention = union(enum(u8)) {
     spirv_fragment: SpirvFragmentOptions,
     spirv_task: SpirvKernelOptions,
     spirv_mesh: SpirvMeshOptions,
+
+    // Calling conventions for the `z80` architecture.
+    z80_cet,
+    z80_tiflags,
 
     // Calling conventions for the `ez80` architecture.
     ez80_cet,
@@ -615,10 +627,6 @@ pub const AddressSpace = enum(u5) {
 
     /// This address space only addresses the "lookup" ram
     lut,
-
-    // Web Assembly
-    externref,
-    funcref,
 };
 
 /// This data structure is used by the Zig language code generation and
@@ -697,6 +705,21 @@ pub const Type = union(enum) {
             return sp.*;
         }
 
+        /// Returns the explicit alignment, or if missing, the alignment of the child type.
+        pub inline fn alignment(comptime ptr: Pointer) std.mem.Alignment {
+            if (ptr.attrs.@"align") |a| {
+                return .fromByteUnits(a);
+            } else {
+                return .of(ptr.child);
+            }
+        }
+
+        test alignment {
+            const Alignment = std.mem.Alignment;
+            try std.testing.expect(@typeInfo(*u64).pointer.alignment() == Alignment.of(u64));
+            try std.testing.expect(@typeInfo(*align(1) u64).pointer.alignment() == .@"1");
+        }
+
         /// This data structure is used by the Zig language code generation and
         /// therefore must be kept in sync with the compiler implementation.
         pub const Size = enum(u2) {
@@ -742,7 +765,7 @@ pub const Type = union(enum) {
     pub const ContainerLayout = enum(u2) {
         auto,
         @"extern",
-        @"packed",
+        @"bitpack",
     };
 
     /// This data structure is used by the Zig language code generation and
@@ -750,7 +773,7 @@ pub const Type = union(enum) {
     pub const Struct = struct {
         is_tuple: bool,
         layout: ContainerLayout,
-        /// Always `null` if `layout != .@"packed"`.
+        /// Always `null` if `layout != .@"bitpack"`.
         backing_integer: ?type,
 
         field_names: []const [:0]const u8,
@@ -824,7 +847,7 @@ pub const Type = union(enum) {
     pub const Union = struct {
         layout: ContainerLayout,
         tag_type: ?type,
-        /// Always `null` if `layout != .@"packed"`.
+        /// Always `null` if `layout != .@"bitpack"`.
         backing_integer: ?type,
 
         field_names: []const [:0]const u8,
@@ -868,11 +891,13 @@ pub const Type = union(enum) {
 
     /// This data structure is used by the Zig language code generation and
     /// therefore must be kept in sync with the compiler implementation.
-    pub const Spirv = union(enum(u2)) {
+    pub const Spirv = union(enum(u3)) {
         sampler,
         image: Image,
         sampled_image: type,
         runtime_array: type,
+        acceleration_structure,
+        ray_query,
 
         pub const Image = struct {
             usage: Usage,
@@ -1113,6 +1138,7 @@ pub const VaList = switch (builtin.cpu.arch) {
     .powerpc64,
     .powerpc64le,
     .x86,
+    .x86c16,
     => *u8,
     .arc,
     .arceb,
@@ -1131,8 +1157,22 @@ pub const VaList = switch (builtin.cpu.arch) {
     .microblazeel,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .riscv32,
     .riscv32be,
     .riscv64,
@@ -1146,7 +1186,7 @@ pub const VaList = switch (builtin.cpu.arch) {
     .wasm64,
     .xcore,
     => *anyopaque,
-    .aarch64, .aarch64_be => switch (builtin.os.tag) {
+    .aarch64, .aarch64be => switch (builtin.os.tag) {
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos, .windows => *u8,
         else => switch (builtin.zig_backend) {
             else => VaListAarch64,
@@ -1339,9 +1379,11 @@ pub const TestFn = struct {
     func: *const fn () anyerror!void,
 };
 
-/// This namespace is used by the Zig compiler to emit various kinds of safety
-/// panics. These can be overridden by making a public `panic` namespace in the
-/// root source file.
+/// This namespace is used by the Zig compiler to emit various kinds of safety panics.
+///
+/// It can be overridden by making a public `panic` namespace in the root source file. See
+/// `std.debug.FullPanic` for a helper to generate a custom panic handler. Alternatively, see
+/// `std.debug.simple_panic` for a dedicated template.
 pub const panic: type = p: {
     if (@hasDecl(root, "panic")) {
         if (@TypeOf(root.panic) != type) {
@@ -1359,6 +1401,11 @@ pub const panic: type = p: {
         .stage2_powerpc,
         .stage2_riscv64,
         => std.debug.simple_panic,
+        .stage2_spirv => std.debug.no_panic,
+        .stage2_llvm => {
+            if (builtin.cpu.arch.isSpirv()) break :p std.debug.no_panic;
+            break :p std.debug.FullPanic(std.debug.defaultPanic);
+        },
         else => std.debug.FullPanic(std.debug.defaultPanic),
     };
 };

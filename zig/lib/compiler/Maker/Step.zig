@@ -13,11 +13,12 @@ const LazyPath = std.Build.Configuration.LazyPath;
 const Package = std.Build.Configuration.Package;
 const Path = std.Build.Cache.Path;
 const Configuration = std.Build.Configuration;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 const WebServer = @import("WebServer.zig");
 const Maker = @import("../Maker.zig");
 
+pub const Archive = @import("Step/Archive.zig");
 pub const CheckFile = @import("Step/CheckFile.zig");
 pub const Compile = @import("Step/Compile.zig");
 pub const ConfigHeader = @import("Step/ConfigHeader.zig");
@@ -29,7 +30,6 @@ pub const InstallFile = @import("Step/InstallFile.zig");
 pub const ObjCopy = @import("Step/ObjCopy.zig");
 pub const Options = @import("Step/Options.zig");
 pub const Run = @import("Step/Run.zig");
-pub const TranslateC = @import("Step/TranslateC.zig");
 pub const UpdateSourceFiles = @import("Step/UpdateSourceFiles.zig");
 pub const WriteFile = @import("Step/WriteFile.zig");
 
@@ -59,12 +59,13 @@ result_error_msgs: std.ArrayList([]const u8) = .empty,
 result_error_bundle: std.zig.ErrorBundle = .empty,
 /// Owned by `Maker.gpa`.
 result_stderr: []const u8 = "",
-result_cached: bool = false,
+/// Owned by `Maker.gpa`.
+result_cache_status: ResultCacheStatus = .incomplete_manifest,
 /// Indicates error information is missing due to allocation failure.
 result_oom: bool = false,
 result_duration_ns: ?u64 = null,
 /// 0 means unavailable or not reported.
-result_peak_rss: usize = 0,
+result_peak_rss: u64 = 0,
 /// If the step is failed and this field is populated, this is the command which failed.
 /// This field may be populated even if the step succeeded.
 /// Memory owned by `Maker.gpa`.
@@ -78,7 +79,19 @@ comptime {
     if (std.atomic.cache_line <= 128) assert(@sizeOf(@This()) <= 128 * 3);
 }
 
+const ResultCacheStatus = union(enum) {
+    hit,
+    incomplete_manifest,
+    invalid_manifest,
+    path_deleted: [*:0]const u8,
+    path_created: [*:0]const u8,
+    directory_status_changed: [*:0]const u8,
+    metadata_changed: [*:0]const u8,
+    contents_changed: [*:0]const u8,
+};
+
 pub const Extended = union(enum) {
+    archive: Archive,
     check_file: CheckFile,
     compile: Compile,
     config_header: ConfigHeader,
@@ -92,12 +105,12 @@ pub const Extended = union(enum) {
     options: Options,
     run: Run,
     top_level: TopLevel,
-    translate_c: TranslateC,
     update_source_files: UpdateSourceFiles,
     write_file: WriteFile,
 
     pub fn init(tag: Configuration.Step.Tag) Extended {
         return switch (tag) {
+            .archive => .{ .archive = .{} },
             .check_file => .{ .check_file = .{} },
             .compile => .{ .compile = .{} },
             .config_header => .{ .config_header = .{} },
@@ -111,7 +124,6 @@ pub const Extended = union(enum) {
             .options => .{ .options = .{} },
             .run => .{ .run = .{} },
             .top_level => .{ .top_level = .{} },
-            .translate_c => .{ .translate_c = .{} },
             .update_source_files => .{ .update_source_files = .{} },
             .write_file => .{ .write_file = .{} },
         };
@@ -180,7 +192,7 @@ pub const Inputs = struct {
     table: Table,
 
     pub const init: Inputs = .{
-        .table = .{},
+        .table = .empty,
     };
 
     pub const Table = std.array_hash_map.Custom(Path, Files, Path.TableAdapter, false);
@@ -302,8 +314,7 @@ pub fn make(
 
     const max_rss = conf_step.max_rss.toBytes();
     if (max_rss != 0 and s.result_peak_rss > max_rss) {
-        if (std.fmt.allocPrint(
-            arena,
+        if (arena.print(
             "memory usage peaked at {0B:.2} ({0d} bytes), exceeding the declared upper bound of {1B:.2} ({1d} bytes)",
             .{ s.result_peak_rss, max_rss },
         )) |msg| {
@@ -314,10 +325,12 @@ pub fn make(
 
 pub fn deinit(step: *Step, gpa: Allocator, io: Io) void {
     step.clearResultStderr(gpa);
+    step.clearResultCacheStatus(gpa);
     step.clearFailedCommand(gpa);
     step.clearErrorBundle(gpa);
     step.inputs.deinit(gpa);
     switch (step.extended) {
+        .archive,
         .check_file,
         .config_header,
         .fail,
@@ -328,7 +341,6 @@ pub fn deinit(step: *Step, gpa: Allocator, io: Io) void {
         .obj_copy,
         .options,
         .top_level,
-        .translate_c,
         .update_source_files,
         .write_file,
         => {},
@@ -344,8 +356,8 @@ pub fn reset(step: *Step, maker: *Maker) void {
 
     clearFailedCommand(step, gpa);
     clearResultStderr(step, gpa);
+    clearResultCacheStatus(step, gpa);
     step.result_error_msgs.clearRetainingCapacity();
-    step.result_cached = false;
     step.result_duration_ns = null;
     step.result_peak_rss = 0;
     step.test_results = .{};
@@ -375,7 +387,7 @@ pub fn captureChildProcess(
     const graph = maker.graph;
     const io = graph.io;
 
-    s.setFailedCommand(gpa, options.argv, .{});
+    s.setFailedCommand(gpa, .{ .argv = options.argv });
 
     try handleChildProcUnsupported(s, maker);
     try graph.handleVerbose(null, null, options.argv);
@@ -413,11 +425,10 @@ pub fn clearFailedCommand(s: *Step, gpa: Allocator) void {
 pub fn setFailedCommand(
     s: *Step,
     gpa: Allocator,
-    argv: []const []const u8,
-    options: std.zig.AllocPrintCmdOptions,
+    command: std.zig.SubprocessCommand,
 ) void {
     s.clearFailedCommand(gpa);
-    s.result_failed_command = std.zig.allocPrintCmd(gpa, argv, options) catch |err| switch (err) {
+    s.result_failed_command = gpa.print("{f}", .{command}) catch |err| switch (err) {
         error.OutOfMemory => {
             s.result_oom = true;
             return;
@@ -435,7 +446,7 @@ pub fn fail(step: *Step, maker: *const Maker, comptime fmt: []const u8, args: an
 pub fn addError(step: *Step, maker: *const Maker, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
     const graph = maker.graph;
     const arena = graph.arena; // TODO don't leak into the process_arena
-    const msg = try std.fmt.allocPrint(arena, fmt, args);
+    const msg = try arena.print(fmt, args);
     try step.result_error_msgs.append(arena, msg);
 }
 
@@ -489,7 +500,7 @@ pub fn evalZigProcess(
     const io = graph.io;
 
     // If an error occurs, it's happened in this command:
-    errdefer s.setFailedCommand(gpa, argv, .{});
+    errdefer s.setFailedCommand(gpa, .{ .argv = argv });
 
     if (s.getZigProcess()) |zp| update: {
         assert(watch);
@@ -640,7 +651,6 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
                 else => unreachable,
                 .compile => |*compile| compile.config =
                     body_r.takeStruct(std.zig.Server.Message.Config, .little) catch unreachable,
-                .translate_c => {},
             },
             .error_bundle => {
                 s.result_error_bundle = try std.zig.Server.allocErrorBundle(gpa, body);
@@ -650,7 +660,7 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
             .emit_digest => {
                 const emit_digest = body_r.takeStruct(std.zig.Server.Message.EmitDigest, .little) catch unreachable;
                 const digest = body_r.takeArray(Cache.bin_digest_len) catch unreachable;
-                s.result_cached = emit_digest.flags.cache_hit;
+                s.result_cache_status = if (emit_digest.flags.cache_hit) .hit else .incomplete_manifest;
                 result = .{ .bin = digest.* };
             },
             .file_system_inputs => {
@@ -770,7 +780,7 @@ pub inline fn handleChildProcUnsupported(s: *Step, maker: *Maker) FailError!void
 }
 
 pub fn handleChildProcessTerm(s: *Step, maker: *Maker, term: std.process.Child.Term) FailError!void {
-    if (!term.success()) return s.fail(maker, "process {f}", .{term});
+    if (!term.eql(.success)) return s.fail(maker, "process {f}", .{term});
 }
 
 /// Prefer `cacheHitWatched` unless you already added watch inputs
@@ -779,9 +789,7 @@ pub fn cacheHit(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_n
     var diag: Cache.Manifest.CheckDiagnostic = undefined;
     const status = man.check(&diag, parent_progress_node) catch |err|
         return failWithCacheError(s, maker, man, &diag, err);
-    const hit = .hit == status; // TODO cache miss reason in the build summary
-    s.result_cached = hit;
-    return hit;
+    return setResultCacheStatus(s, man, status);
 }
 
 /// Clears previous watch inputs, if any, and then populates watch inputs from
@@ -792,12 +800,48 @@ pub fn cacheHitWatched(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_pro
     var diag: Cache.Manifest.CheckDiagnostic = undefined;
     const status = man.check(&diag, parent_progress_node) catch |err|
         return failWithCacheError(s, maker, man, &diag, err);
-    const hit = .hit == status; // TODO cache miss reason in the build summary
-    s.result_cached = hit;
-    // The above call to hit() populates the manifest with files, so in case of
-    // a hit, we need to populate watch inputs.
-    if (hit) try setWatchInputsFromManifest(s, maker, man);
-    return hit;
+    // The above call to check() populates the manifest with files, so in case of a hit, we need to
+    // populate watch inputs.
+    if (status == .hit) try setWatchInputsFromManifest(s, maker, man);
+    return setResultCacheStatus(s, man, status);
+}
+
+fn setResultCacheStatus(s: *Step, man: *const Cache.Manifest, status: Cache.Manifest.CheckResult) Allocator.Error!bool {
+    const gpa = man.cache.gpa;
+    clearResultCacheStatus(s, gpa);
+    s.result_cache_status = switch (status) {
+        .hit => .hit,
+        .incomplete_manifest => .incomplete_manifest,
+        .invalid_manifest => .invalid_manifest,
+
+        inline .path_created,
+        .path_deleted,
+        .directory_status_changed,
+        .metadata_changed,
+        .contents_changed,
+        => |off, tag| @unionInit(
+            ResultCacheStatus,
+            @tagName(tag),
+            try gpa.dupeSentinel(u8, off.path(man.contents.items), 0),
+        ),
+    };
+    return status == .hit;
+}
+
+fn clearResultCacheStatus(s: *Step, gpa: Allocator) void {
+    switch (s.result_cache_status) {
+        .hit, .incomplete_manifest, .invalid_manifest => {},
+
+        .path_created,
+        .path_deleted,
+        .directory_status_changed,
+        .metadata_changed,
+        .contents_changed,
+        => |path| {
+            gpa.free(std.mem.sliceTo(path, 0));
+        },
+    }
+    s.result_cache_status = .incomplete_manifest;
 }
 
 fn failWithCacheError(
@@ -849,10 +893,16 @@ pub fn setWatchInputsFromManifestFiles(
     for (scf.files.keys()) |file_offset| {
         // The file path data is freed when the cache manifest is cleaned up at the end of `make`.
         const sub_path = try arena.dupe(u8, scf.path(file_offset));
-        try addWatchInputFromPath(s, maker, .{
-            .root_dir = prefixes[file_offset.get(scf.contents.items).flags.prefix],
-            .sub_path = Dir.path.dirname(sub_path) orelse "",
-        }, Dir.path.basename(sub_path));
+        const file = file_offset.get(scf.contents.items);
+        const path: Path = .{
+            .root_dir = prefixes[file.flags.prefix],
+            .sub_path = sub_path,
+        };
+        if (file.flags.is_directory) {
+            try addDirectoryWatchInputFromPath(s, maker, path);
+        } else {
+            try addWatchInputPath(s, maker, path);
+        }
     }
 }
 

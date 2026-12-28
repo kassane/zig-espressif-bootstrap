@@ -10,7 +10,6 @@ pub const Options = struct {
     optimize_modes: []const std.builtin.Optimize,
     test_filters: []const []const u8,
     test_target_filters: []const []const u8,
-    skip_wasm: bool,
     max_rss: u64,
 };
 
@@ -18,7 +17,6 @@ const TestCase = struct {
     name: []const u8,
     src_file: std.Build.LazyPath,
     additional_src_file: ?std.Build.LazyPath,
-    supports_wasi_libc: bool,
 };
 
 pub const LibcTestCaseOption = struct {
@@ -28,7 +26,6 @@ pub const LibcTestCaseOption = struct {
 pub fn addLibcTestCase(
     libc: *Libc,
     path: []const u8,
-    supports_wasi_libc: bool,
     options: LibcTestCaseOption,
 ) void {
     const graph = libc.b.graph;
@@ -39,7 +36,6 @@ pub fn addLibcTestCase(
         .name = name,
         .src_file = libc.libc_test_src_path.path(libc.b, path),
         .additional_src_file = if (options.additional_src_file) |additional_src_file| libc.libc_test_src_path.path(libc.b, additional_src_file) else null,
-        .supports_wasi_libc = supports_wasi_libc,
     }) catch @panic("OOM");
 }
 
@@ -49,10 +45,9 @@ pub fn addTarget(libc: *const Libc, target: std.Build.ResolvedTarget) void {
     } else false;
     if (!want_debug) return;
 
-    if (libc.options.skip_wasm and target.query.cpu_arch != null and target.query.cpu_arch.?.isWasm()) return;
+    const triple_txt = target.query.zigTriple(libc.b.allocator) catch @panic("OOM");
 
     if (libc.options.test_target_filters.len > 0) {
-        const triple_txt = target.query.zigTriple(libc.b.allocator) catch @panic("OOM");
         for (libc.options.test_target_filters) |filter| {
             if (std.mem.find(u8, triple_txt, filter)) |_| break;
         } else return;
@@ -78,13 +73,11 @@ pub fn addTarget(libc: *const Libc, target: std.Build.ResolvedTarget) void {
     const libtest = libc.b.addLibrary(.{
         .name = "test",
         .root_module = libtest_mod,
+        .zig_lib_dir = libc.b.path("lib"),
     });
 
     for (libc.test_cases.items) |*test_case| {
-        if (target.result.isWasiLibC() and !test_case.supports_wasi_libc)
-            continue;
-
-        const annotated_case_name = libc.b.fmt("run libc-test {s}", .{test_case.name});
+        const annotated_case_name = libc.b.fmt("run libc-test {s} ({s})", .{ test_case.name, triple_txt });
         for (libc.options.test_filters) |test_filter| {
             if (std.mem.find(u8, annotated_case_name, test_filter)) |_| break;
         } else if (libc.options.test_filters.len > 0) continue;
@@ -95,8 +88,6 @@ pub fn addTarget(libc: *const Libc, target: std.Build.ResolvedTarget) void {
             .link_libc = true,
         });
         mod.addIncludePath(common);
-        if (target.result.isWasiLibC())
-            mod.addCMacro("_WASI_EMULATED_SIGNAL", "");
         mod.addCSourceFile(.{
             .file = test_case.src_file,
             .flags = &.{"-fno-builtin"},
@@ -113,6 +104,7 @@ pub fn addTarget(libc: *const Libc, target: std.Build.ResolvedTarget) void {
             .name = test_case.name,
             .root_module = mod,
             .max_rss = libc.options.max_rss,
+            .zig_lib_dir = libc.b.path("lib"),
         });
 
         const run = libc.b.addRunArtifact(exe);

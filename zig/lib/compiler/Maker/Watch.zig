@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const fatal = std.process.fatal;
 const Configuration = std.Build.Configuration;
 
@@ -110,12 +110,12 @@ const Os = switch (builtin.os.tag) {
 
         fn init(maker: *Maker) !Watch {
             return .{
-                .dir_table = .{},
+                .dir_table = .empty,
                 .dir_count = 0,
                 .os = switch (builtin.os.tag) {
                     .linux => .{
-                        .handle_table = .{},
-                        .poll_fds = .{},
+                        .handle_table = .empty,
+                        .poll_fds = .empty,
                     },
                     else => {},
                 },
@@ -210,7 +210,7 @@ const Os = switch (builtin.os.tag) {
                             var mount_id: MountId = undefined;
                             const dir_handle = getDirHandle(gpa, path, &mount_id) catch |err| switch (err) {
                                 error.FileNotFound => {
-                                    std.debug.assert(w.dir_table.swapRemove(path));
+                                    assert(w.dir_table.swapRemove(path));
                                     continue;
                                 },
                                 else => return err,
@@ -248,7 +248,7 @@ const Os = switch (builtin.os.tag) {
                                 _ = w.dir_table.pop();
                             } else {
                                 assert(dh_gop.index == gop.index);
-                                dh_gop.value_ptr.* = .{ .mount_id = mount_id, .reaction_set = .{} };
+                                dh_gop.value_ptr.* = .{ .mount_id = mount_id, .reaction_set = .empty };
                                 posix.fanotify_mark(fan_fd, .{
                                     .ADD = true,
                                     .ONLYDIR = true,
@@ -261,7 +261,7 @@ const Os = switch (builtin.os.tag) {
                     };
                     for (files.items) |basename| {
                         const gop = try reaction_set.getOrPut(gpa, basename);
-                        if (!gop.found_existing) gop.value_ptr.* = .{};
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
                         try gop.value_ptr.put(gpa, step_index, w.generation);
                     }
                 }
@@ -384,7 +384,7 @@ const Os = switch (builtin.os.tag) {
 
             fn notifyApc(apc_context: ?*anyopaque, iosb: *windows.IO_STATUS_BLOCK, _: windows.ULONG) align(Io.Threaded.apc_align) callconv(.winapi) void {
                 const w: *Watch = @ptrCast(@alignCast(apc_context));
-                const dir: *Directory = @fieldParentPtr("iosb", iosb);
+                const dir: *Directory = @alignCast(@fieldParentPtr("iosb", iosb));
                 assert(iosb.u.Status != .PENDING);
                 assert(dir.state == .listening);
                 w.os.ready_dirs.append(&dir.ready_node);
@@ -488,7 +488,7 @@ const Os = switch (builtin.os.tag) {
 
         fn init(maker: *Maker) !Watch {
             return .{
-                .dir_table = .{},
+                .dir_table = .empty,
                 .dir_count = 0,
                 .os = switch (builtin.os.tag) {
                     .windows => .{
@@ -610,7 +610,7 @@ const Os = switch (builtin.os.tag) {
                     };
                     for (files.items) |basename| {
                         const gop = try dir.reaction_set.getOrPut(gpa, basename);
-                        if (!gop.found_existing) gop.value_ptr.* = .{};
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
                         try gop.value_ptr.put(gpa, step_index, w.generation);
                     }
                 }
@@ -661,7 +661,7 @@ const Os = switch (builtin.os.tag) {
 
             for (0..2) |attempt| {
                 while (w.os.ready_dirs.popFirst()) |ready_node| {
-                    const dir: *Directory = @fieldParentPtr("ready_node", ready_node);
+                    const dir: *Directory = @alignCast(@fieldParentPtr("ready_node", ready_node));
                     assert(dir.state == .ready);
                     dir.state = .idle;
                     switch (dir.iosb.u.Status) {
@@ -713,7 +713,7 @@ const Os = switch (builtin.os.tag) {
 
         fn init(maker: *Maker) !Watch {
             return .{
-                .dir_table = .{},
+                .dir_table = .empty,
                 .dir_count = 0,
                 .os = .{
                     .kq_fd = try Io.Kqueue.createFileDescriptor(),
@@ -769,7 +769,7 @@ const Os = switch (builtin.os.tag) {
                             _ = try Io.Kqueue.kevent(w.os.kq_fd, &changes, &.{}, null);
                             assert(handles.len == gop.index);
                             try handles.append(gpa, .{
-                                .rs = .{},
+                                .rs = .empty,
                                 .dir_fd = if (skip_open_dir) -1 else dir_fd,
                             });
                         }
@@ -778,7 +778,7 @@ const Os = switch (builtin.os.tag) {
                     };
                     for (files.items) |basename| {
                         const gop = try reaction_set.getOrPut(gpa, basename);
-                        if (!gop.found_existing) gop.value_ptr.* = .{};
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
                         try gop.value_ptr.put(gpa, step_index, w.generation);
                     }
                 }

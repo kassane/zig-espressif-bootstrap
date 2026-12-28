@@ -1,20 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
 const mem = std.mem;
-const OptimizeMode = std.builtin.Optimize;
+const Optimize = std.builtin.Optimize;
 const Step = std.Build.Step;
 
 // Cases
-const llvm_ir = @import("llvm_ir.zig");
 const libc = @import("libc.zig");
 const link = @import("link.zig");
 
 // Implementations
-pub const ErrorTracesContext = @import("src/ErrorTrace.zig");
-pub const StackTracesContext = @import("src/StackTrace.zig");
-pub const DebuggerContext = @import("src/Debugger.zig");
-pub const LlvmIrContext = @import("src/LlvmIr.zig");
 pub const LibcContext = @import("src/Libc.zig");
 pub const LinkContext = @import("src/Link.zig");
 
@@ -32,11 +26,43 @@ const ModuleTestTarget = struct {
     function_sections: ?bool = null,
     data_sections: ?bool = null,
     skip_modules: []const []const u8 = &.{},
+    /// When this is set, module tests with `.no_builtin = true` are skipped, because `-fno-builtin`
+    /// is likely to conflict with some IR legalizations (e.g. those which convert operations to
+    /// compiler_rt calls).
+    legalize_all: bool = false,
 
     // This is intended for targets that, for any reason, shouldn't be run as part of a normal test
     // invocation. This could be because of a slow backend, requiring a newer LLVM version, being
     // too niche, etc.
     extra_target: bool = false,
+
+    /// Required for SPIR-V targets.
+    spirv_driver: ?SpirvDriver = null,
+};
+
+pub const SpirvDriver = enum {
+    anv,
+    lavapipe,
+    nvidia,
+    radv,
+
+    fn platform(driver: SpirvDriver) []const u8 {
+        return switch (driver) {
+            .anv => "Intel",
+            .lavapipe => "llvmpipe",
+            .nvidia => "NVIDIA",
+            .radv => "radv",
+        };
+    }
+
+    fn icd(driver: SpirvDriver) []const u8 {
+        return switch (driver) {
+            .anv => "*intel_icd*",
+            .lavapipe => "*lvp_icd*",
+            .nvidia => "*nvidia_icd*",
+            .radv => "*radeon_icd*",
+        };
+    }
 };
 
 const module_test_targets = blk: {
@@ -113,7 +139,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .freebsd,
-                .abi = .eabihf,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -219,14 +245,14 @@ const module_test_targets = blk: {
 
         .{
             .target = .{
-                .cpu_arch = .aarch64_be,
+                .cpu_arch = .aarch64be,
                 .os_tag = .linux,
                 .abi = .none,
             },
         },
         .{
             .target = .{
-                .cpu_arch = .aarch64_be,
+                .cpu_arch = .aarch64be,
                 .os_tag = .linux,
                 .abi = .musl,
             },
@@ -234,7 +260,7 @@ const module_test_targets = blk: {
         },
         .{
             .target = .{
-                .cpu_arch = .aarch64_be,
+                .cpu_arch = .aarch64be,
                 .os_tag = .linux,
                 .abi = .musl,
             },
@@ -244,7 +270,7 @@ const module_test_targets = blk: {
         },
         .{
             .target = .{
-                .cpu_arch = .aarch64_be,
+                .cpu_arch = .aarch64be,
                 .os_tag = .linux,
                 .abi = .gnu,
             },
@@ -255,21 +281,22 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .eabi,
+                .abi = .none,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .eabihf,
+                .abi = .sf,
             },
+            .skip_modules = &.{"std"},
         },
         .{
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
             .link_libc = true,
         },
@@ -277,7 +304,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
                 .ofmt = .c,
             },
             .link_libc = true,
@@ -286,7 +313,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -296,7 +323,37 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .arm,
+                .os_tag = .linux,
+                .abi = .muslsf,
+                .ofmt = .c,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .arm,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .arm,
+                .os_tag = .linux,
+                .abi = .gnu,
             },
             .link_libc = true,
         },
@@ -304,16 +361,49 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .musl,
                 .ofmt = .c,
             },
             .link_libc = true,
         },
         .{
             .target = .{
-                .cpu_arch = .arm,
+                .cpu_arch = .armeb,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -321,127 +411,73 @@ const module_test_targets = blk: {
         },
         .{
             .target = .{
-                .cpu_arch = .arm,
+                .cpu_arch = .armeb,
                 .os_tag = .linux,
-                .abi = .gnueabi,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .muslsf,
+                .ofmt = .c,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .armeb,
+                .os_tag = .linux,
+                .abi = .gnu,
             },
             .link_libc = true,
         },
         .{
             .target = .{
-                .cpu_arch = .arm,
+                .cpu_arch = .armeb,
                 .os_tag = .linux,
-                .abi = .gnueabihf,
+                .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
 
         .{
             .target = .{
-                .cpu_arch = .armeb,
+                .cpu_arch = .hexagon,
                 .os_tag = .linux,
-                .abi = .eabi,
+                .abi = .none,
             },
         },
         .{
             .target = .{
-                .cpu_arch = .armeb,
+                .cpu_arch = .hexagon,
                 .os_tag = .linux,
-                .abi = .eabihf,
-            },
-        },
-        .{
-            .target = .{
-                .cpu_arch = .armeb,
-                .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
             .link_libc = true,
         },
         .{
             .target = .{
-                .cpu_arch = .armeb,
+                .cpu_arch = .hexagon,
                 .os_tag = .linux,
-                .abi = .musleabi,
-                .ofmt = .c,
+                .abi = .musl,
             },
-            .link_libc = true,
-        },
-        // Crashes in weird ways when applying relocations.
-        // .{
-        //     .target = .{
-        //         .cpu_arch = .armeb,
-        //         .os_tag = .linux,
-        //         .abi = .musleabi,
-        //     },
-        //     .linkage = .dynamic,
-        //     .link_libc = true,
-        //     .extra_target = true,
-        // },
-        .{
-            .target = .{
-                .cpu_arch = .armeb,
-                .os_tag = .linux,
-                .abi = .musleabihf,
-            },
-            .link_libc = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .armeb,
-                .os_tag = .linux,
-                .abi = .musleabihf,
-                .ofmt = .c,
-            },
-            .link_libc = true,
-        },
-        // Crashes in weird ways when applying relocations.
-        // .{
-        //     .target = .{
-        //         .cpu_arch = .armeb,
-        //         .os_tag = .linux,
-        //         .abi = .musleabihf,
-        //     },
-        //     .linkage = .dynamic,
-        //     .link_libc = true,
-        //     .extra_target = true,
-        // },
-        .{
-            .target = .{
-                .cpu_arch = .armeb,
-                .os_tag = .linux,
-                .abi = .gnueabi,
-            },
-            .link_libc = true,
-        },
-        .{
-            .target = .{
-                .cpu_arch = .armeb,
-                .os_tag = .linux,
-                .abi = .gnueabihf,
-            },
-            .link_libc = true,
-        },
-
-        // Similar to Thumb, we need long calls on Hexagon due to relocation range issues.
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "hexagon-linux-none",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-        },
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "hexagon-linux-musl",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .link_libc = true,
-        },
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "hexagon-linux-musl",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
             .linkage = .dynamic,
             .link_libc = true,
             .extra_target = true,
@@ -453,6 +489,15 @@ const module_test_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .loongarch32,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
         .{
             .target = .{
@@ -469,6 +514,7 @@ const module_test_targets = blk: {
                 .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
 
@@ -478,6 +524,15 @@ const module_test_targets = blk: {
                 .os_tag = .linux,
                 .abi = .none,
             },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .loongarch64,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
         .{
             .target = .{
@@ -504,6 +559,7 @@ const module_test_targets = blk: {
                 .abi = .muslsf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
@@ -514,6 +570,7 @@ const module_test_targets = blk: {
             },
             .linkage = .dynamic,
             .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
@@ -531,6 +588,7 @@ const module_test_targets = blk: {
                 .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
 
@@ -538,21 +596,31 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .eabi,
+                .abi = .none,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .eabihf,
+                .abi = .f32,
             },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips,
+                .os_tag = .linux,
+                .abi = .musl,
             },
             .link_libc = true,
         },
@@ -560,7 +628,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -570,25 +638,27 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
         .{
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
             .linkage = .dynamic,
             .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .gnueabi,
+                .abi = .gnu,
             },
             .link_libc = true,
         },
@@ -596,30 +666,41 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .gnueabihf,
+                .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
 
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .eabi,
+                .abi = .none,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .eabihf,
+                .abi = .f32,
             },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsel,
+                .os_tag = .linux,
+                .abi = .musl,
             },
             .link_libc = true,
         },
@@ -627,7 +708,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -637,25 +718,27 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
             .linkage = .dynamic,
             .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .gnueabi,
+                .abi = .gnu,
             },
             .link_libc = true,
         },
@@ -663,10 +746,601 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .gnueabihf,
+                .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
+
+        // https://github.com/llvm/llvm-project/pull/209362
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32,
+        //         .os_tag = .linux,
+        //         .abi = .none,
+        //     },
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32,
+        //         .os_tag = .linux,
+        //         .abi = .gnu,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+
+        // https://github.com/llvm/llvm-project/pull/209362
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32el,
+        //         .os_tag = .linux,
+        //         .abi = .none,
+        //     },
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32el,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32el,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32el,
+        //         .os_tag = .linux,
+        //         .abi = .gnu,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64el,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64el,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8el,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsf64n8el,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8,
+                .os_tag = .linux,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mipsn8el,
+                .os_tag = .linux,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        // https://github.com/llvm/llvm-project/pull/226838
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .none,
+        //     },
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .f32,
+        //     },
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .sf,
+        //     },
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .gnu,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6,
+        //         .os_tag = .linux,
+        //         .abi = .gnusf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+
+        // https://github.com/llvm/llvm-project/pull/226838
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .none,
+        //     },
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .f32,
+        //     },
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .sf,
+        //     },
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .gnu,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsr6el,
+        //         .os_tag = .linux,
+        //         .abi = .gnusf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
 
         .{
             .target = .{
@@ -679,14 +1353,39 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .abin32,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .n32,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .muslabi64,
+                .abi = .n32f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .n32sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .musl,
             },
             .link_libc = true,
         },
@@ -694,7 +1393,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .muslabi64,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -704,7 +1403,27 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .muslabin32,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .musln32,
             },
             .link_libc = true,
         },
@@ -712,7 +1431,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .muslabin32,
+                .abi = .musln32,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -722,7 +1441,27 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .gnuabi64,
+                .abi = .musln32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .musln32sf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .gnu,
             },
             .link_libc = true,
         },
@@ -730,9 +1469,27 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .gnuabin32,
+                .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .gnun32,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .gnun32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
         },
 
         .{
@@ -746,14 +1503,39 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .abin32,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .n32,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .muslabi64,
+                .abi = .n32f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .n32sf,
+            },
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .musl,
             },
             .link_libc = true,
         },
@@ -761,7 +1543,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .muslabi64,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -771,16 +1553,35 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .muslabin32,
+                .abi = .muslsf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .muslabin32,
+                .abi = .musln32,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .musln32,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -790,7 +1591,27 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .gnuabi64,
+                .abi = .musln32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .musln32sf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .gnu,
             },
             .link_libc = true,
         },
@@ -798,41 +1619,700 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .gnuabin32,
+                .abi = .gnusf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .gnun32,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .gnun32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .n32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .n32f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .n32sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .musln32,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .musln32,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .musln32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .musln32sf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .gnun32,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8,
+                .os_tag = .linux,
+                .abi = .gnun32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
 
         .{
             .target = .{
-                .cpu_arch = .powerpc,
+                .cpu_arch = .mips64n8el,
                 .os_tag = .linux,
-                .abi = .eabi,
+                .abi = .none,
             },
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
             .target = .{
-                .cpu_arch = .powerpc,
+                .cpu_arch = .mips64n8el,
                 .os_tag = .linux,
-                .abi = .eabihf,
+                .abi = .sf,
             },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
         .{
             .target = .{
-                .cpu_arch = .powerpc,
+                .cpu_arch = .mips64n8el,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .n32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .n32f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .n32sf,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .musl,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .musln32,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .musln32,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .musln32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .musln32sf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .gnun32,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64n8el,
+                .os_tag = .linux,
+                .abi = .gnun32sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        // https://github.com/llvm/llvm-project/pull/226838
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .none,
+        //     },
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .sf,
+        //     },
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .n32,
+        //     },
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .n32f32,
+        //     },
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .n32sf,
+        //     },
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .musln32,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .musln32,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .musln32sf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .musln32sf,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .gnu,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .gnusf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .gnun32,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6,
+        //         .os_tag = .linux,
+        //         .abi = .gnun32sf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+
+        // https://github.com/llvm/llvm-project/pull/226838
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .none,
+        //     },
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .sf,
+        //     },
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .n32,
+        //     },
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .n32f32,
+        //     },
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .n32sf,
+        //     },
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .musl,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .muslsf,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .musln32,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .musln32,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .musln32sf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .musln32sf,
+        //     },
+        //     .linkage = .dynamic,
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        //     .extra_target = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .gnu,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .gnusf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .gnun32,
+        //     },
+        //     .link_libc = true,
+        // },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mips64r6el,
+        //         .os_tag = .linux,
+        //         .abi = .gnun32sf,
+        //     },
+        //     .link_libc = true,
+        //     .skip_modules = &.{"std"},
+        // },
+
+        .{
+            .target = .{
+                .cpu_arch = .powerpc,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .powerpc,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .powerpc,
+                .os_tag = .linux,
+                .abi = .musl,
             },
             .linkage = .dynamic,
             .link_libc = true,
@@ -842,19 +2322,38 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
         .{
             .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
             .linkage = .dynamic,
             .link_libc = true,
-            // https://github.com/ziglang/zig/issues/2256
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .powerpcle,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .powerpcle,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
             .skip_modules = &.{"std"},
             .extra_target = true,
         },
@@ -922,14 +2421,25 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .riscv32,
                 .os_tag = .linux,
+                .abi = .f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
                 .abi = .none,
             },
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "riscv32-linux-none",
-                .cpu_features = "baseline-d-f",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
@@ -951,11 +2461,45 @@ const module_test_targets = blk: {
             .extra_target = true,
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "riscv32-linux-musl",
-                .cpu_features = "baseline-d-f",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .muslf32,
+            },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .muslf32,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
@@ -965,6 +2509,16 @@ const module_test_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
 
         // TODO implement codegen airFieldParentPtr
@@ -981,14 +2535,25 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .riscv64,
                 .os_tag = .linux,
+                .abi = .f32,
+            },
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
                 .abi = .none,
             },
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "riscv64-linux-none",
-                .cpu_features = "baseline-d-f",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
@@ -1010,11 +2575,45 @@ const module_test_targets = blk: {
             .extra_target = true,
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "riscv64-linux-musl",
-                .cpu_features = "baseline-d-f",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .muslf32,
+            },
             .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .muslf32,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .skip_modules = &.{"std"},
             .extra_target = true,
         },
         .{
@@ -1024,6 +2623,16 @@ const module_test_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .gnusf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+            .extra_target = true,
         },
 
         .{
@@ -1041,17 +2650,16 @@ const module_test_targets = blk: {
             },
             .link_libc = true,
         },
-        // Currently hangs in qemu-s390x.
-        // .{
-        //     .target = .{
-        //         .cpu_arch = .s390x,
-        //         .os_tag = .linux,
-        //         .abi = .musl,
-        //     },
-        //     .linkage = .dynamic,
-        //     .link_libc = true,
-        //     .extra_target = true,
-        // },
+        .{
+            .target = .{
+                .cpu_arch = .s390x,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .linkage = .dynamic,
+            .link_libc = true,
+            .extra_target = true,
+        },
         .{
             .target = .{
                 .cpu_arch = .s390x,
@@ -1077,69 +2685,70 @@ const module_test_targets = blk: {
             .link_libc = true,
         },
 
-        // Calls are normally lowered to branch instructions that only support +/- 16 MB range when
-        // targeting Thumb. This easily becomes insufficient for our test binaries, so use long
-        // calls to avoid out-of-range relocations.
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-linux-eabi",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumb,
+                .os_tag = .linux,
+                .abi = .none,
+            },
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-linux-eabihf",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumb,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-linux-musleabi",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .thumb,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
             .link_libc = true,
-            .pic = false, // Long calls don't work with PIC.
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-linux-musleabihf",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .thumb,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
             .link_libc = true,
-            .pic = false, // Long calls don't work with PIC.
+            .skip_modules = &.{"std"},
         },
 
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumbeb-linux-eabi",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumbeb,
+                .os_tag = .linux,
+                .abi = .none,
+            },
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumbeb-linux-eabihf",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumbeb,
+                .os_tag = .linux,
+                .abi = .sf,
+            },
+            .skip_modules = &.{"std"},
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumbeb-linux-musleabi",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .thumbeb,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
             .link_libc = true,
-            .pic = false, // Long calls don't work with PIC.
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumbeb-linux-musleabihf",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .thumbeb,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
             .link_libc = true,
-            .pic = false, // Long calls don't work with PIC.
+            .skip_modules = &.{"std"},
         },
 
         .{
@@ -1382,7 +2991,7 @@ const module_test_targets = blk: {
 
         .{
             .target = .{
-                .cpu_arch = .aarch64_be,
+                .cpu_arch = .aarch64be,
                 .os_tag = .netbsd,
                 .abi = .none,
             },
@@ -1393,7 +3002,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .netbsd,
-                .abi = .eabi,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -1401,16 +3010,17 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .netbsd,
-                .abi = .eabihf,
+                .abi = .sf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
 
         .{
             .target = .{
                 .cpu_arch = .armeb,
                 .os_tag = .netbsd,
-                .abi = .eabi,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -1418,16 +3028,17 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .armeb,
                 .os_tag = .netbsd,
-                .abi = .eabihf,
+                .abi = .sf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
 
         .{
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .netbsd,
-                .abi = .eabi,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -1435,16 +3046,17 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .netbsd,
-                .abi = .eabihf,
+                .abi = .sf,
             },
             .link_libc = true,
+            .skip_modules = &.{"std"},
         },
 
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .netbsd,
-                .abi = .eabi,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -1452,7 +3064,64 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .netbsd,
-                .abi = .eabihf,
+                .abi = .sf,
+            },
+            .link_libc = true,
+            .skip_modules = &.{"std"},
+        },
+
+        // https://github.com/llvm/llvm-project/pull/209362
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32,
+        //         .os_tag = .netbsd,
+        //         .abi = .none,
+        //     },
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+
+        // https://github.com/llvm/llvm-project/pull/209362
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .mipsf32el,
+        //         .os_tag = .netbsd,
+        //         .abi = .none,
+        //     },
+        //     .link_libc = true,
+        //     .extra_target = true,
+        // },
+
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .netbsd,
+                .abi = .sf,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .netbsd,
+                .abi = .n32sf,
+            },
+            .link_libc = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .netbsd,
+                .abi = .sf,
+            },
+            .link_libc = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .netbsd,
+                .abi = .n32sf,
             },
             .link_libc = true,
         },
@@ -1461,7 +3130,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .netbsd,
-                .abi = .eabihf,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -1517,7 +3186,7 @@ const module_test_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .openbsd,
-                .abi = .eabi,
+                .abi = .sf,
             },
             .link_libc = true,
         },
@@ -1533,18 +3202,9 @@ const module_test_targets = blk: {
 
         .{
             .target = .{
-                .cpu_arch = .mips64el,
-                .os_tag = .openbsd,
-                .abi = .none,
-            },
-            .link_libc = true,
-        },
-
-        .{
-            .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .openbsd,
-                .abi = .eabihf,
+                .abi = .none,
             },
             .link_libc = true,
         },
@@ -1561,6 +3221,15 @@ const module_test_targets = blk: {
         .{
             .target = .{
                 .cpu_arch = .riscv64,
+                .os_tag = .openbsd,
+                .abi = .none,
+            },
+            .link_libc = true,
+        },
+
+        .{
+            .target = .{
+                .cpu_arch = .sparc64,
                 .os_tag = .openbsd,
                 .abi = .none,
             },
@@ -1587,23 +3256,73 @@ const module_test_targets = blk: {
 
         // SPIR-V Targets
 
-        // Disabled due to no active maintainer (feel free to fix the failures
-        // and then re-enable at any time). The failures occur due to changing AIR
-        // from the frontend, and backend being incomplete.
-        //.{
-        //    .target = std.Target.Query.parse(.{
-        //        .arch_os_abi = "spirv64-vulkan",
-        //        .cpu_features = "vulkan_v1_2+float16+float64",
-        //    }) catch unreachable,
-        //    .use_llvm = false,
-        //    .use_lld = false,
-        //},
+        .{
+            .target = std.Target.Query.parse(.{
+                .arch_os_abi = "spirv64-vulkan",
+                .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
+            }) catch unreachable,
+            .spirv_driver = .anv,
+            .use_llvm = false,
+            .use_lld = false,
+            .skip_modules = &.{ "compiler-rt", "libc", "std" },
+        },
+        .{
+            .target = std.Target.Query.parse(.{
+                .arch_os_abi = "spirv64-vulkan",
+                .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
+            }) catch unreachable,
+            .spirv_driver = .lavapipe,
+            .use_llvm = false,
+            .use_lld = false,
+            .skip_modules = &.{ "compiler-rt", "libc", "std" },
+        },
+        .{
+            .target = std.Target.Query.parse(.{
+                .arch_os_abi = "spirv64-vulkan",
+                .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
+            }) catch unreachable,
+            .spirv_driver = .nvidia,
+            .use_llvm = false,
+            .use_lld = false,
+            .skip_modules = &.{ "compiler-rt", "libc", "std" },
+        },
+        .{
+            .target = std.Target.Query.parse(.{
+                .arch_os_abi = "spirv64-vulkan",
+                .cpu_features = "vulkan_v1_2+variable_pointers+float16+float64+int8+int16+int64",
+            }) catch unreachable,
+            .spirv_driver = .radv,
+            .use_llvm = false,
+            .use_lld = false,
+            .skip_modules = &.{ "compiler-rt", "libc", "std" },
+        },
 
         // WASI Targets
 
         .{
             .target = .{
                 .cpu_arch = .wasm32,
+                .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
+                .os_tag = .wasi,
+                .abi = .none,
+            },
+            .use_llvm = false,
+            .use_lld = false,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .wasm32,
+                .cpu_model = .{ .explicit = &std.Target.wasm.cpu.lime1 },
+                .os_tag = .wasi,
+                .abi = .none,
+            },
+            .use_llvm = false,
+            .use_lld = false,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .wasm32,
+                .cpu_model = .{ .explicit = &std.Target.wasm.cpu.v3_0 },
                 .os_tag = .wasi,
                 .abi = .none,
             },
@@ -1616,14 +3335,6 @@ const module_test_targets = blk: {
                 .os_tag = .wasi,
                 .abi = .none,
             },
-        },
-        .{
-            .target = .{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-                .abi = .musl,
-            },
-            .link_libc = true,
         },
 
         // Windows Targets
@@ -1751,6 +3462,30 @@ const module_test_targets = blk: {
             },
             .link_libc = true,
         },
+
+        // Targets with `.legalize_all = true`, to test the compiler's IR legalization passes
+        //
+        // Running these tests is likely to be significantly slower than the corresponding target
+        // without `-flegalize-all`, so avoid adding entries here without good reason. It's useful
+        // to have coverage for both big-endian and little-endian though.
+        .{
+            .target = .{
+                .cpu_arch = .x86_64,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .use_llvm = true,
+            .legalize_all = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .s390x,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .use_llvm = true,
+            .legalize_all = true,
+        },
     };
 };
 
@@ -1784,7 +3519,7 @@ const c_abi_targets = blk: {
 
         .{
             .target = .{
-                .cpu_arch = .aarch64_be,
+                .cpu_arch = .aarch64be,
                 .os_tag = .linux,
                 .abi = .musl,
             },
@@ -1794,14 +3529,14 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .arm,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
         },
 
@@ -1809,14 +3544,14 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .armeb,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .armeb,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
         },
 
@@ -1835,6 +3570,13 @@ const c_abi_targets = blk: {
                 .abi = .musl,
             },
         },
+        // .{
+        //     .target = .{
+        //         .cpu_arch = .loongarch64,
+        //         .os_tag = .linux,
+        //         .abi = .muslf32,
+        //     },
+        // },
         .{
             .target = .{
                 .cpu_arch = .loongarch64,
@@ -1847,14 +3589,14 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mips,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
         },
 
@@ -1862,14 +3604,14 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mipsel,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
         },
 
@@ -1877,14 +3619,28 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .muslabi64,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mips64,
                 .os_tag = .linux,
-                .abi = .muslabin32,
+                .abi = .muslsf,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .musln32,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64,
+                .os_tag = .linux,
+                .abi = .musln32sf,
             },
         },
 
@@ -1892,14 +3648,28 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .muslabi64,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .mips64el,
                 .os_tag = .linux,
-                .abi = .muslabin32,
+                .abi = .muslsf,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .musln32,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .mips64el,
+                .os_tag = .linux,
+                .abi = .musln32sf,
             },
         },
 
@@ -1907,14 +3677,14 @@ const c_abi_targets = blk: {
             .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .linux,
-                .abi = .musleabi,
+                .abi = .musl,
             },
         },
         .{
             .target = .{
                 .cpu_arch = .powerpc,
                 .os_tag = .linux,
-                .abi = .musleabihf,
+                .abi = .muslsf,
             },
         },
 
@@ -1934,30 +3704,46 @@ const c_abi_targets = blk: {
         },
 
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "riscv32-linux-musl",
-                .cpu_features = "baseline-d-f",
-            }) catch unreachable,
-        },
-        .{
             .target = .{
                 .cpu_arch = .riscv32,
                 .os_tag = .linux,
                 .abi = .musl,
             },
         },
-
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "riscv64-linux-musl",
-                .cpu_features = "baseline-d-f",
-            }) catch unreachable,
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .muslf32,
+            },
         },
+        .{
+            .target = .{
+                .cpu_arch = .riscv32,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
+        },
+
         .{
             .target = .{
                 .cpu_arch = .riscv64,
                 .os_tag = .linux,
                 .abi = .musl,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .muslf32,
+            },
+        },
+        .{
+            .target = .{
+                .cpu_arch = .riscv64,
+                .os_tag = .linux,
+                .abi = .muslsf,
             },
         },
 
@@ -1970,33 +3756,33 @@ const c_abi_targets = blk: {
         },
 
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-linux-musleabi",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumb,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-linux-musleabihf",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumb,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
         },
 
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumbeb-linux-musleabi",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumbeb,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
         },
         .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumbeb-linux-musleabihf",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
+            .target = .{
+                .cpu_arch = .thumbeb,
+                .os_tag = .linux,
+                .abi = .muslsf,
+            },
         },
 
         .{
@@ -2051,26 +3837,16 @@ const c_abi_targets = blk: {
             },
         },
 
-        // WASI Targets
-
-        .{
-            .target = .{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-                .abi = .musl,
-            },
-        },
-        .{
-            .target = .{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-                .abi = .musl,
-            },
-            .use_llvm = false,
-            .use_lld = false,
-        },
-
         // Windows Targets
+
+        .{
+            .target = .{
+                .cpu_arch = .aarch64,
+                .os_tag = .windows,
+                .abi = .gnu,
+            },
+            .use_llvm = true,
+        },
 
         .{
             .target = .{
@@ -2123,19 +3899,13 @@ const LinkTarget = struct {
     link_libc: bool = false,
     use_llvm: bool = false,
     use_lld: bool = false,
+    use_new_linker: bool = false,
 };
 
 const link_targets = blk: {
     @setEvalBranchQuota(30000);
     break :blk [_]LinkTarget{
-        // Native Targets
-
-        // .{
-        //     .use_llvm = true,
-        // },
-
-        // Windows Targets
-
+        // Windows
         .{
             .target = .{
                 .cpu_arch = .x86_64,
@@ -2204,288 +3974,44 @@ const link_targets = blk: {
             .use_llvm = true,
             .use_lld = true,
         },
+
+        // Linux
+        .{
+            .target = .{
+                .cpu_arch = .x86_64,
+                .os_tag = .linux,
+                .abi = .none,
+            },
+            .use_llvm = false,
+            .use_new_linker = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .x86_64,
+                .os_tag = .linux,
+                .abi = .musl,
+            },
+            .link_libc = true,
+            .use_llvm = false,
+            .use_new_linker = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .x86_64,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+            .use_llvm = false,
+            .use_new_linker = true,
+        },
     };
 };
-
-const IncrementalTarget = struct {
-    target: std.Target.Query,
-    backend: enum { selfhosted, llvm, cbe },
-};
-
-/// These are passed to `incr-check` as `<target>-<backend>` strings.
-///
-/// If only one specific test is failing on a target, instead of entirely disabling the target here, you
-/// can skip the target for that specific test only by adding a line like this to top of the manifest:
-///   #skip x86_64-linux-selfhosted
-const incremental_targets = &[_]IncrementalTarget{
-    // Avoid adding more CBE or LLVM targets without good reason: they're a lot slower than others
-    // to run due to the output (C source code or LLVM IR) being built non-incrementally (by Clang
-    // or LLVM). We just have a couple here to make sure that it works.
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-        },
-        .backend = .cbe,
-    },
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-        },
-        .backend = .llvm,
-    },
-
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-        },
-        .backend = .selfhosted,
-    },
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .windows,
-        },
-        .backend = .selfhosted,
-    },
-    .{
-        .target = .{
-            .cpu_arch = .wasm32,
-            .os_tag = .wasi,
-        },
-        .backend = .selfhosted,
-    },
-};
-
-const debugger_matrix: []const DebuggerContext.TestTarget = &.{
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-            .abi = .none,
-        },
-        .pic = false,
-        .linker = .old,
-    },
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-            .abi = .none,
-        },
-        .pic = true,
-        .linker = .old,
-    },
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-            .abi = .none,
-        },
-        .pic = false,
-        .linker = .new,
-    },
-    .{
-        .target = .{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-            .abi = .none,
-        },
-        .pic = true,
-        .linker = .new,
-    },
-};
-
-fn compatible32bitArch(host: *const std.Target) ?std.Target.Cpu.Arch {
-    return switch (host.os.tag) {
-        .freebsd => switch (host.cpu.arch) {
-            .aarch64 => .arm,
-            .powerpc64 => .powerpc,
-            else => null,
-        },
-        .illumos => switch (host.cpu.arch) {
-            .x86_64 => .x86,
-            else => null,
-        },
-        .linux => switch (host.cpu.arch) {
-            .aarch64 => .arm,
-            .aarch64_be => .armeb,
-            .mips64 => .mips,
-            .mips64el => .mipsel,
-            .powerpc64 => .powerpc,
-            .sparc64 => .sparc,
-            .x86_64 => .x86,
-            else => null,
-        },
-        .netbsd => switch (host.cpu.arch) {
-            .riscv64 => .riscv32,
-            .sparc64 => .sparc,
-            .x86_64 => .x86,
-            else => null,
-        },
-        .windows => switch (host.cpu.arch) {
-            .x86_64 => .x86,
-            else => null,
-        },
-        else => null,
-    };
-}
-
-pub fn isNative(actual_target: *const std.Build.ResolvedTarget, host: *const std.Target) bool {
-    if (actual_target.query.isNative()) return true;
-    const actual = &actual_target.result;
-
-    if (actual.cpu.arch != host.cpu.arch and
-        actual.cpu.arch != compatible32bitArch(host))
-    {
-        return false;
-    }
-
-    if (actual.os.tag != host.os.tag)
-        return false;
-
-    // Remove features that don't actually affect compatibility.
-    const irrelevant: std.Target.Cpu.Feature.Set = switch (host.cpu.arch) {
-        .x86_64 => std.Target.x86.featureSet(&.{
-            .@"16bit_mode",
-            .@"32bit_mode",
-            .@"64bit",
-            .false_deps_getmant,
-            .false_deps_lzcnt_tzcnt,
-            .false_deps_mulc,
-            .false_deps_mullq,
-            .false_deps_perm,
-            .false_deps_popcnt,
-            .false_deps_range,
-            .fast_11bytenop,
-            .fast_15bytenop,
-            .fast_7bytenop,
-            .fast_bextr,
-            .fast_dpwssd,
-            .fast_gather,
-            .fast_hops,
-            .fast_imm16,
-            .fast_lzcnt,
-            .fast_movbe,
-            .fast_scalar_fsqrt,
-            .fast_scalar_shift_masks,
-            .fast_shld_rotate,
-            .fast_variable_crosslane_shuffle,
-            .fast_variable_perlane_shuffle,
-            .fast_vector_fsqrt,
-            .fast_vector_shift_masks,
-            .faster_shift_than_shuffle,
-            .no_bypass_delay,
-            .no_bypass_delay_blend,
-            .no_bypass_delay_mov,
-            .no_bypass_delay_shuffle,
-            .prefer_128_bit,
-            .prefer_256_bit,
-            .prefer_legacy_setcc,
-            .prefer_mask_registers,
-            .prefer_movmsk_over_vtest,
-            .prefer_no_gather,
-            .prefer_no_scatter,
-            .slow_3ops_lea,
-            .slow_incdec,
-            .slow_lea,
-            .slow_pmaddwd,
-            .slow_pmulld,
-            .slow_pmullq,
-            .slow_shld,
-            .slow_two_mem_ops,
-            .slow_unaligned_mem_16,
-            .slow_unaligned_mem_32,
-        }),
-        .aarch64, .aarch64_be => std.Target.aarch64.featureSet(&.{
-            .addr_lsl_slow_14,
-            .alu_lsl_fast,
-            .avoid_ldapur,
-            .disable_fast_inc_vl,
-            .exynos_cheap_as_move,
-            .fuse_address,
-            .fuse_addsub_2reg_const1,
-            .fuse_adrp_add,
-            .fuse_aes,
-            .fuse_arith_logic,
-            .fuse_crypto_eor,
-            .fuse_csel,
-            .fuse_cset,
-            .fuse_literals,
-            .predictable_select_expensive,
-            .slow_misaligned_128store,
-            .slow_paired_128,
-            .slow_strqro_store,
-            .use_experimental_zeroing_pseudos,
-            .use_fixed_over_scalable_if_equal_cost,
-            .use_postra_scheduler,
-            .use_reciprocal_square_root,
-            .use_wzr_to_vec_move,
-        }),
-        else => .empty,
-    };
-    var set = actual.cpu.features;
-    set.removeFeatureSet(irrelevant);
-
-    if (!host.cpu.features.isSuperSetOf(set))
-        return false;
-
-    return true;
-}
-
-pub fn addStackTraceTests(b: *std.Build, options: StackTracesContext.Options) *Step {
-    const step = b.step("test-stack-traces", "Run the stack trace tests");
-
-    const convert_exe = b.addExecutable(.{
-        .name = "convert-stack-trace",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/src/convert-stack-trace.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-
-    const stack_traces_context = b.allocator.create(StackTracesContext) catch @panic("OOM");
-    stack_traces_context.* = .{
-        .b = b,
-        .step = step,
-        .options = options,
-        .convert_exe = convert_exe,
-    };
-    stack_traces_context.addCases();
-
-    return step;
-}
-
-pub fn addErrorTraceTests(b: *std.Build, options: ErrorTracesContext.Options) *Step {
-    const step = b.step("test-error-traces", "Run the error trace tests");
-
-    const convert_exe = b.addExecutable(.{
-        .name = "convert-stack-trace",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/src/convert-stack-trace.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-
-    const error_traces_context = b.allocator.create(ErrorTracesContext) catch @panic("OOM");
-    error_traces_context.* = .{
-        .b = b,
-        .step = step,
-        .options = options,
-        .convert_exe = convert_exe,
-    };
-    error_traces_context.addCases();
-
-    return step;
-}
 
 pub fn addStandaloneTests(
     b: *std.Build,
-    optimize_modes: []const OptimizeMode,
+    optimize_modes: []const Optimize,
+    skip_non_native: bool,
     enable_macos_sdk: bool,
     enable_ios_sdk: bool,
     enable_symlinks_windows: bool,
@@ -2496,14 +4022,15 @@ pub fn addStandaloneTests(
         .enable_ios_sdk = enable_ios_sdk,
         .enable_macos_sdk = enable_macos_sdk,
         .enable_symlinks_windows = enable_symlinks_windows,
-        .simple_skip_debug = mem.findScalar(OptimizeMode, optimize_modes, .debug) == null,
-        .simple_skip_release_safe = mem.findScalar(OptimizeMode, optimize_modes, .safe) == null,
-        .simple_skip_release_fast = mem.findScalar(OptimizeMode, optimize_modes, .fast) == null,
-        .simple_skip_release_small = mem.findScalar(OptimizeMode, optimize_modes, .small) == null,
+        .simple_skip_debug = mem.findScalar(Optimize, optimize_modes, .debug) == null,
+        .simple_skip_safe = mem.findScalar(Optimize, optimize_modes, .safe) == null,
+        .simple_skip_fast = mem.findScalar(Optimize, optimize_modes, .fast) == null,
+        .simple_skip_small = mem.findScalar(Optimize, optimize_modes, .small) == null,
+        .skip_non_native = skip_non_native,
     });
-    const test_cases_dep_step = test_cases_dep.builder.default_step;
+    const test_cases_dep_step = test_cases_dep.package.default_step;
     test_cases_dep_step.name = test_cases_dep_name;
-    step.dependOn(test_cases_dep.builder.default_step);
+    step.dependOn(test_cases_dep.package.default_step);
     return step;
 }
 
@@ -2517,11 +4044,12 @@ pub fn addCliTests(b: *std.Build) *Step {
             "libc",
             "objcopy",
             "objdump",
-            "rc",
             "reduce",
-            "std",
+            "doc",
         }) |cmd| {
-            const run_help = b.addSystemCommand(&.{ b.graph.zig_exe, cmd, "--help" });
+            const run_help = b.addSystemCommand(&.{ b.graph.zig_exe, cmd });
+            run_help.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+            run_help.addArg("--help");
             run_help.setName(b.fmt("zig {s} --help", .{cmd}));
             run_help.expectStdErrEqual("");
             run_help.expectExitCode(0);
@@ -2533,6 +4061,7 @@ pub fn addCliTests(b: *std.Build) *Step {
         // Test `zig init`.
         const tmp_path = b.tmpPath();
         const init_exe = b.addSystemCommand(&.{ b.graph.zig_exe, "init" });
+        init_exe.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
         init_exe.setCwd(tmp_path);
         init_exe.setName("zig init");
         init_exe.expectStdOutEqual("");
@@ -2547,20 +4076,25 @@ pub fn addCliTests(b: *std.Build) *Step {
         const ok_src_arg = "src" ++ s ++ "main.zig";
         const es = if (builtin.os.tag == .windows) "\\\\" else "/";
         const expected = "error: unable to open output directory \"does" ++ es ++ "not" ++ es ++ "exist\": FileNotFound\n";
-        const run_bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", ok_src_arg, bad_out_arg });
+        const run_bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", ok_src_arg, bad_out_arg, "--zig-lib-dir" });
+        run_bad.addDirectoryArg2(b.path("lib"), .{});
         run_bad.setName("zig build-exe error message for bad -femit-bin arg");
         run_bad.expectExitCode(1);
         run_bad.expectStdErrEqual(expected);
         run_bad.expectStdOutEqual("");
         run_bad.step.dependOn(&init_exe.step);
 
-        const run_test = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
+        const run_test = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+        run_test.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        run_test.addArg("test");
         run_test.setCwd(tmp_path);
         run_test.setName("zig build test");
         run_test.expectStdOutEqual("");
         run_test.step.dependOn(&init_exe.step);
 
-        const run_run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run" });
+        const run_run = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+        run_run.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        run_run.addArg("run");
         run_run.setCwd(tmp_path);
         run_run.setName("zig build run");
         run_run.expectStdOutEqual("Run `zig build test` to run the tests.\n");
@@ -2575,7 +4109,9 @@ pub fn addCliTests(b: *std.Build) *Step {
     {
         // Test `zig init -m`.
         const tmp_path = b.tmpPath();
-        const init_exe = b.addSystemCommand(&.{ b.graph.zig_exe, "init", "-m" });
+        const init_exe = b.addSystemCommand(&.{ b.graph.zig_exe, "init" });
+        init_exe.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+        init_exe.addArg("-m");
         init_exe.setCwd(tmp_path);
         init_exe.setName("zig init -m");
         init_exe.expectStdOutEqual("");
@@ -2601,10 +4137,11 @@ pub fn addCliTests(b: *std.Build) *Step {
 
         // This is intended to be the exact CLI usage used by godbolt.org.
         const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "--cache-dir" });
-        run.addDirectoryArg(tmp_path);
-        run.addArgs(&.{ "--name", "example", "-fno-emit-bin", "-fno-emit-h", "-fstrip", "-Ofast" });
-        run.addFileArg(example_zig);
-        const example_s = run.addPrefixedOutputFileArg("-femit-asm=", "example.s");
+        run.addDirectoryArg2(tmp_path, .{});
+        run.addArgs(&.{ "--name", "example", "-fno-emit-bin", "-fno-emit-h", "-fstrip", "-Ofast", "--zig-lib-dir" });
+        run.addDirectoryArg2(b.path("lib"), .{});
+        run.addFileArg2(example_zig, .{});
+        const example_s = run.addOutputFileArg2("example.s", .{ .prefix = "-femit-asm=" });
 
         const checkfile = b.addCheckFile(example_s, .{
             .expected_matches = &.{
@@ -2698,9 +4235,11 @@ pub fn addCliTests(b: *std.Build) *Step {
     }
 
     {
-        const run_test = b.addSystemCommand(&.{
-            b.graph.zig_exe,
-            "build",
+        const run_test = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+
+        run_test.addDirectoryArg2(b.path("lib"), .{ .prefix = "--zig-lib=" });
+
+        run_test.addArgs(&.{
             "test",
             "-Dbool_true",
             "-Dbool_false=false",
@@ -2709,14 +4248,59 @@ pub fn addCliTests(b: *std.Build) *Step {
             "-Dstring=hello",
         });
         run_test.addArg("--build-file");
-        run_test.addFileArg(b.path("test/cli/options/build.zig"));
+        run_test.addFileArg2(b.path("test/cli/options/build.zig"), .{});
 
         run_test.addArg("--cache-dir");
-        run_test.addFileArg(.cache_root);
+        run_test.addFileArg2(.cache_root, .{});
 
         run_test.setName("test build options");
 
         step.dependOn(&run_test.step);
+    }
+
+    {
+        // Test (cross-)compiling for Linux using `-l` syntax. The build system only uses `-l` for
+        // system libraries (and therefore only for native builds), but it is possible and legal to
+        // use it when cross-compiling.
+        const tmp_path = b.tmpPath();
+
+        const build_libfoo = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build-lib",
+            "-target",
+            "x86_64-linux",
+            "-dynamic",
+        });
+        const libfoo = build_libfoo.addOutputFileArg2("libfoo.so", .{ .prefix = "-femit-bin=" });
+
+        build_libfoo.setCwd(tmp_path);
+        build_libfoo.setName("zig build-lib libfoo.so");
+        build_libfoo.expectStdOutEqual("");
+        build_libfoo.expectStdErrEqual("");
+
+        const build_libbar = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build-lib",
+            "-target",
+            "x86_64-linux",
+            "-dynamic",
+        });
+        build_libbar.addDirectoryArg2(libfoo.dirname(), .{ .prefix = "-L" });
+        build_libbar.addArg("-lfoo");
+        const libbar = build_libbar.addOutputFileArg2("libbar.so", .{ .prefix = "-femit-bin=" });
+
+        build_libbar.setCwd(tmp_path);
+        build_libbar.setName("zig build-lib libbar.so");
+        build_libbar.expectStdOutEqual("");
+        build_libbar.expectStdErrEqual("");
+
+        // We mainly just want to make sure the build commands complete successfully, but we may as
+        // well double-check that the output is a valid ELF file.
+        const check_libbar = b.addCheckFile(libbar, .{
+            .expected_matches = &.{"\x7fELF"},
+        });
+
+        step.dependOn(&check_libbar.step);
     }
 
     return step;
@@ -2729,7 +4313,7 @@ pub const ModuleTestOptions = struct {
     root_src: []const u8,
     name: []const u8,
     desc: []const u8,
-    optimize_modes: []const OptimizeMode,
+    optimize_modes: []const Optimize,
     include_paths: []const []const u8,
     test_only: ?TestOnly,
     skip_single_threaded: bool,
@@ -2743,26 +4327,32 @@ pub const ModuleTestOptions = struct {
     skip_darwin: bool,
     skip_linux: bool,
     skip_llvm: bool,
+    skip_cbe: bool,
     skip_libc: bool,
     max_rss: u64 = 0,
     no_builtin: bool = false,
     sanitize_thread: ?bool = null,
     build_options: ?*Step.Options = null,
+    spirv_test_executor: ?std.Build.LazyPath = null,
+    spirv_test_drivers: []const SpirvDriver = &.{},
+    spirv_test_lock_dir: ?[]const u8 = null,
 
     pub const TestOnly = union(enum) {
-        default: void,
-        fuzz: OptimizeMode,
+        default,
+        legalize,
+        fuzz: Optimize,
     };
 };
 
 pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
     const step = b.step(b.fmt("test-{s}", .{options.name}), options.desc);
 
-    if (options.test_only) |test_only| {
+    const only_legalize: bool = if (options.test_only) |test_only| only_legalize: {
         const test_target: ModuleTestTarget = switch (test_only) {
             .default => .{
-                .link_libc = if (std.mem.eql(u8, options.name, "libc")) true else null,
+                .link_libc = if (mem.eql(u8, options.name, "libc")) true else null,
             },
+            .legalize => break :only_legalize true,
             .fuzz => |optimize| .{
                 .optimize_mode = optimize,
                 .use_llvm = true,
@@ -2773,12 +4363,12 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
         addOneModuleTest(b, step, test_target, &resolved_target, triple_txt, options);
 
         return step;
-    }
+    } else false;
 
     for_targets: for (module_test_targets) |test_target| {
         if (test_target.skip_modules.len > 0) {
             for (test_target.skip_modules) |skip_mod| {
-                if (std.mem.eql(u8, options.name, skip_mod)) continue :for_targets;
+                if (mem.eql(u8, options.name, skip_mod)) continue :for_targets;
             }
         }
 
@@ -2786,23 +4376,28 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
 
         if (!options.test_extra_targets and test_target.extra_target) continue;
 
-        if (options.skip_non_native and !isNative(&resolved_target, &b.graph.host.result))
-            continue;
+        if (test_target.spirv_driver) |driver| {
+            for (options.spirv_test_drivers) |enabled| {
+                if (enabled == driver) break;
+            } else continue;
+        }
 
         const target = &resolved_target.result;
 
-        if (target.cpu.arch.isAarch64() and target.os.tag == .openbsd and target.ofmt == .c) {
-            continue; // https://codeberg.org/ziglang/zig/issues/36766
-        }
+        // SPIR-V tests are native if there's an executor available.
+        if (options.skip_non_native and
+            !(target.cpu.arch.isSpirv() and options.spirv_test_executor != null) and
+            !std.zig.target.isNative(&resolved_target.query, target, &b.graph.host.result))
+            continue;
 
-        if (std.mem.eql(u8, options.name, "libc")) {
+        if (mem.eql(u8, options.name, "libc")) {
             // The libc API tests obviously need to link libc. So for test
             // target entries where we wouldn't link libc by default, skip the
             // libc API tests.
             if (test_target.link_libc == null and !std.os.targetRequiresLibC(target)) continue;
         }
 
-        if (options.skip_spirv and target.cpu.arch.isSpirV()) continue;
+        if (options.skip_spirv and target.cpu.arch.isSpirv()) continue;
         if (options.skip_wasm and target.cpu.arch.isWasm()) continue;
 
         if (options.skip_freebsd and target.os.tag == .freebsd) continue;
@@ -2814,12 +4409,13 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
 
         const would_use_llvm = wouldUseLlvm(test_target.use_llvm, test_target.target, test_target.optimize_mode);
         if (options.skip_llvm and would_use_llvm) continue;
+        if (options.skip_cbe and target.ofmt == .c) continue;
 
         const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
 
         if (options.test_target_filters.len > 0) {
             for (options.test_target_filters) |filter| {
-                if (std.mem.find(u8, triple_txt, filter) != null) break;
+                if (mem.find(u8, triple_txt, filter) != null) break;
             } else continue;
         }
 
@@ -2832,6 +4428,16 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
 
         if (options.skip_single_threaded and test_target.single_threaded == true)
             continue;
+
+        if (options.no_builtin and test_target.legalize_all) {
+            // `-flegalize-all` is likely to conflict with `-fno-builtin`, due to e.g. legalization
+            // passes which convert arithmetic operations to compiler_rt calls.
+            continue;
+        }
+
+        if (only_legalize and !test_target.legalize_all) {
+            continue;
+        }
 
         const want_this_mode = for (options.optimize_modes) |m| {
             if (m == test_target.optimize_mode) break true;
@@ -2855,15 +4461,6 @@ fn addOneModuleTest(
     const libc_suffix = if (test_target.link_libc == true) "-libc" else "";
     const model_txt = target.cpu.model.name;
 
-    // These emulated targets need a lot more RAM for unknown reasons.
-    const max_rss = if (mem.eql(u8, options.name, "std") and
-        (target.cpu.arch == .hexagon or
-            (target.cpu.arch.isRISCV() and !resolved_target.query.isNative()) or
-            target.cpu.arch.isWasm()))
-        options.max_rss * 2
-    else
-        options.max_rss;
-
     const these_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path(options.root_src),
@@ -2875,7 +4472,7 @@ fn addOneModuleTest(
             .sanitize_thread = options.sanitize_thread,
             .single_threaded = test_target.single_threaded,
         }),
-        .max_rss = max_rss,
+        .max_rss = options.max_rss,
         .filters = options.test_filters,
         .use_llvm = test_target.use_llvm,
         .use_lld = test_target.use_lld,
@@ -2883,23 +4480,16 @@ fn addOneModuleTest(
     });
     these_tests.linkage = test_target.linkage;
     these_tests.use_new_linker = test_target.new_linker;
-    // https://codeberg.org/ziglang/zig/issues/31701
-    if (!(mem.eql(u8, options.name, "compiler-rt") or mem.eql(u8, options.name, "libc"))) {
-        if (options.no_builtin) these_tests.root_module.no_builtin = true;
-    }
-    // https://codeberg.org/ziglang/zig/issues/31702
-    if (mem.eql(u8, options.name, "compiler-rt") or mem.eql(u8, options.name, "libc")) {
-        these_tests.root_module.stack_protector = false;
-    }
     // https://github.com/llvm/llvm-project/issues/195561
-    if (target.cpu.arch.isPowerPC()) {
+    if (target.cpu.arch.isPowerpc()) {
         these_tests.root_module.stack_protector = false;
     }
     if (options.build_options) |build_options| {
         these_tests.root_module.addOptions("build_options", build_options);
     }
-    if (test_target.function_sections) |fs| these_tests.link_function_sections = fs;
-    if (test_target.data_sections) |ds| these_tests.link_data_sections = ds;
+    if (test_target.function_sections) |fs| these_tests.function_sections = fs;
+    if (test_target.data_sections) |ds| these_tests.data_sections = ds;
+    these_tests.legalize_all = test_target.legalize_all;
     const single_threaded_suffix = if (test_target.single_threaded == true) "-single" else "";
     const backend_suffix = if (test_target.use_llvm == true)
         "-llvm"
@@ -2918,10 +4508,11 @@ fn addOneModuleTest(
         inline else => |t| "-" ++ @tagName(t),
     } else "";
     const use_pic = if (test_target.pic == true) "-pic" else "";
+    const spirv_driver_suffix = if (test_target.spirv_driver) |driver| b.fmt("-{t}", .{driver}) else "";
 
     for (options.include_paths) |include_path| these_tests.root_module.addIncludePath(b.path(include_path));
 
-    const qualified_name = b.fmt("{s}-{s}-{s}-{t}{s}{s}{s}{s}{s}{s}", .{
+    const qualified_name = b.fmt("{s}-{s}-{s}-{t}{s}{s}{s}{s}{s}{s}{s}", .{
         options.name,
         triple_txt,
         model_txt,
@@ -2932,6 +4523,7 @@ fn addOneModuleTest(
         linker_suffix,
         linkage_name,
         use_pic,
+        spirv_driver_suffix,
     });
 
     if (target.ofmt == .c) {
@@ -3043,10 +4635,26 @@ fn addOneModuleTest(
         run.setName(b.fmt("run test {s}", .{qualified_name}));
 
         step.dependOn(&run.step);
-    } else if (target.cpu.arch.isSpirV()) {
-        // Don't run spirv binaries
-        _ = these_tests.getEmittedBin();
-        step.dependOn(&these_tests.step);
+    } else if (target.cpu.arch.isSpirv()) {
+        if (options.spirv_test_executor) |executor| {
+            const driver = test_target.spirv_driver.?;
+            const run = b.addRunFile(executor);
+            run.addArgs(&.{ "--platform", driver.platform() });
+            if (options.spirv_test_lock_dir) |lock_dir| run.addArgs(&.{ "--lock-dir", lock_dir });
+            run.addFileArg2(these_tests.getEmittedBin(), .{});
+            run.setEnvironmentVariable("VK_LOADER_DRIVERS_SELECT", driver.icd());
+            run.setEnvironmentVariable("MESA_VK_IGNORE_CONFORMANCE_WARNING", "1");
+            run.enableProtocolMode(.{
+                // We may be competing with other CI jobs for a particular
+                // device, so add some slack.
+                .test_timeout_scale = 5,
+            });
+            run.setName(b.fmt("run test {s}", .{qualified_name}));
+            step.dependOn(&run.step);
+        } else {
+            _ = these_tests.getEmittedBin();
+            step.dependOn(&these_tests.step);
+        }
     } else if (target.cpu.arch == .x86_64 and target.os.tag.isDarwin()) {
         // https://codeberg.org/ziglang/zig/issues/35267
         _ = these_tests.getEmittedBin();
@@ -3060,11 +4668,11 @@ fn addOneModuleTest(
     }
 }
 
-pub fn wouldUseLlvm(use_llvm: ?bool, query: std.Target.Query, optimize_mode: OptimizeMode) bool {
+pub fn wouldUseLlvm(use_llvm: ?bool, query: std.Target.Query, optimize: Optimize) bool {
     if (comptime builtin.cpu.arch.endian() == .big) return true; // https://github.com/ziglang/zig/issues/25961
     if (use_llvm) |x| return x;
     if (query.ofmt == .c) return false;
-    switch (optimize_mode) {
+    switch (optimize) {
         .debug => {},
         else => return true,
     }
@@ -3096,7 +4704,7 @@ pub fn wouldUseLlvm(use_llvm: ?bool, query: std.Target.Query, optimize_mode: Opt
 
 const CAbiTestOptions = struct {
     test_target_filters: []const []const u8,
-    optimize_modes: []const OptimizeMode,
+    optimize_modes: []const Optimize,
     skip_non_native: bool,
     skip_wasm: bool,
     skip_freebsd: bool,
@@ -3106,6 +4714,7 @@ const CAbiTestOptions = struct {
     skip_darwin: bool,
     skip_linux: bool,
     skip_llvm: bool,
+    skip_cbe: bool,
     max_rss: u64 = 0,
 };
 
@@ -3126,18 +4735,19 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
         const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
         const target = &resolved_target.result;
 
-        if (options.skip_non_native and !isNative(&resolved_target, &b.graph.host.result))
+        if (options.skip_non_native and !std.zig.target.isNative(&resolved_target.query, &resolved_target.result, &b.graph.host.result))
             continue;
 
         if (options.test_target_filters.len > 0) {
             for (options.test_target_filters) |filter| {
-                if (std.mem.find(u8, triple_txt, filter) != null) break;
+                if (mem.find(u8, triple_txt, filter) != null) break;
             } else continue;
         }
 
         for (options.optimize_modes) |optimize_mode| {
             const would_use_llvm = wouldUseLlvm(c_abi_target.use_llvm, c_abi_target.target, optimize_mode);
             if (options.skip_llvm and would_use_llvm) continue;
+            if (options.skip_cbe and target.ofmt == .c) continue;
 
             const test_mod = b.createModule(.{
                 .root_source_file = b.path("test/c_abi/main.zig"),
@@ -3173,10 +4783,11 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
                 .use_llvm = c_abi_target.use_llvm,
                 .use_lld = c_abi_target.use_lld,
                 .max_rss = options.max_rss,
+                .zig_lib_dir = b.path("lib"),
             });
 
             // https://github.com/llvm/llvm-project/issues/195561
-            if (target.cpu.arch.isPowerPC()) {
+            if (target.cpu.arch.isPowerpc()) {
                 test_step.root_module.stack_protector = false;
             }
 
@@ -3195,7 +4806,7 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
 const LinkTestOptions = struct {
     test_target_filters: []const []const u8,
     test_filters: []const []const u8,
-    optimize_modes: []const OptimizeMode,
+    optimize_modes: []const Optimize,
     skip_non_native: bool,
     skip_freebsd: bool,
     skip_netbsd: bool,
@@ -3205,7 +4816,7 @@ const LinkTestOptions = struct {
     skip_linux: bool,
     skip_llvm: bool,
     skip_libc: bool,
-    max_rss: usize,
+    max_rss: u64,
 };
 
 pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
@@ -3219,7 +4830,7 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
     for (link_targets) |link_target| {
         const resolved_target = b.resolveTargetQuery(link_target.target);
 
-        if (options.skip_non_native and !isNative(&resolved_target, &b.graph.host.result))
+        if (options.skip_non_native and !std.zig.target.isNative(&resolved_target.query, &resolved_target.result, &b.graph.host.result))
             continue;
 
         const target = &resolved_target.result;
@@ -3235,7 +4846,7 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
 
         if (options.test_target_filters.len > 0) {
             for (options.test_target_filters) |filter| {
-                if (std.mem.find(u8, triple_txt, filter) != null) break;
+                if (mem.find(u8, triple_txt, filter) != null) break;
             } else continue;
         }
 
@@ -3262,15 +4873,18 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
                 .step = step,
                 .optimize = optimize_mode,
                 .target = resolved_target,
-                .target_desc = std.fmt.allocPrint(b.allocator, "{s}-{t}{s}{s}{s}", .{
+
+                .target_desc = b.allocator.print("{s}-{t}{s}{s}{s}{s}", .{
                     target.zigTriple(b.allocator) catch @panic("OOM"),
                     optimize_mode,
                     if (link_target.use_llvm) "-llvm" else "",
                     if (link_target.use_lld) "-lld" else "",
+                    if (link_target.use_new_linker) "-new-linker" else "",
                     if (link_target.link_libc) "-libc" else "",
                 }) catch @panic("OOM"),
                 .use_llvm = link_target.use_llvm,
                 .use_lld = link_target.use_lld,
+                .use_new_linker = link_target.use_new_linker,
                 .link_libc = link_target.link_libc,
                 .test_filters = options.test_filters,
                 .update_step = opt_update_step,
@@ -3284,53 +4898,13 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
     return step;
 }
 
-pub fn addCases(
-    b: *std.Build,
-    parent_step: *Step,
-    case_test_options: @import("src/Cases.zig").CaseTestOptions,
-    build_options: @import("cases.zig").BuildOptions,
-) !void {
-    const arena = b.allocator;
-    const gpa = b.allocator;
-    const io = b.graph.io;
-
-    var cases = @import("src/Cases.zig").init(gpa, arena, io);
-
-    b.dependOnDirectoryContents(b.path("test/cases"));
-
-    var dir = try b.root.openDir(io, "test/cases", .{ .iterate = true });
-    defer dir.close(io);
-
-    cases.addFromDir(dir, "test/cases", b);
-    try @import("cases.zig").addCases(&cases, build_options, b);
-
-    cases.lowerToBuildSteps(
-        b,
-        parent_step,
-        case_test_options,
-    );
-}
-
-pub fn addDebuggerTests(b: *std.Build, options: DebuggerContext.Options) ?*Step {
-    const step = b.step("test-debugger", "Run the debugger tests");
-    if (options.gdb == null and options.lldb == null) {
-        step.dependOn(&b.addFail("test-debugger requires -Dgdb and/or -Dlldb").step);
-        return null;
-    }
-
-    var context: DebuggerContext = .{
-        .b = b,
-        .options = options,
-        .root_step = step,
-        .test_matrix = debugger_matrix,
-    };
-    context.addTests();
-    return step;
-}
-
-const IncrementalTestOptions = struct {
+pub const RunnerTarget = @import("Runner/Target.zig");
+pub const RunnerOptions = struct {
     test_filters: []const []const u8,
     test_target_filters: []const []const u8,
+    test_extra_targets: bool,
+    no_batch: bool,
+    no_matrix: bool,
     skip_non_native: bool,
     skip_wasm: bool,
     skip_freebsd: bool,
@@ -3340,156 +4914,182 @@ const IncrementalTestOptions = struct {
     skip_darwin: bool,
     skip_linux: bool,
     skip_llvm: bool,
+    skip_cbe: bool,
+    llvm_has_m68k: bool,
+    llvm_has_csky: bool,
+    llvm_has_arc: bool,
+    llvm_has_xtensa: bool,
+    gdb: ?[]const u8,
+    lldb: ?[]const u8,
+    spirv_val: ?[]const u8,
 };
-
-pub fn addIncrementalTests(
+pub fn addRunnerTests(
     b: *std.Build,
     runner: *std.Build.Step.Compile,
-    options: IncrementalTestOptions,
-) !*Step {
-    const tests_step = b.step("test-incremental", "Run the new incremental compilation test cases");
-
-    const tests_path = b.path("test/incremental");
+    tests_step: *Step,
+    tests: []const u8,
+    matrix: []const RunnerTarget,
+    options: RunnerOptions,
+) !void {
+    const tests_path = b.path(tests);
     b.dependOnDirectoryContents(tests_path);
 
-    var tests_dir = try b.root.openDir(b.graph.io, "test/incremental", .{ .iterate = true });
+    var tests_dir = try b.root().openDir(b.graph.io, tests, .{ .iterate = true });
     defer tests_dir.close(b.graph.io);
     var test_it = tests_dir.iterate();
     while (try test_it.next(b.graph.io)) |@"test"| {
-        for (options.test_filters) |filter| {
-            if (std.mem.find(u8, @"test".name, filter) != null) break;
-        } else if (options.test_filters.len > 0) continue;
-
-        const test_path = tests_path.path(b, @"test".name);
         switch (@"test".kind) {
             else => continue,
-            .file => if (isEditorFileName(@"test".name)) continue,
+            .file => {
+                if (mem.eql(u8, @"test".name, "matrix.zon")) continue;
+                if (isEditorFileName(@"test".name)) continue;
+            },
             .directory => {},
         }
 
-        const run = b.addRunArtifact(runner);
-        run.setName(@"test".name);
-        run.enableProtocolMode();
+        for (options.test_filters) |filter| {
+            if (mem.find(u8, @"test".name, filter) != null) break;
+        } else if (options.test_filters.len > 0) continue;
 
-        switch (@"test".kind) {
-            else => continue,
-            .file => run.addFileArg(test_path),
-            .directory => run.addDirectoryArg(test_path),
-        }
-        run.addPrefixedFileArg("--zig=", .zig_exe);
-        run.addPrefixedDirectoryArg("--lib=", .zig_lib);
-        _ = run.addPrefixedOutputDirectoryArg("--src=", "src");
-
-        for (incremental_targets) |test_target| {
-            const resolved_target = b.resolveTargetQuery(test_target.target);
-
-            if (options.skip_non_native and !isNative(&resolved_target, &b.graph.host.result))
-                continue;
-
-            const target = &resolved_target.result;
-
-            if (options.skip_wasm and target.cpu.arch.isWasm()) continue;
-
-            if (options.skip_freebsd and target.os.tag == .freebsd) continue;
-            if (options.skip_netbsd and target.os.tag == .netbsd) continue;
-            if (options.skip_openbsd and target.os.tag == .openbsd) continue;
-            if (options.skip_windows and target.os.tag == .windows) continue;
-            if (options.skip_darwin and target.os.tag.isDarwin()) continue;
-            if (options.skip_linux and target.os.tag == .linux) continue;
-
-            if (options.skip_llvm and test_target.backend == .llvm) continue;
-
-            const target_str = b.fmt("{s}-incremental-{t}", .{
-                resolved_target.query.zigTriple(b.allocator) catch @panic("OOM"),
-                test_target.backend,
+        // Manually batch the matrix until unit test concurrency is implemented.
+        const batch_len = if (options.no_batch) 1 else @divCeil(matrix.len, 100);
+        for (0..batch_len, 1..) |batch_index, batch_number| {
+            const run = b.addRunArtifact(runner);
+            run.setName(if (batch_len > 1) b.fmt("[{d}/{d}] {s}", .{
+                batch_number, batch_len, @"test".name,
+            }) else @"test".name);
+            run.enableProtocolMode(.{
+                // We need more time to compile an entire program than an individual unit test needs.
+                .test_timeout_scale = 5,
             });
+            run.addArg("--log=err"); // don't fill stderr telling us about skipped tests etc
 
-            for (options.test_target_filters) |filter| {
-                if (std.mem.find(u8, target_str, filter) != null) break;
-            } else if (options.test_target_filters.len > 0) continue;
+            const test_path = tests_path.path(b, @"test".name);
+            switch (@"test".kind) {
+                else => unreachable,
+                .file => run.addFileArg2(test_path, .{}),
+                .directory => run.addDirectoryArg2(test_path, .{}),
+            }
+            run.addFileArg2(.zig_exe, .{ .prefix = "--zig=" });
+            run.addDirectoryArg2(b.path("lib"), .{ .prefix = "--lib=" });
+            run.addDirectoryArg2(b.tmpPath(), .{ .prefix = "--src=" });
 
-            run.addArgs(&.{ "--target", target_str });
+            if (options.no_matrix) run.addArg("--no-matrix");
+            run.addArg(b.fmt("--batch={d}/{d}", .{ batch_index, batch_len }));
+            for (matrix) |test_target| {
+                const target_str = b.fmt("{f}", .{test_target});
+
+                const skip = skip: {
+                    const resolved_target = b.resolveTargetQuery(test_target.toQuery());
+
+                    if (!options.test_extra_targets and test_target.extra) break :skip true;
+
+                    if (options.skip_non_native and !std.zig.target.isNative(
+                        &resolved_target.query,
+                        &resolved_target.result,
+                        &b.graph.host.result,
+                    )) break :skip true;
+
+                    const target = &resolved_target.result;
+
+                    if (options.skip_wasm and target.cpu.arch.isWasm()) break :skip true;
+
+                    if (options.skip_freebsd and target.os.tag == .freebsd) break :skip true;
+                    if (options.skip_netbsd and target.os.tag == .netbsd) break :skip true;
+                    if (options.skip_openbsd and target.os.tag == .openbsd) break :skip true;
+                    if (options.skip_windows and target.os.tag == .windows) break :skip true;
+                    if (options.skip_darwin and target.os.tag.isDarwin()) break :skip true;
+                    if (options.skip_linux and target.os.tag == .linux) break :skip true;
+
+                    if (test_target.backend == .llvm) {
+                        if (options.skip_llvm) break :skip true;
+                        switch (target.cpu.arch) {
+                            else => {},
+                            .m68k => if (!options.llvm_has_m68k) break :skip true,
+                            .csky => if (!options.llvm_has_csky) break :skip true,
+                            .arc => if (!options.llvm_has_arc) break :skip true,
+                            .xtensa => if (!options.llvm_has_xtensa) break :skip true,
+                        }
+                    }
+                    if (test_target.backend == .cbe) {
+                        if (options.skip_cbe) break :skip true;
+                    }
+
+                    // We can't provide MSVC libc when cross-compiling.
+                    if (target.abi == .msvc and test_target.link_libc == .lc and
+                        builtin.os.tag != .windows) break :skip true;
+
+                    for (options.test_target_filters) |filter| {
+                        if (mem.find(u8, target_str, filter) != null) break;
+                    } else if (options.test_target_filters.len > 0) break :skip true;
+
+                    break :skip false;
+                };
+
+                run.addArgs(&.{ if (skip) "--skipped-target" else "--target", target_str });
+            }
+
+            run.addDirectoryArg2(.{ .relative = .{ .base = .libc_runtimes } }, .{ .prefix = "--libc-runtimes=" });
+            run.addThirdPartyEnabledArgDarling(.{ .enabled = "-fdarling" });
+            run.addThirdPartyEnabledArgQemu(.{ .enabled = "-fqemu" });
+            run.addThirdPartyEnabledArgRosetta(.{ .enabled = "-frosetta" });
+            run.addThirdPartyEnabledArgWasmtime(.{ .enabled = "-fwasmtime" });
+            run.addThirdPartyEnabledArgWine(.{ .enabled = "-fwine" });
+
+            if (options.gdb) |gdb| run.addFileArg2(b.graph.cwdRelativePath(gdb), .{ .prefix = "--gdb=" });
+            if (options.lldb) |lldb| run.addFileArg2(b.graph.cwdRelativePath(lldb), .{ .prefix = "--lldb=" });
+            if (options.spirv_val) |spirv_val| run.addFileArg2(b.graph.cwdRelativePath(spirv_val), .{ .prefix = "--spirv-val=" });
+
+            tests_step.dependOn(&run.step);
         }
-
-        run.addPrefixedDirectoryArg("--libc-runtimes=", .{ .relative = .{ .base = .libc_runtimes } });
-        run.addThirdPartyEnabledArgDarling(.{ .enabled = "-fdarling" });
-        run.addThirdPartyEnabledArgQemu(.{ .enabled = "-fqemu" });
-        run.addThirdPartyEnabledArgRosetta(.{ .enabled = "-frosetta" });
-        run.addThirdPartyEnabledArgWasmtime(.{ .enabled = "-fwasmtime" });
-        run.addThirdPartyEnabledArgWine(.{ .enabled = "-fwine" });
-
-        run.addArg("--quiet"); // don't fill stderr telling us about skipped tests etc
-
-        tests_step.dependOn(&run.step);
     }
-
-    return tests_step;
 }
 
 fn isEditorFileName(name: []const u8) bool {
-    return (std.mem.startsWith(u8, name, "#") and std.mem.endsWith(u8, name, "#")) or
-        std.mem.endsWith(u8, name, "~") or std.mem.endsWith(u8, name, ".swp");
-}
-
-pub fn addLlvmIrTests(b: *std.Build, options: LlvmIrContext.Options) ?*Step {
-    const step = b.step("test-llvm-ir", "Run the LLVM IR tests");
-
-    if (!options.enable_llvm) {
-        step.dependOn(&b.addFail("test-llvm-ir requires -Denable-llvm").step);
-        return null;
-    }
-
-    var context: LlvmIrContext = .{
-        .b = b,
-        .options = options,
-        .root_step = step,
-    };
-
-    llvm_ir.addCases(&context);
-
-    return step;
+    return (mem.startsWith(u8, name, "#") and mem.endsWith(u8, name, "#")) or
+        mem.endsWith(u8, name, "~") or mem.endsWith(u8, name, ".swp");
 }
 
 const libc_test_nsz_targets: []const std.Target.Query = &.{
     .{
         .cpu_arch = .arm,
         .os_tag = .linux,
-        .abi = .musleabi,
+        .abi = .musl,
     },
     .{
         .cpu_arch = .arm,
         .os_tag = .linux,
-        .abi = .musleabihf,
+        .abi = .muslsf,
     },
     .{
         .cpu_arch = .armeb,
         .os_tag = .linux,
-        .abi = .musleabi,
+        .abi = .musl,
     },
     .{
         .cpu_arch = .armeb,
         .os_tag = .linux,
-        .abi = .musleabihf,
+        .abi = .muslsf,
     },
     .{
         .cpu_arch = .thumb,
         .os_tag = .linux,
-        .abi = .musleabi,
+        .abi = .musl,
     },
     .{
         .cpu_arch = .thumb,
         .os_tag = .linux,
-        .abi = .musleabihf,
+        .abi = .muslsf,
     },
     .{
         .cpu_arch = .thumbeb,
         .os_tag = .linux,
-        .abi = .musleabi,
+        .abi = .musl,
     },
     .{
         .cpu_arch = .thumbeb,
         .os_tag = .linux,
-        .abi = .musleabihf,
+        .abi = .muslsf,
     },
     .{
         .cpu_arch = .aarch64,
@@ -3497,7 +5097,7 @@ const libc_test_nsz_targets: []const std.Target.Query = &.{
         .abi = .musl,
     },
     .{
-        .cpu_arch = .aarch64_be,
+        .cpu_arch = .aarch64be,
         .os_tag = .linux,
         .abi = .musl,
     },
@@ -3511,6 +5111,11 @@ const libc_test_nsz_targets: []const std.Target.Query = &.{
         .os_tag = .linux,
         .abi = .musl,
     },
+    // .{
+    //     .cpu_arch = .loongarch64,
+    //     .os_tag = .linux,
+    //     .abi = .muslf32,
+    // },
     .{
         .cpu_arch = .loongarch64,
         .os_tag = .linux,
@@ -3519,52 +5124,222 @@ const libc_test_nsz_targets: []const std.Target.Query = &.{
     // .{
     //     .cpu_arch = .mips,
     //     .os_tag = .linux,
-    //     .abi = .musleabi,
+    //     .abi = .musl,
     // },
     // .{
     //     .cpu_arch = .mips,
     //     .os_tag = .linux,
-    //     .abi = .musleabihf,
+    //     .abi = .muslsf,
     // },
     // .{
     //     .cpu_arch = .mipsel,
     //     .os_tag = .linux,
-    //     .abi = .musleabi,
+    //     .abi = .musl,
     // },
     // .{
     //     .cpu_arch = .mipsel,
     //     .os_tag = .linux,
-    //     .abi = .musleabihf,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mipsf32,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsf32el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsf64,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsf64el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsf64n8,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsf64n8el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsn8,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsn8,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mipsn8el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsn8el,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mipsr6,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsr6,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mipsr6el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mipsr6el,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
     // },
     // .{
     //     .cpu_arch = .mips64,
     //     .os_tag = .linux,
-    //     .abi = .muslabi64,
+    //     .abi = .musl,
     // },
     // .{
     //     .cpu_arch = .mips64,
     //     .os_tag = .linux,
-    //     .abi = .muslabin32,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64,
+    //     .os_tag = .linux,
+    //     .abi = .musln32,
+    // },
+    // .{
+    //     .cpu_arch = .mips64,
+    //     .os_tag = .linux,
+    //     .abi = .musln32sf,
     // },
     // .{
     //     .cpu_arch = .mips64el,
     //     .os_tag = .linux,
-    //     .abi = .muslabi64,
+    //     .abi = .musl,
     // },
     // .{
     //     .cpu_arch = .mips64el,
     //     .os_tag = .linux,
-    //     .abi = .muslabin32,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64el,
+    //     .os_tag = .linux,
+    //     .abi = .musln32,
+    // },
+    // .{
+    //     .cpu_arch = .mips64el,
+    //     .os_tag = .linux,
+    //     .abi = .musln32sf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8,
+    //     .os_tag = .linux,
+    //     .abi = .musln32,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8,
+    //     .os_tag = .linux,
+    //     .abi = .musln32sf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8el,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8el,
+    //     .os_tag = .linux,
+    //     .abi = .musln32,
+    // },
+    // .{
+    //     .cpu_arch = .mips64n8el,
+    //     .os_tag = .linux,
+    //     .abi = .musln32sf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6,
+    //     .os_tag = .linux,
+    //     .abi = .musln32,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6,
+    //     .os_tag = .linux,
+    //     .abi = .musln32sf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6el,
+    //     .os_tag = .linux,
+    //     .abi = .musl,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6el,
+    //     .os_tag = .linux,
+    //     .abi = .muslsf,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6el,
+    //     .os_tag = .linux,
+    //     .abi = .musln32,
+    // },
+    // .{
+    //     .cpu_arch = .mips64r6el,
+    //     .os_tag = .linux,
+    //     .abi = .musln32sf,
     // },
     .{
         .cpu_arch = .powerpc,
         .os_tag = .linux,
-        .abi = .musleabi,
+        .abi = .musl,
     },
     .{
         .cpu_arch = .powerpc,
         .os_tag = .linux,
-        .abi = .musleabihf,
+        .abi = .muslsf,
     },
     .{
         .cpu_arch = .powerpc64,
@@ -3581,19 +5356,34 @@ const libc_test_nsz_targets: []const std.Target.Query = &.{
         .os_tag = .linux,
         .abi = .musl,
     },
+    // .{
+    //     .cpu_arch = .riscv32,
+    //     .os_tag = .linux,
+    //     .abi = .muslf32,
+    // },
+    .{
+        .cpu_arch = .riscv32,
+        .os_tag = .linux,
+        .abi = .muslsf,
+    },
     .{
         .cpu_arch = .riscv64,
         .os_tag = .linux,
         .abi = .musl,
     },
+    // .{
+    //     .cpu_arch = .riscv64,
+    //     .os_tag = .linux,
+    //     .abi = .muslf32,
+    // },
+    .{
+        .cpu_arch = .riscv64,
+        .os_tag = .linux,
+        .abi = .muslsf,
+    },
     .{
         .cpu_arch = .s390x,
         .os_tag = .linux,
-        .abi = .musl,
-    },
-    .{
-        .cpu_arch = .wasm32,
-        .os_tag = .wasi,
         .abi = .musl,
     },
     .{

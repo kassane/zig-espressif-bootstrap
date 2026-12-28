@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const optimize: std.builtin.Optimize = .debug;
 
@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .target = b.graph.host,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
     exe.root_module.addAnonymousImport("my_pkg", .{ .root_source_file = b.path("pkg.zig") });
 

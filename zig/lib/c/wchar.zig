@@ -8,13 +8,12 @@ const symbol = @import("../c.zig").symbol;
 const c = std.c;
 
 comptime {
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isMuslLibC()) {
         symbol(&wmemchr, "wmemchr");
         symbol(&wmemcmp, "wmemcmp");
         symbol(&wmemcpy, "wmemcpy");
         symbol(&wmemmove, "wmemmove");
         symbol(&wmemset, "wmemset");
-        symbol(&wcslen, "wcslen");
         symbol(&wcsnlen, "wcsnlen");
         symbol(&wcscmp, "wcscmp");
         symbol(&wcsncmp, "wcsncmp");
@@ -81,10 +80,6 @@ fn wmemset(dest: [*]wchar_t, elem: wchar_t, len: usize) callconv(.c) [*]wchar_t 
     return dest;
 }
 
-fn wcslen(str: [*:0]const wchar_t) callconv(.c) usize {
-    return std.mem.len(str);
-}
-
 fn wcsnlen(str: [*:0]const wchar_t, max: usize) callconv(.c) usize {
     for (0..max) |i| {
         if (str[i] == 0) return i;
@@ -96,7 +91,7 @@ fn wcscmp(a: [*:0]const wchar_t, b: [*:0]const wchar_t) callconv(.c) c_int {
     return wcsncmp(a, b, std.math.maxInt(usize));
 }
 
-fn wcsncmp(a: [*:0]const wchar_t, b: [*:0]const wchar_t, max: usize) callconv(.c) c_int {
+fn wcsncmp(a: [*]const wchar_t, b: [*]const wchar_t, max: usize) callconv(.c) c_int {
     return switch (std.mem.boundedOrderZ(wchar_t, a, b, max)) {
         .eq => 0,
         .gt => 1,
@@ -142,30 +137,27 @@ fn wcsncat(noalias dst: [*:0]wchar_t, noalias src: [*:0]const wchar_t, max: usiz
     return dst[0..(dst_len + copying_len) :0].ptr;
 }
 
-fn wcschr(str: [*:0]const wchar_t, value: wchar_t) callconv(.c) ?[*:0]wchar_t {
-    const len = std.mem.len(str);
-
-    if (value == 0) return @constCast(str + len);
-    return @constCast(str[std.mem.findScalar(wchar_t, str[0..len], value) orelse return null ..]);
+fn wcschr(p: [*:0]const wchar_t, value: wchar_t) callconv(.c) ?[*:0]wchar_t {
+    const n = std.mem.findScalarSentinel(wchar_t, 0, p, value);
+    return if (p[n] == value) @constCast(p[n..]) else null;
 }
 
-fn wcsrchr(str: [*:0]const wchar_t, value: wchar_t) callconv(.c) ?[*:0]wchar_t {
-    // std.mem.len(str) + 1 to not special case '\0'
-    return @constCast(str[std.mem.findScalarLast(wchar_t, str[0..(std.mem.len(str) + 1)], value) orelse return null ..]);
+fn wcsrchr(p: [*:0]const wchar_t, value: wchar_t) callconv(.c) ?[*:0]wchar_t {
+    const n = std.mem.findScalarLastSentinel(wchar_t, 0, p, value);
+    return if (p[n] == value) @constCast(p[n..]) else null;
 }
 
-fn wcsspn(dst: [*:0]const wchar_t, values: [*:0]const wchar_t) callconv(.c) usize {
-    const dst_slice = std.mem.span(dst);
-    return std.mem.findNone(wchar_t, dst_slice, std.mem.span(values)) orelse dst_slice.len;
+fn wcsspn(p: [*:0]const wchar_t, values: [*:0]const wchar_t) callconv(.c) usize {
+    return std.mem.findNoneSentinel(wchar_t, 0, p, values);
 }
 
-fn wcscspn(dst: [*:0]const wchar_t, values: [*:0]const wchar_t) callconv(.c) usize {
-    const dst_slice = std.mem.span(dst);
-    return std.mem.findAny(wchar_t, dst_slice, std.mem.span(values)) orelse dst_slice.len;
+fn wcscspn(p: [*:0]const wchar_t, values: [*:0]const wchar_t) callconv(.c) usize {
+    return std.mem.findAnySentinel(wchar_t, 0, p, values);
 }
 
-fn wcspbrk(haystack: [*:0]const wchar_t, needle: [*:0]const wchar_t) callconv(.c) ?[*:0]wchar_t {
-    return @constCast(haystack[std.mem.findAny(wchar_t, std.mem.span(haystack), std.mem.span(needle)) orelse return null ..]);
+fn wcspbrk(p: [*:0]const wchar_t, values: [*:0]const wchar_t) callconv(.c) ?[*:0]wchar_t {
+    const index = std.c.wcscspn(p, values);
+    return if (p[index] == 0) null else @constCast(p[index..]);
 }
 
 fn wcstok(noalias maybe_str: ?[*:0]wchar_t, noalias values: [*:0]const wchar_t, noalias state: *?[*:0]wchar_t) callconv(.c) ?[*:0]wchar_t {
@@ -199,7 +191,7 @@ fn wcswcs(noalias haystack: [*:0]const wchar_t, noalias needle: [*:0]const wchar
 }
 
 fn wcsdup(str: [*:0]const wchar_t) callconv(.c) ?[*:0]wchar_t {
-    const len = wcslen(str);
+    const len = c.wcslen(str);
     const size = (len + 1) * @sizeOf(wchar_t);
     const d_opaque = c.malloc(size) orelse return null;
     const d: [*]wchar_t = @ptrCast(@alignCast(d_opaque));

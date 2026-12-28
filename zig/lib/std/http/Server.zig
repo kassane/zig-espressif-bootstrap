@@ -4,7 +4,7 @@ const std = @import("../std.zig");
 const http = std.http;
 const mem = std.mem;
 const Uri = std.Uri;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
@@ -30,6 +30,7 @@ pub fn init(in: *Reader, out: *Writer) Server {
             // Populated when `http.Reader.bodyReader` is called.
             .interface = undefined,
             .max_head_len = in.buffer.len,
+            .side = .request,
         },
         .out = out,
     };
@@ -253,6 +254,7 @@ pub const Request = struct {
                 .state = .received_head,
                 .interface = undefined,
                 .max_head_len = 4096,
+                .side = .request,
             },
             .out = undefined,
         };
@@ -592,7 +594,7 @@ pub const Request = struct {
         assert(request.server.reader.state == .received_head);
         assert(request.head.expect == null);
         request.head.invalidateStrings();
-        if (!request.head.method.requestHasBody()) return .ending;
+        if (request.head.method == .HEAD) return .ending;
         return request.server.reader.bodyReader(buffer, request.head.transfer_encoding, request.head.content_length);
     }
 
@@ -627,8 +629,7 @@ pub const Request = struct {
         const r = &request.server.reader;
         if (keep_alive and request.head.keep_alive) switch (r.state) {
             .received_head => {
-                if (request.head.method.requestHasBody()) {
-                    assert(request.head.transfer_encoding != .none or request.head.content_length != null);
+                if (request.head.transfer_encoding != .none or request.head.content_length != null) {
                     const reader_interface = request.readerExpectContinue(&.{}) catch return false;
                     _ = reader_interface.discardRemaining() catch return false;
                     assert(r.state == .ready);
@@ -656,7 +657,7 @@ pub const WebSocket = struct {
     input: *Reader,
     output: *Writer,
 
-    pub const Header0 = packed struct(u8) {
+    pub const Header0 = bitpack struct(u8) {
         opcode: Opcode,
         rsv3: u1 = 0,
         rsv2: u1 = 0,
@@ -664,7 +665,7 @@ pub const WebSocket = struct {
         fin: bool,
     };
 
-    pub const Header1 = packed struct(u8) {
+    pub const Header1 = bitpack struct(u8) {
         payload_len: enum(u7) {
             len16 = 126,
             len64 = 127,

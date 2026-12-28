@@ -2,7 +2,7 @@ const builtin = @import("builtin");
 const native_os = builtin.os.tag;
 const std = @import("../std.zig");
 const Io = std.Io;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 pub const HostName = @import("net/HostName.zig");
 
@@ -47,7 +47,6 @@ pub const Protocol = enum(u32) {
 /// Windows 10 added support for unix sockets in build 17063, redstone 4 is the
 /// first release to support them.
 pub const has_unix_sockets = switch (native_os) {
-    .windows => builtin.os.version_range.windows.isAtLeast(.win10_rs4) orelse false,
     .wasi => false,
     else => true,
 };
@@ -316,7 +315,7 @@ pub const IpAddress = union(enum) {
         ConnectionResetByPeer,
         HostUnreachable,
         NetworkUnreachable,
-        Timeout,
+        ConnectionTimedOut,
         /// One of the `ConnectOptions` is not supported by the Io
         /// implementation.
         OptionUnsupported,
@@ -376,7 +375,7 @@ pub const Ip4Address = struct {
 
     /// Given an `IpAddress`, converts it to an `Ip4Address` directly, or from
     /// an IPv4-mapped IPv6 address, or returns `null`.
-    pub fn fromAny(addr: IpAddress) ?Ip6Address {
+    pub fn fromAny(addr: IpAddress) ?Ip4Address {
         return switch (addr) {
             .ip4 => |ip4| ip4,
             .ip6 => |ip6| fromIp6(ip6),
@@ -501,18 +500,34 @@ pub const Ip6Address = struct {
             overflow: usize,
         };
 
-        pub fn parse(text: []const u8) Parsed {
+        pub fn parse(text_in: []const u8) Parsed {
+            var text: []const u8 = text_in; // so we can alias v4_amended if needed
             if (text.len < 2) return .incomplete;
-            const ip4_prefix = "::ffff:";
-            if (std.ascii.startsWithIgnoreCase(text, ip4_prefix)) {
-                const parsed = Ip4Address.parse(text[ip4_prefix.len..], 0) catch
-                    return .{ .invalid_ip4_mapping = ip4_prefix.len };
-                const b = parsed.bytes;
-                return .{ .success = .{
-                    .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, b[0], b[1], b[2], b[3] },
-                    .interface_name = null,
-                } };
+
+            // Pre-processing for trailing :IPv4 - If there is no "%iface", and
+            // the part after the last ':' has a '.', parse it as ipv4 and
+            // convert to IPv6 ASCII text in v4_amended as the new "text"
+            var v4_amended: [(8 * 4) + 7]u8 = undefined;
+            if (std.mem.findScalar(u8, text, '%') == null) {
+                const first_parts, const last_part = std.mem.cutScalarLast(u8, text, ':') orelse
+                    return .incomplete;
+                if (std.mem.findScalar(u8, last_part, '.')) |_| {
+                    if (first_parts.len > (6 * 4) + 5) // hhhh:hhhh:hhhh:hhhh:hhhh:hhhh
+                        return .{ .invalid_ip4_mapping = first_parts.len };
+                    const parsed = Ip4Address.parse(last_part, 0) catch
+                        return .{ .invalid_ip4_mapping = first_parts.len + 1 };
+                    @memcpy(v4_amended[0..first_parts.len], first_parts);
+                    const v4_part = v4_amended[first_parts.len..][0..10];
+                    v4_part[0] = ':';
+                    @memcpy(v4_part[1..3], &std.fmt.hex(parsed.bytes[0]));
+                    @memcpy(v4_part[3..5], &std.fmt.hex(parsed.bytes[1]));
+                    v4_part[5] = ':';
+                    @memcpy(v4_part[6..8], &std.fmt.hex(parsed.bytes[2]));
+                    @memcpy(v4_part[8..10], &std.fmt.hex(parsed.bytes[3]));
+                    text = v4_amended[0 .. first_parts.len + 10];
+                }
             }
+
             // Has to be u16 elements to handle 3-digit hex numbers from compression.
             var parts: [8]u16 = @splat(0);
             var parts_i: u8 = 0;
@@ -608,59 +623,60 @@ pub const Ip6Address = struct {
 
         pub fn format(u: *const Unresolved, w: *Io.Writer) Io.Writer.Error!void {
             const bytes = &u.bytes;
-            if (std.mem.eql(u8, bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) {
-                try w.print("::ffff:{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
-            } else {
-                const parts: [8]u16 = .{
-                    std.mem.readInt(u16, bytes[0..2], .big),
-                    std.mem.readInt(u16, bytes[2..4], .big),
-                    std.mem.readInt(u16, bytes[4..6], .big),
-                    std.mem.readInt(u16, bytes[6..8], .big),
-                    std.mem.readInt(u16, bytes[8..10], .big),
-                    std.mem.readInt(u16, bytes[10..12], .big),
-                    std.mem.readInt(u16, bytes[12..14], .big),
-                    std.mem.readInt(u16, bytes[14..16], .big),
-                };
+            if (std.mem.eql(u8, bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff }))
+                return w.print("::ffff:{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
+            if (std.mem.eql(u8, bytes[0..12], &[_]u8{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 }))
+                return w.print("64:ff9b::{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
 
-                // Find the longest zero run
-                var longest_start: usize = 8;
-                var longest_len: usize = 0;
-                var current_start: usize = 0;
-                var current_len: usize = 0;
+            const parts: [8]u16 = .{
+                std.mem.readInt(u16, bytes[0..2], .big),
+                std.mem.readInt(u16, bytes[2..4], .big),
+                std.mem.readInt(u16, bytes[4..6], .big),
+                std.mem.readInt(u16, bytes[6..8], .big),
+                std.mem.readInt(u16, bytes[8..10], .big),
+                std.mem.readInt(u16, bytes[10..12], .big),
+                std.mem.readInt(u16, bytes[12..14], .big),
+                std.mem.readInt(u16, bytes[14..16], .big),
+            };
 
-                for (parts, 0..) |part, i| {
-                    if (part == 0) {
-                        if (current_len == 0) {
-                            current_start = i;
-                        }
-                        current_len += 1;
-                        if (current_len > longest_len) {
-                            longest_start = current_start;
-                            longest_len = current_len;
-                        }
-                    } else {
-                        current_len = 0;
+            // Find the longest zero run
+            var longest_start: usize = 8;
+            var longest_len: usize = 0;
+            var current_start: usize = 0;
+            var current_len: usize = 0;
+
+            for (parts, 0..) |part, i| {
+                if (part == 0) {
+                    if (current_len == 0) {
+                        current_start = i;
                     }
+                    current_len += 1;
+                    if (current_len > longest_len) {
+                        longest_start = current_start;
+                        longest_len = current_len;
+                    }
+                } else {
+                    current_len = 0;
                 }
+            }
 
-                // Only compress if the longest zero run is 2 or more
-                if (longest_len < 2) {
-                    longest_start = 8;
-                    longest_len = 0;
+            // Only compress if the longest zero run is 2 or more
+            if (longest_len < 2) {
+                longest_start = 8;
+                longest_len = 0;
+            }
+
+            var i: usize = 0;
+            while (parts.len - i != 0) : (i += 1) {
+                if (i == longest_start) {
+                    // Emit "::" for the longest zero run
+                    try w.writeAll(if (i == 0) "::" else ":");
+                    i += longest_len - 1; // Skip the compressed range
+                    continue;
                 }
-
-                var i: usize = 0;
-                while (parts.len - i != 0) : (i += 1) {
-                    if (i == longest_start) {
-                        // Emit "::" for the longest zero run
-                        try w.writeAll(if (i == 0) "::" else ":");
-                        i += longest_len - 1; // Skip the compressed range
-                        continue;
-                    }
-                    try w.print("{x}", .{parts[i]});
-                    if (i != parts.len - 1) {
-                        try w.writeAll(":");
-                    }
+                try w.print("{x}", .{parts[i]});
+                if (i != parts.len - 1) {
+                    try w.writeAll(":");
                 }
             }
             if (u.interface_name) |n| try w.print("%{s}", .{n});
@@ -917,7 +933,7 @@ pub const UnixAddress = struct {
     }
 };
 
-pub const ReceiveFlags = packed struct(u8) {
+pub const ReceiveFlags = bitpack struct(u8) {
     oob: bool = false,
     peek: bool = false,
     trunc: bool = false,
@@ -943,7 +959,7 @@ pub const IncomingMessage = struct {
         .flags = undefined,
     };
 
-    pub const Flags = packed struct(u8) {
+    pub const Flags = bitpack struct(u8) {
         /// indicates end-of-record; the data returned completed a record
         /// (generally used with sockets of type SOCK_SEQPACKET).
         eor: bool,
@@ -971,7 +987,7 @@ pub const OutgoingMessage = struct {
     control: []const u8 = &.{},
 };
 
-pub const SendFlags = packed struct(u8) {
+pub const SendFlags = bitpack struct(u8) {
     confirm: bool = false,
     dont_route: bool = false,
     eor: bool = false,
@@ -999,7 +1015,12 @@ pub const Interface = struct {
     pub const Name = struct {
         bytes: [max_len:0]u8,
 
-        pub const max_len = if (@TypeOf(std.posix.IFNAMESIZE) == void) 0 else std.posix.IFNAMESIZE - 1;
+        pub const max_len = if (native_os == .windows)
+            std.os.windows.IF.MAX_STRING_SIZE
+        else if (@TypeOf(std.posix.IFNAMESIZE) == void)
+            0
+        else
+            std.posix.IFNAMESIZE - 1;
 
         pub fn toSlice(n: *const Name) []const u8 {
             return std.mem.sliceTo(&n.bytes, 0);
@@ -1077,7 +1098,7 @@ pub const Socket = struct {
 
     /// Underlying platform-defined type which may or may not be
     /// interchangeable with a file system file descriptor.
-    pub const Handle = std.posix.fd_t;
+    pub const Handle = if (native_os == .windows) std.os.windows.HANDLE else std.posix.fd_t;
 
     /// Leaves `address` in a valid state.
     pub fn close(s: *const Socket, io: Io) void {
@@ -1283,11 +1304,10 @@ pub const Stream = struct {
     /// This is a low-level API that calls the `Io` interface function directly.
     /// For a higher level API, see `reader`.
     pub fn read(s: *const Stream, io: Io, data: [][]u8) Reader.Error!usize {
-        const rc, _ = try (try io.operate(.{ .net_read = .{
+        return (try (try io.operate(.{ .net_read = .{
             .socket_handle = s.socket.handle,
             .data = data,
-        } })).net_read;
-        return rc;
+        } })).net_read).data_len;
     }
 
     /// Read with control data.
@@ -1501,7 +1521,7 @@ pub const Stream = struct {
     }
 };
 
-pub const cmsg_align = if (@TypeOf(std.posix.cmsg_align) == void) 1 else std.posix.cmsg_align;
+pub const cmsg_align = if (native_os == .windows or @TypeOf(std.posix.cmsg_align) == void) 1 else std.posix.cmsg_align;
 /// Utility Functions for interacting with POSIX socket control messages.
 /// See also https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_socket.h.html
 pub const cmsg = struct {
@@ -1529,7 +1549,7 @@ pub const cmsg = struct {
         control: []align(cmsg_align) u8,
 
         pub const Message = struct {
-            header: *cmsghdr,
+            header: *align(cmsg_align) cmsghdr,
             data: []align(cmsg_align) u8,
         };
 
@@ -1557,30 +1577,7 @@ pub const Server = struct {
         s.* = undefined;
     }
 
-    pub const AcceptError = error{
-        /// The per-process limit on the number of open file descriptors has been reached.
-        ProcessFdQuotaExceeded,
-        /// The system-wide limit on the total number of open files has been reached.
-        SystemFdQuotaExceeded,
-        /// Not enough free memory. This often means that the memory allocation is limited
-        /// by the socket buffer limits, not by the system memory.
-        SystemResources,
-        /// Either `listen` was never called, or `shutdown` was called (possibly while
-        /// this call was blocking). This allows `shutdown` to be used as a concurrent
-        /// cancellation mechanism.
-        SocketNotListening,
-        /// The network subsystem has failed.
-        NetworkDown,
-        /// No connection is already queued and ready to be accepted, and
-        /// the socket is configured as non-blocking.
-        WouldBlock,
-        /// An incoming connection was indicated, but was subsequently terminated by the
-        /// remote peer prior to accepting the call.
-        ConnectionAborted,
-        /// Firewall rules forbid connection.
-        BlockedByFirewall,
-        ProtocolFailure,
-    } || Io.UnexpectedError || Io.Cancelable;
+    pub const AcceptError = Io.Operation.NetAccept.Error || Io.Cancelable;
 
     pub const AcceptOptions = switch (native_os) {
         .windows => struct { mode: Socket.Mode, protocol: ?Protocol },
@@ -1589,7 +1586,10 @@ pub const Server = struct {
 
     /// Blocks until a client connects to the server.
     pub fn accept(s: *Server, io: Io) AcceptError!Stream {
-        return .{ .socket = try io.vtable.netAccept(io.userdata, s.socket.handle, s.options) };
+        return .{ .socket = try (try io.operate(.{ .net_accept = .{
+            .socket_handle = s.socket.handle,
+            .options = s.options,
+        } })).net_accept };
     }
 };
 
@@ -1603,6 +1603,13 @@ test "parsing IPv6 addresses" {
     try testIp6Parse("fe80::abcd:ef12%3");
     try testIp6Parse("ff02::");
     try testIp6Parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+    try testIp6Parse("::ffff:192.0.2.1"); // IPv4 Mapped
+    try testIp6Parse("64:ff9b::192.0.2.1"); // RFC 6052 Well-Known Prefix
+    try testIp6Parse("fe80::e0e:76ff:fed4:cf22%iface.123"); // edge case for :ipv4 parsing
+    try testIp6ParseTransform("::c000:201", "::192.0.2.1"); // Deprecated "IPv4 Compatible"
+    try testIp6ParseTransform("::ffff:192.0.2.1", "::ffff:c000:201"); // Non-canonical in Mapped
+    try testIp6ParseTransform("2001:db8::c000:201", "2001:db8::192.0.2.1"); // arbitrary prefix
+    try testIp6ParseTransform("2001:db8::201", "2001:db8::0.0.2.1"); // Compression+:IPv4 edge case
 }
 test "IpAddress.setPort works" {
     var addr: IpAddress = .{ .ip4 = undefined };

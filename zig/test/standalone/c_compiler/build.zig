@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     add(b, test_step, "test_c_debug", "test_cpp_debug", .debug);
     add(b, test_step, "test_c_fast", "test_cpp_fast", .fast);
@@ -27,7 +27,7 @@ fn add(
     c_mod.addCSourceFile(.{ .file = b.path("test.c"), .flags = &[0][]const u8{} });
     c_mod.link_libc = true;
 
-    const exe_c = b.addExecutable(.{ .name = c_name, .root_module = c_mod });
+    const exe_c = b.addExecutable(.{ .name = c_name, .root_module = c_mod, .zig_lib_dir = b.path("../../../lib") });
 
     const cpp_mod = b.createModule(.{
         .optimize = optimize,
@@ -36,9 +36,9 @@ fn add(
     cpp_mod.addCSourceFile(.{ .file = b.path("test.cpp"), .flags = &[0][]const u8{} });
     cpp_mod.link_libcpp = true;
 
-    const exe_cpp = b.addExecutable(.{ .name = cpp_name, .root_module = cpp_mod });
+    const exe_cpp = b.addExecutable(.{ .name = cpp_name, .root_module = cpp_mod, .zig_lib_dir = b.path("../../../lib") });
 
-    b.default_step.dependOn(&exe_cpp.step);
+    test_step.dependOn(&exe_cpp.step);
 
     switch (target.result.os.tag) {
         .windows => {

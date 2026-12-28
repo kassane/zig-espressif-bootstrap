@@ -1,4 +1,5 @@
 const std = @import("../../std.zig");
+const assert = std.safety.assert;
 
 pub const AbbrevOp = union(enum) {
     literal: u32, // 0
@@ -19,7 +20,8 @@ pub fn BitcodeWriter(comptime types: []const type) type {
     return struct {
         const BcWriter = @This();
 
-        buffer: std.array_list.Managed(u32),
+        buffer: std.ArrayList(u32),
+        allocator: std.mem.Allocator,
         bit_buffer: u32 = 0,
         bit_count: u5 = 0,
 
@@ -31,27 +33,30 @@ pub fn BitcodeWriter(comptime types: []const type) type {
 
         pub fn init(allocator: std.mem.Allocator, widths: [types.len]u16) BcWriter {
             return .{
-                .buffer = std.array_list.Managed(u32).init(allocator),
+                .buffer = .empty,
+                .allocator = allocator,
                 .widths = widths,
             };
         }
 
-        pub fn deinit(self: BcWriter) void {
-            self.buffer.deinit();
+        pub fn deinit(self: *BcWriter) void {
+            self.buffer.deinit(self.allocator);
         }
 
         pub fn toOwnedSlice(self: *BcWriter) Error![]const u32 {
-            std.debug.assert(self.bit_count == 0);
-            return self.buffer.toOwnedSlice();
+            assert(self.bit_count == 0);
+            return self.buffer.toOwnedSlice(self.allocator);
         }
 
         pub fn length(self: BcWriter) usize {
-            std.debug.assert(self.bit_count == 0);
+            assert(self.bit_count == 0);
             return self.buffer.items.len;
         }
 
         pub fn writeBits(self: *BcWriter, value: anytype, bits: u16) Error!void {
             if (bits == 0) return;
+
+            const allocator = self.allocator;
 
             var in_buffer = bufValue(value, 32);
             var in_bits = bits;
@@ -68,13 +73,13 @@ pub fn BitcodeWriter(comptime types: []const type) type {
                 in_bits -= n;
 
                 if (self.bit_count != 0) return;
-                try self.buffer.append(std.mem.nativeToLittle(u32, self.bit_buffer));
+                try self.buffer.append(allocator, std.mem.nativeToLittle(u32, self.bit_buffer));
                 self.bit_buffer = 0;
             }
 
             // Write 32-bit chunks of input bits
             while (in_bits >= 32) {
-                try self.buffer.append(std.mem.nativeToLittle(u32, @truncate(in_buffer)));
+                try self.buffer.append(allocator, std.mem.nativeToLittle(u32, @truncate(in_buffer)));
 
                 in_buffer >>= 31;
                 in_buffer >>= 1;
@@ -90,7 +95,7 @@ pub fn BitcodeWriter(comptime types: []const type) type {
 
         pub fn writeVbr(self: *BcWriter, value: anytype, comptime vbr_bits: usize) Error!void {
             comptime {
-                std.debug.assert(vbr_bits > 1);
+                assert(vbr_bits > 1);
                 if (@bitSizeOf(@TypeOf(value)) > 64) @compileError("Unsupported VBR block type: " ++ @typeName(@TypeOf(value)));
             }
 
@@ -102,7 +107,7 @@ pub fn BitcodeWriter(comptime types: []const type) type {
             // If input is larger than one VBR block can store
             // then store vbr_bits - 1 bits and a continue bit
             while (in_buffer > mask) {
-                try self.writeBits(in_buffer & mask | continue_bit, vbr_bits);
+                try self.writeBits((in_buffer & mask) | continue_bit, vbr_bits);
                 in_buffer >>= @intCast(vbr_bits - 1);
             }
 
@@ -112,7 +117,7 @@ pub fn BitcodeWriter(comptime types: []const type) type {
 
         pub fn bitsVbr(value: anytype, comptime vbr_bits: usize) u16 {
             comptime {
-                std.debug.assert(vbr_bits > 1);
+                assert(vbr_bits > 1);
                 if (@bitSizeOf(@TypeOf(value)) > 64) @compileError("Unsupported VBR block type: " ++ @typeName(@TypeOf(value)));
             }
 
@@ -141,7 +146,7 @@ pub fn BitcodeWriter(comptime types: []const type) type {
 
         pub fn writeBlob(self: *BcWriter, blob: []const u8) Error!void {
             const blob_word_size = std.mem.alignForward(usize, blob.len, 4);
-            try self.buffer.ensureUnusedCapacity(blob_word_size + 1);
+            try self.buffer.ensureUnusedCapacity(self.allocator, blob_word_size + 1);
             self.alignTo32() catch unreachable;
 
             const slice = self.buffer.addManyAsSliceAssumeCapacity(blob_word_size / 4);
@@ -153,7 +158,7 @@ pub fn BitcodeWriter(comptime types: []const type) type {
         pub fn alignTo32(self: *BcWriter) Error!void {
             if (self.bit_count == 0) return;
 
-            try self.buffer.append(std.mem.nativeToLittle(u32, self.bit_buffer));
+            try self.buffer.append(self.allocator, std.mem.nativeToLittle(u32, self.bit_buffer));
             self.bit_buffer = 0;
             self.bit_count = 0;
         }
@@ -414,7 +419,7 @@ fn BufType(comptime T: type, comptime min_len: usize) type {
         .bool => u1,
         .@"struct" => |info| switch (info.layout) {
             .auto, .@"extern" => @compileError("Unsupported type: " ++ @typeName(T)),
-            .@"packed" => @Int(.unsigned, @bitSizeOf(T)),
+            .@"bitpack" => @Int(.unsigned, @bitSizeOf(T)),
         },
         else => @compileError("Unsupported type: " ++ @typeName(T)),
     })));

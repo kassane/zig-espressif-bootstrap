@@ -1,7 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 const CodeGen = @This();
 const codegen = @import("../../codegen.zig");
@@ -21,7 +21,7 @@ owner_nav: InternPool.Nav.Index,
 func_index: InternPool.Index,
 mir_instructions: std.MultiArrayList(Mir.Inst),
 /// Contains extra data for MIR
-mir_extra: std.ArrayListUnmanaged(u32),
+mir_extra: std.ArrayList(u32),
 
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
     return comptime &.initMany(&.{
@@ -38,6 +38,9 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_packed_agg_field_val,
         .expand_packed_aggregate_init,
         .expand_array_to_vector,
+        .expand_ptr_elem_val,
+        .expand_array_to_slice,
+        .expand_loop_switch_br,
 
         .scalarize_add,
         .scalarize_add_optimized,
@@ -419,6 +422,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) codegen.Error!void {
         .legalize_vec_store_elem,
         .legalize_vec_elem_val,
         .legalize_compiler_rt_call,
+        .freeze,
         => |tag| return cg.fail("TODO: implement spork8 inst: {t}", .{tag}),
 
         .unreach => cg.airUnreachable(inst),

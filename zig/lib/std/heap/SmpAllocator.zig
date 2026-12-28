@@ -1,4 +1,4 @@
-//! An allocator that is designed for ReleaseFast optimization mode, with
+//! An allocator that is designed for -Ofast optimization mode, with
 //! multi-threading enabled.
 //!
 //! This allocator is a singleton; it uses global state and only one should be
@@ -31,7 +31,7 @@ const SmpAllocator = @This();
 const builtin = @import("builtin");
 
 const std = @import("../std.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 const math = std.math;
 const Allocator = std.mem.Allocator;

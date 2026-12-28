@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const std = @import("../../../std.zig");
 const Io = std.Io;
 const mem = std.mem;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const linux = std.os.linux;
 
@@ -11,8 +11,8 @@ const IoUring = std.os.linux.IoUring;
 const BufferGroup = IoUring.BufferGroup;
 
 const posix = std.posix;
-const iovec = posix.iovec;
-const iovec_const = posix.iovec_const;
+const iovec = linux.iovec;
+const iovec_const = linux.iovec_const;
 
 comptime {
     assert(builtin.os.tag == .linux);
@@ -67,7 +67,9 @@ test "nop" {
     try testing.expectEqual(@as(u32, 1), ring.sq_ready());
     try testing.expectEqual(@as(u32, 0), ring.cq_ready());
 
+    try testing.expectEqual(@as(u32, 0), ring.sq_space_left());
     try testing.expectEqual(@as(u32, 1), try ring.submit());
+    try testing.expectEqual(@as(u32, 1), ring.sq_space_left());
     try testing.expectEqual(@as(u32, 1), ring.sq.sqe_head);
     try testing.expectEqual(@as(u32, 1), ring.sq.sqe_tail);
     try testing.expectEqual(@as(u32, 1), ring.sq.tail.*);
@@ -874,6 +876,46 @@ test "statx" {
 
     try testing.expect(buf.mask.SIZE);
     try testing.expectEqual(@as(u64, 6), buf.size);
+}
+
+test "cancel_fd" {
+    const entries: u16 = 32;
+    var io_ring = IoUring.init(entries, 0) catch |err| switch (err) {
+        error.SystemOutdated => return error.SkipZigTest,
+        error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    defer io_ring.deinit();
+
+    const read_flags = 0;
+    var buffer: [8]u8 = undefined;
+    const total_reads: u16 = entries - 1;
+
+    // Submit all reads and one cancel_fd.
+    for (0..total_reads) |i| {
+        _ = try io_ring.read(i, linux.STDIN_FILENO, .{ .buffer = &buffer }, read_flags);
+    }
+    const cancel_user_data: u64 = total_reads;
+    _ = try io_ring.cancel_fd(cancel_user_data, linux.STDIN_FILENO, linux.IORING_ASYNC_CANCEL_ALL);
+
+    const submitted_count = try io_ring.submit();
+    try std.testing.expectEqual(@as(u32, entries), submitted_count);
+
+    for (0..entries) |_| {
+        const cqe = try io_ring.copy_cqe();
+        if (cqe.user_data == cancel_user_data) {
+            try std.testing.expectEqual(linux.E.SUCCESS, cqe.err());
+            try std.testing.expectEqual(@as(i32, total_reads), cqe.res);
+        } else {
+            try std.testing.expect(cqe.user_data < total_reads);
+            try std.testing.expectEqual(linux.E.CANCELED, cqe.err());
+        }
+    }
+
+    // Ensures that we've reaped all the CQEs.
+    var cqes: [1]linux.io_uring_cqe = undefined;
+    const copied_cqes = try io_ring.copy_cqes(&cqes, 0);
+    try std.testing.expectEqual(@as(u32, 0), copied_cqes);
 }
 
 test "accept/connect/recv/cancel" {
@@ -2406,8 +2448,6 @@ test "copy_cqes with wrapping sq.cqes buffer" {
 }
 
 test "bind/listen/connect" {
-    if (builtin.cpu.arch == .s390x) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/25956
-
     var ring = IoUring.init(4, 0) catch |err| switch (err) {
         error.SystemOutdated => return error.SkipZigTest,
         error.PermissionDenied => return error.SkipZigTest,

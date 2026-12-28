@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "depend_on_main_mod",
         .root_module = main_mod,
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     const run_cmd = b.addRunArtifact(exe);

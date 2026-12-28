@@ -1,5 +1,5 @@
 //! Based on wrapping a stateless Zig Allocator implementation, appropriate for:
-//! - ReleaseFast and ReleaseSmall optimization modes, with multi-threading
+//! - `fast` and `small` optimization modes, with multi-threading
 //!   enabled.
 //! - WebAssembly or Linux in single-threaded release modes.
 //!
@@ -15,7 +15,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Alignment = std.mem.Alignment;
 const alignment_bytes = @max(@alignOf(std.c.max_align_t), @sizeOf(Header));
 const alignment: Alignment = .fromByteUnits(alignment_bytes);
@@ -48,7 +48,7 @@ const vtable = switch (builtin.cpu.arch) {
 
 /// Needed because libc memory allocators don't provide old alignment and size
 /// which are required by Zig memory allocators.
-const Header = packed struct(u64) {
+const Header = bitpack struct(u64) {
     alignment: Alignment,
     /// Does not include the extra alignment bytes added.
     size: Size,

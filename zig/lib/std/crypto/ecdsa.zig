@@ -1,5 +1,9 @@
+const builtin = @import("builtin");
+
 const std = @import("std");
+const assert = std.safety.assert;
 const crypto = std.crypto;
+const asn1 = crypto.codecs.asn1;
 const fmt = std.fmt;
 const mem = std.mem;
 const sha3 = crypto.hash.sha3;
@@ -136,56 +140,22 @@ pub fn Ecdsa(comptime C: type, comptime H: type) type {
             /// The maximum length of the DER encoding is der_encoded_length_max.
             /// The function returns a slice, that can be shorter than der_encoded_length_max.
             pub fn toDer(sig: Signature, buf: *[der_encoded_length_max]u8) []u8 {
-                var w: std.Io.Writer = .fixed(buf);
-                const sig_r = mem.trimStart(u8, &sig.r, &.{0});
-                const sig_s = mem.trimStart(u8, &sig.s, &.{0});
-                const r_len = @as(u8, @intCast(sig_r.len + (sig_r[0] >> 7)));
-                const s_len = @as(u8, @intCast(sig_s.len + (sig_s[0] >> 7)));
-                const seq_len = @as(u8, @intCast(2 + r_len + 2 + s_len));
-                w.writeAll(&[_]u8{ 0x30, seq_len }) catch unreachable;
-                w.writeAll(&[_]u8{ 0x02, r_len }) catch unreachable;
-                if (sig_r[0] >> 7 != 0) {
-                    w.writeByte(0x00) catch unreachable;
-                }
-                w.writeAll(sig_r) catch unreachable;
-                w.writeAll(&[_]u8{ 0x02, s_len }) catch unreachable;
-                if (sig_s[0] >> 7 != 0) {
-                    w.writeByte(0x00) catch unreachable;
-                }
-                w.writeAll(sig_s) catch unreachable;
-                return w.buffered();
+                var e: asn1.der.Encoder = .initBuffer(buf);
+                e.any(DerSignature{ .r = .{ .bytes = &sig.r }, .s = .{ .bytes = &sig.s } }) catch unreachable;
+                const len = e.buffer.data.len;
+                @memmove(buf[0..len], e.buffer.data);
+                return buf[0..len];
             }
 
-            // Read a DER-encoded integer.
-            fn readDerInt(out: []u8, reader: *std.Io.Reader) EncodingError!void {
-                const buf = reader.takeArray(2) catch return error.InvalidEncoding;
-                if (buf[0] != 0x02) return error.InvalidEncoding;
-                var expected_len: usize = buf[1];
-                if (expected_len == 0 or expected_len > 1 + out.len) return error.InvalidEncoding;
-                var has_top_bit = false;
-                if (expected_len == 1 + out.len) {
-                    if ((reader.takeByte() catch return error.InvalidEncoding) != 0) return error.InvalidEncoding;
-                    expected_len -= 1;
-                    has_top_bit = true;
-                }
-                const out_slice = out[out.len - expected_len ..];
-                reader.readSliceAll(out_slice) catch return error.InvalidEncoding;
-                if (@intFromBool(has_top_bit) != out[0] >> 7) return error.InvalidEncoding;
-            }
+            const DerSignature = struct { r: asn1.Unsigned, s: asn1.Unsigned };
 
             /// Create a signature from a DER representation.
             /// Returns InvalidEncoding if the DER encoding is invalid.
             pub fn fromDer(der: []const u8) EncodingError!Signature {
-                var sig: Signature = mem.zeroInit(Signature, .{});
-                var reader: std.Io.Reader = .fixed(der);
-                const buf = reader.takeArray(2) catch return error.InvalidEncoding;
-                if (buf[0] != 0x30 or @as(usize, buf[1]) + 2 != der.len) {
-                    return error.InvalidEncoding;
-                }
-                try readDerInt(&sig.r, &reader);
-                try readDerInt(&sig.s, &reader);
-                if (reader.seek != der.len) return error.InvalidEncoding;
-
+                const d = asn1.der.decode(DerSignature, der) catch return error.InvalidEncoding;
+                var sig: Signature = undefined;
+                d.r.copyPadded(&sig.r) catch return error.InvalidEncoding;
+                d.s.copyPadded(&sig.s) catch return error.InvalidEncoding;
                 return sig;
             }
         };
@@ -216,7 +186,7 @@ pub fn Ecdsa(comptime C: type, comptime H: type) type {
                 const h_len = @max(Hash.digest_length, scalar_encoded_length);
                 var h: [h_len]u8 = @as([h_len - Hash.digest_length]u8, @splat(0)) ++ msg_hash;
 
-                std.debug.assert(h.len >= scalar_encoded_length);
+                assert(h.len >= scalar_encoded_length);
                 const z = reduceToScalar(scalar_encoded_length, h[0..scalar_encoded_length].*);
 
                 const k = deterministicScalar(msg_hash, self.secret_key.bytes, self.noise);
@@ -293,7 +263,7 @@ pub fn Ecdsa(comptime C: type, comptime H: type) type {
 
                 const Fe = Curve.Fe;
                 const n = Curve.scalar.field_order;
-                comptime std.debug.assert(n < Fe.field_order and Fe.field_order < 2 * n);
+                comptime assert(n < Fe.field_order and Fe.field_order < 2 * n);
                 const r = Fe.fromBytes(self.r.toBytes(.little), .little) catch unreachable;
                 if (v.x.equivalent(r.mul(v.z))) return;
                 if (r.toInt() < Fe.field_order - n) {
@@ -439,6 +409,8 @@ test "Basic operations over EcdsaP384Sha384" {
 }
 
 test "Basic operations over Secp256k1" {
+    if (builtin.zig_backend == .stage2_llvm and builtin.target.cpu.arch.isPowerpc64()) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/37121
+
     const io = testing.io;
     const Scheme = EcdsaSecp256k1Sha256oSha256;
     const kp = Scheme.KeyPair.generate(io);
@@ -529,6 +501,23 @@ test "Prehashed message operations" {
     const regular_sig = try kp.sign(msg, null);
     try regular_sig.verifyPrehashed(msg_hash, kp.public_key);
     try sig.verify(msg, kp.public_key);
+}
+
+test "DER decoding edge cases" {
+    const Scheme = EcdsaP256Sha256;
+    const negative_r = [_]u8{ 0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01 };
+    const padded_r = [_]u8{ 0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01 };
+    try testing.expectError(error.InvalidEncoding, Scheme.Signature.fromDer(&negative_r));
+    try testing.expectError(error.InvalidEncoding, Scheme.Signature.fromDer(&padded_r));
+
+    const raw: [Scheme.Signature.encoded_length]u8 = @splat(0);
+    const sig = Scheme.Signature.fromBytes(raw);
+    var der: [Scheme.Signature.der_encoded_length_max]u8 = undefined;
+    try testing.expectEqualSlices(
+        u8,
+        &.{ 0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00 },
+        sig.toDer(&der),
+    );
 }
 
 const TestVector = struct {

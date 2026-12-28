@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Path = std.Build.Cache.Path;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Zcu = @import("../Zcu.zig");
 const InternPool = @import("../InternPool.zig");
 const Compilation = @import("../Compilation.zig");
@@ -218,11 +218,12 @@ pub fn flush(
         .linker = linker,
         .arena = arena,
         .id_bound = 1,
+        .nonsemantic_info = false,
         .navs = .empty,
         .symbols = .empty,
         .interned = .empty,
         .variables = .empty,
-        .function_references = .empty,
+        .fn_refs = .empty,
         .entry_points = .empty,
         .deps = .empty,
         .scratch = .empty,

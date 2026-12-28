@@ -5,6 +5,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
+const assert = std.safety.assert;
 const blake2 = crypto.hash.blake2;
 const crypto = std.crypto;
 const Io = std.Io;
@@ -12,7 +13,7 @@ const mem = std.mem;
 const phc_format = pwhash.phc_format;
 const pwhash = crypto.pwhash;
 const Blake2b512 = blake2.Blake2b512;
-const Blocks = std.array_list.AlignedManaged([block_length]u64, .@"16");
+const Blocks = std.array_list.Aligned([block_length]u64, .@"16");
 const H0 = [Blake2b512.digest_length + 8]u8;
 
 const EncodingError = crypto.errors.EncodingError;
@@ -97,7 +98,7 @@ pub const Params = struct {
     /// Create parameters from ops and mem limits, where mem_limit given in bytes
     pub fn fromLimits(ops_limit: u32, mem_limit: usize) Self {
         const m = mem_limit / 1024;
-        std.debug.assert(m <= max_int);
+        assert(m <= max_int);
         return .{ .t = ops_limit, .m = @as(u32, @intCast(m)), .p = 1 };
     }
 };
@@ -127,12 +128,12 @@ fn initHash(
     b2.update(&tmp);
     b2.update(salt);
     const secret = params.secret orelse "";
-    std.debug.assert(secret.len <= max_int);
+    assert(secret.len <= max_int);
     mem.writeInt(u32, &tmp, @as(u32, @intCast(secret.len)), .little);
     b2.update(&tmp);
     b2.update(secret);
     const ad = params.ad orelse "";
-    std.debug.assert(ad.len <= max_int);
+    assert(ad.len <= max_int);
     mem.writeInt(u32, &tmp, @as(u32, @intCast(ad.len)), .little);
     b2.update(&tmp);
     b2.update(ad);
@@ -375,7 +376,7 @@ fn rotrVector(x: BlamkaVector, comptime n: comptime_int) BlamkaVector {
     return (x >> @splat(n)) | (x << @splat(64 - n));
 }
 
-// The `inline` is load-bearing: without it ReleaseSmall keeps this out of line
+// The `inline` is load-bearing: without it in -Osmall keeps this out of line
 // and shuffles the four vectors through memory across every call, costing
 // roughly 9% on  Apple Silicon.
 inline fn blamkaRound(a: *BlamkaVector, b: *BlamkaVector, c: *BlamkaVector, d: *BlamkaVector) void {
@@ -504,7 +505,7 @@ pub fn kdf(
     const memory = blockCount(params);
 
     var blocks = try Blocks.initCapacity(allocator, memory);
-    defer blocks.deinit();
+    defer blocks.deinit(allocator);
 
     const items = blocks.addManyAsSliceAssumeCapacity(memory);
 

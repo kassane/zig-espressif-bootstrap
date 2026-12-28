@@ -1,7 +1,7 @@
 const std = @import("std");
 const math = std.math;
 const mem = std.mem;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Air = @import("Air.zig");
 const StaticBitSet = std.bit_set.Static;
@@ -87,8 +87,9 @@ pub fn RegisterManager(
                 max_id = @max(elem_id, max_id);
             }
 
-            comptime var map: [max_id - min_id + 1]std.math.IntFittingRange(0, set.len) = @splat(set.len);
-            inline for (set, 0..) |elem, elem_index| map[comptime elem.id() - min_id] = elem_index;
+            comptime var wip_map: [max_id - min_id + 1]std.math.IntFittingRange(0, set.len) = @splat(set.len);
+            inline for (set, 0..) |elem, elem_index| wip_map[comptime elem.id() - min_id] = elem_index;
+            const map = wip_map;
 
             const id_index = reg.id() -% min_id;
             if (id_index >= map.len) return null;
@@ -170,10 +171,10 @@ pub fn RegisterManager(
             return RegisterLock{ .tracked_index = tracked_index };
         }
         pub fn lockRegAssumeUnused(self: *Self, reg: Register) RegisterLock {
-            return self.lockRegIndexAssumeUnused(indexOfRegIntoTracked(reg) orelse unreachable);
+            return self.lockRegIndexAssumeUnused(indexOfRegIntoTracked(reg).?);
         }
         pub fn lockKnownRegAssumeUnused(self: *Self, comptime reg: Register) RegisterLock {
-            return self.lockRegIndexAssumeUnused(indexOfKnownRegIntoTracked(reg) orelse unreachable);
+            return self.lockRegIndexAssumeUnused(indexOfKnownRegIntoTracked(reg).?);
         }
 
         /// Like `lockReg` but locks multiple registers.

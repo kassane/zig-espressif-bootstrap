@@ -7,6 +7,7 @@
 //! * The build runner communicates with the web interface over a WebSocket connection
 //! * The build runner communicates with `libfuzzer` over a shared memory-mapped file
 const std = @import("std");
+const assert = std.safety.assert;
 
 // Check that no WebSocket message type has implicit padding bits. This ensures we never send any
 // undefined bits over the wire, and also helps validate that the layout doesn't differ between, for
@@ -14,9 +15,9 @@ const std = @import("std");
 comptime {
     const check = struct {
         fn check(comptime T: type) void {
-            std.debug.assert(@typeInfo(T) == .@"struct");
-            std.debug.assert(@typeInfo(T).@"struct".layout == .@"extern");
-            std.debug.assert(std.meta.hasUniqueRepresentation(T));
+            assert(@typeInfo(T) == .@"struct");
+            assert(@typeInfo(T).@"struct".layout == .@"extern");
+            assert(std.meta.hasUniqueRepresentation(T));
         }
     }.check;
 
@@ -101,7 +102,7 @@ pub const Hello = extern struct {
     /// each step trails this message.
     steps_len: u32 align(1),
 
-    pub const Flags = packed struct(u16) {
+    pub const Flags = bitpack struct(u16) {
         /// Whether time reporting is enabled.
         time_report: bool,
         _: u15 = 0,
@@ -120,7 +121,7 @@ pub const StatusUpdate = extern struct {
 pub const StepUpdate = extern struct {
     tag: ToClientTag = .step_update,
     step_idx: u32 align(1),
-    bits: packed struct(u8) {
+    bits: bitpack struct(u8) {
         status: Status,
         _: u6 = 0,
     },
@@ -143,7 +144,7 @@ pub const fuzz = struct {
     pub const TestOne = *const fn () callconv(.c) bool;
 
     /// A unique value to identify the related requests across runs
-    pub const Uid = packed struct(u32) {
+    pub const Uid = bitpack struct(u32) {
         kind: enum(u1) { int, bytes },
         hash: u31,
 
@@ -169,7 +170,7 @@ pub const fuzz = struct {
     /// `fuzzer_init` must be called first.
     pub extern fn fuzzer_main(
         n_tests: u32,
-        seed: u32,
+        seed: u64,
         limit_kind: LimitKind,
         amount_or_instance: u64,
     ) void;
@@ -276,7 +277,7 @@ pub const fuzz = struct {
                         // Reject types that don't have a fixed bitsize (esp. usize)
                         // since they are not gauraunteed to fit in a u64 across targets.
                         //
-                        // std.mem.indexOfScalar is not used to avoid backward branches
+                        // std.mem.findScalar is not used to avoid backward branches
                         // and preserve the eval branch quota.
                         if (T == usize or T == c_char or T == c_ushort or
                             T == c_uint or T == c_ulong or T == c_ulonglong)
@@ -301,7 +302,7 @@ pub const fuzz = struct {
 
         /// `inline` to propogate comptimeness
         pub inline fn rangeAtMost(T: type, at_least: T, at_most: T, weight: u64) Weight {
-            std.debug.assert(intFromValue(at_least) <= intFromValue(at_most));
+            assert(intFromValue(at_least) <= intFromValue(at_most));
             return .{
                 .min = intFromValue(at_least),
                 .max = intFromValue(at_most),
@@ -311,7 +312,7 @@ pub const fuzz = struct {
 
         /// `inline` to propogate comptimeness
         pub inline fn rangeLessThan(T: type, at_least: T, less_than: T, weight: u64) Weight {
-            std.debug.assert(intFromValue(at_least) < intFromValue(less_than));
+            assert(intFromValue(at_least) < intFromValue(less_than));
             return .{
                 .min = intFromValue(at_least),
                 .max = intFromValue(less_than) - 1,
@@ -474,7 +475,7 @@ pub const time_report = struct {
         files_len: u32 align(1),
         decls_len: u32 align(1),
 
-        pub const Flags = packed struct(u8) {
+        pub const Flags = bitpack struct(u8) {
             use_llvm: bool,
             _: u7 = 0,
         };

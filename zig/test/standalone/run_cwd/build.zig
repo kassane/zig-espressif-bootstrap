@@ -6,10 +6,11 @@ pub fn build(b: *Build) void {
             .optimize = .debug,
             .root_source_file = b.path("check_file_exists.zig"),
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     test_step.dependOn(addCheck(b, exe, ".", null));
     test_step.dependOn(addCheck(b, exe, "..", b.path("..")));
@@ -21,7 +22,7 @@ pub fn build(b: *Build) void {
 fn addCheck(b: *Build, exe: *Build.Step.Compile, cwd_name: []const u8, opt_cwd: ?Build.LazyPath) *Build.Step {
     const run = b.addRunArtifact(exe);
     if (opt_cwd) |cwd| run.setCwd(cwd);
-    run.addFileArg(b.path("file_that_exists.txt"));
+    run.addFileArg2(b.path("file_that_exists.txt"), .{});
     run.setName(b.fmt("check in '{s}'", .{cwd_name}));
     run.expectExitCode(0);
     return &run.step;

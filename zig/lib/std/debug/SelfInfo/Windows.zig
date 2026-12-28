@@ -83,8 +83,8 @@ pub const can_unwind: bool = switch (builtin.cpu.arch) {
     // > general purpose register for which such an unwind attempt for a stack trace would fail.
     //
     // Regardless, it's easy to effectively confirm this hypothesis just by compiling some code with
-    // `-fomit-frame-pointer -OReleaseFast` and observing that `RtlCaptureStackBackTrace` returns an
-    // empty trace when it's called in such an application. Note that without `-OReleaseFast` or
+    // `-fomit-frame-pointer -Ofast` and observing that `RtlCaptureStackBackTrace` returns an
+    // empty trace when it's called in such an application. Note that without `-Ofast` or
     // similar, LLVM seems reluctant to ever clobber ebp, so you'll get a trace returned which just
     // contains all of the kernel32/ntdll frames but none of your own. Don't be deceived---this is
     // just coincidental!
@@ -194,10 +194,27 @@ pub fn unwindFrame(si: *SelfInfo, io: Io, context: *UnwindContext) Error!usize {
             &establisher_frame,
             null,
         );
-    } else {
+    } else switch (builtin.target.cpu.arch) {
         // leaf function
-        context.cur.setIp(@as(*const usize, @ptrFromInt(current_regs.sp)).*);
-        context.cur.setSp(current_regs.sp + @sizeOf(usize));
+        .aarch64, .thumb => {
+            const lr = if (builtin.target.cpu.arch == .aarch64)
+                context.cur.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Lr
+            else
+                context.cur.Lr;
+
+            if (lr == current_regs.ip) {
+                // We can't make further progress as we have no `.pdata`.
+                context.pc = 0;
+                return 0;
+            }
+
+            context.cur.setIp(lr);
+        },
+        .x86_64 => {
+            context.cur.setIp(@as(*const usize, @ptrFromInt(current_regs.sp)).*);
+            context.cur.setSp(current_regs.sp + @sizeOf(usize));
+        },
+        else => comptime unreachable,
     }
 
     const next_regs = context.cur.getRegs();
@@ -206,10 +223,14 @@ pub fn unwindFrame(si: *SelfInfo, io: Io, context: *UnwindContext) Error!usize {
         context.pc = 0;
         return 0;
     }
+
+    const ret_addr = std.debug.stripInstructionPtrMarkerBits(next_regs.ip);
+
     // Like `DwarfUnwindContext.unwindFrame`, adjust our next lookup pc in case the `call` was this
     // function's last instruction making `next_regs.ip` one byte past its end.
-    context.pc = next_regs.ip -| 1;
-    return next_regs.ip;
+    context.pc = ret_addr -| 1;
+
+    return ret_addr;
 }
 
 const Module = struct {
@@ -280,7 +301,7 @@ const Module = struct {
                     // we have no information to add to the address
                     break :pdb;
                 };
-                const module = pdb.getModule(mod_index) catch |err| switch (err) {
+                const module = (pdb.getModule(mod_index) catch |err| switch (err) {
                     error.InvalidDebugInfo,
                     error.MissingDebugInfo,
                     error.OutOfMemory,
@@ -289,7 +310,7 @@ const Module = struct {
                     error.ReadFailed,
                     error.EndOfStream,
                     => return error.InvalidDebugInfo,
-                } orelse {
+                }) orelse {
                     return error.InvalidDebugInfo; // bad module index
                 };
 
@@ -378,7 +399,6 @@ const Module = struct {
                 return dwarf.getSymbols(
                     symbol_allocator,
                     text_arena,
-                    native_endian,
                     addr,
                     resolve_inline_callers,
                     symbols,
@@ -510,38 +530,40 @@ const Module = struct {
         const coff_image_base = coff_obj.getImageBase();
 
         var opt_dwarf: ?Dwarf = dwarf: {
-            if (coff_obj.getSectionByName(".debug_info") == null) break :dwarf null;
-
-            var sections: Dwarf.SectionArray = undefined;
-            inline for (@typeInfo(Dwarf.Section.Id).@"enum".field_names, 0..) |section_name, i| {
-                sections[i] = if (coff_obj.getSectionByName("." ++ section_name)) |section_header| .{
-                    .data = try coff_obj.getSectionDataAlloc(section_header, arena),
-                    .owned = false,
-                } else null;
+            var dwarf: Dwarf = .empty;
+            for (std.enums.values(Dwarf.Section.Id)) |section_id| {
+                var section_name_buffer: [".debug_str_offsets".len]u8 = undefined;
+                const section_name = std.mem.print(&section_name_buffer, ".{t}", .{
+                    section_id,
+                }) catch |err| switch (err) {
+                    error.NoSpaceLeft => unreachable,
+                };
+                const section_header = coff_obj.getSectionByName(section_name) orelse continue;
+                dwarf.sections.set(section_id, .{
+                    .slice = try coff_obj.getSectionDataAlloc(section_header, arena),
+                });
             }
-            break :dwarf .{ .sections = sections };
+            break :dwarf if (dwarf.sections.get(.debug_info).slice) |_| dwarf else null;
         };
         errdefer if (opt_dwarf) |*dwarf| dwarf.deinit(gpa);
 
-        if (opt_dwarf) |*dwarf| {
-            dwarf.open(gpa, native_endian) catch |err| switch (err) {
-                error.Overflow,
-                error.EndOfStream,
-                error.StreamTooLong,
-                error.ReadFailed,
-                => return error.InvalidDebugInfo,
+        if (opt_dwarf) |*dwarf| dwarf.open(gpa, .{}) catch |err| switch (err) {
+            error.Overflow,
+            error.EndOfStream,
+            error.StreamTooLong,
+            error.ReadFailed,
+            => return error.InvalidDebugInfo,
 
-                error.InvalidDebugInfo,
-                error.MissingDebugInfo,
-                error.OutOfMemory,
-                => |e| return e,
-            };
-        }
+            error.InvalidDebugInfo,
+            error.MissingDebugInfo,
+            error.OutOfMemory,
+            => |e| return e,
+        };
 
         var opt_pdb: ?Pdb = pdb: {
-            const path = coff_obj.getPdbPath() catch {
+            const path = (coff_obj.getPdbPath() catch {
                 return error.InvalidDebugInfo;
-            } orelse {
+            }) orelse {
                 break :pdb null;
             };
             const pdb_file_open_result = if (fs.path.isAbsolute(path)) res: {
@@ -665,7 +687,7 @@ inline fn getNtdllProc(
     comptime proc: std.meta.DeclEnum(windows.ntdll),
 ) !@TypeOf(&@field(windows.ntdll, @tagName(proc))) {
     return if (load_dll_notification_procs)
-        @ptrCast(try si.loadNtdllProc(@tagName(proc)))
+        @ptrCast(@alignCast(try si.loadNtdllProc(@tagName(proc))))
     else
         &@field(windows.ntdll, @tagName(proc));
 }

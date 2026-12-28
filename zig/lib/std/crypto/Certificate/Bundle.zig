@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 const std = @import("../../std.zig");
 const Io = std.Io;
 const Dir = std.Io.Dir;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 const crypto = std.crypto;
 const Allocator = std.mem.Allocator;
@@ -144,7 +144,7 @@ fn rescanWithPath(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp, cert_f
     cb.bytes.shrinkAndFree(gpa, cb.bytes.items.len);
 }
 
-const RescanWindowsError = Allocator.Error || ParseCertError || std.posix.UnexpectedError || error{FileNotFound};
+const RescanWindowsError = Allocator.Error || ParseCertError || std.Io.UnexpectedError || error{FileNotFound};
 
 fn rescanWindows(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp) RescanWindowsError!void {
     cb.bytes.clearRetainingCapacity();

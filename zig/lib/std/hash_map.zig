@@ -1,6 +1,7 @@
-const std = @import("std.zig");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
+
+const std = @import("std.zig");
+const assert = std.safety.assert;
 const autoHash = std.hash.autoHash;
 const math = std.math;
 const mem = std.mem;
@@ -8,503 +9,44 @@ const Allocator = mem.Allocator;
 const Wyhash = std.hash.Wyhash;
 const Alignment = std.mem.Alignment;
 
-pub fn getAutoHashFn(comptime K: type, comptime Context: type) (fn (Context, K) u64) {
-    comptime {
-        assert(@hasDecl(std, "StringHashMap")); // detect when the following message needs updated
-        if (K == []const u8) {
-            @compileError("std.hash.autoHash does not allow slices here (" ++
-                @typeName(K) ++
-                ") because the intent is unclear. " ++
-                "Consider using std.StringHashMap for hashing the contents of []const u8. " ++
-                "Alternatively, consider using std.hash.autoHashStrat or providing your own hash function instead.");
-        }
-    }
-
-    return struct {
-        fn hash(ctx: Context, key: K) u64 {
-            _ = ctx;
-            if (std.meta.hasUniqueRepresentation(K)) {
-                return Wyhash.hash(0, std.mem.asBytes(&key));
-            } else {
-                var hasher = Wyhash.init(0);
-                autoHash(&hasher, key);
-                return hasher.final();
-            }
-        }
-    }.hash;
-}
-
-pub fn getAutoEqlFn(comptime K: type, comptime Context: type) (fn (Context, K, K) bool) {
-    return struct {
-        fn eql(ctx: Context, a: K, b: K) bool {
-            _ = ctx;
-            return std.meta.eql(a, b);
-        }
-    }.eql;
-}
-
-pub fn AutoHashMap(comptime K: type, comptime V: type) type {
-    return HashMap(K, V, AutoContext(K), default_max_load_percentage);
-}
-
-pub fn AutoHashMapUnmanaged(comptime K: type, comptime V: type) type {
-    return HashMapUnmanaged(K, V, AutoContext(K), default_max_load_percentage);
-}
-
-pub fn AutoContext(comptime K: type) type {
-    return struct {
-        pub const hash = getAutoHashFn(K, @This());
-        pub const eql = getAutoEqlFn(K, @This());
-    };
-}
-
-/// Builtin hashmap for strings as keys.
-/// Key memory is managed by the caller.  Keys and values
-/// will not automatically be freed.
-pub fn StringHashMap(comptime V: type) type {
-    return HashMap([]const u8, V, StringContext, default_max_load_percentage);
-}
-
-/// Key memory is managed by the caller.  Keys and values
-/// will not automatically be freed.
-pub fn StringHashMapUnmanaged(comptime V: type) type {
-    return HashMapUnmanaged([]const u8, V, StringContext, default_max_load_percentage);
-}
-
-pub const StringContext = struct {
-    pub fn hash(self: @This(), s: []const u8) u64 {
-        _ = self;
-        return hashString(s);
-    }
-    pub fn eql(self: @This(), a: []const u8, b: []const u8) bool {
-        _ = self;
-        return eqlString(a, b);
-    }
-};
-
-pub fn eqlString(a: []const u8, b: []const u8) bool {
-    return mem.eql(u8, a, b);
-}
-
-pub fn hashString(s: []const u8) u64 {
-    return std.hash.Wyhash.hash(0, s);
-}
-
-pub const StringIndexContext = struct {
-    bytes: *const std.ArrayList(u8),
-
-    pub fn eql(_: @This(), a: u32, b: u32) bool {
-        return a == b;
-    }
-
-    pub fn hash(ctx: @This(), key: u32) u64 {
-        return hashString(mem.sliceTo(ctx.bytes.items[key..], 0));
-    }
-};
-
-pub const StringIndexAdapter = struct {
-    bytes: *const std.ArrayList(u8),
-
-    pub fn eql(ctx: @This(), a: []const u8, b: u32) bool {
-        return mem.eql(u8, a, mem.sliceTo(ctx.bytes.items[b..], 0));
-    }
-
-    pub fn hash(_: @This(), adapted_key: []const u8) u64 {
-        assert(mem.findScalar(u8, adapted_key, 0) == null);
-        return hashString(adapted_key);
-    }
-};
-
-pub const default_max_load_percentage = 80;
-
-/// General purpose hash table.
-/// No order is guaranteed and any modification invalidates live iterators.
-/// It provides fast operations (lookup, insertion, deletion) with quite high
-/// load factors (up to 80% by default) for low memory usage.
-/// For a hash map that can be initialized directly that does not store an Allocator
-/// field, see `HashMapUnmanaged`.
-/// If iterating over the table entries is a strong usecase and needs to be fast,
-/// prefer the alternative `std.ArrayHashMap`.
-/// Context must be a struct type with two member functions:
-///   hash(self, K) u64
-///   eql(self, K, K) bool
-/// Adapted variants of many functions are provided.  These variants
-/// take a pseudo key instead of a key.  Their context must have the functions:
-///   hash(self, PseudoKey) u64
-///   eql(self, PseudoKey, K) bool
-pub fn HashMap(
-    comptime K: type,
-    comptime V: type,
-    comptime Context: type,
-    comptime max_load_percentage: u64,
-) type {
-    return struct {
-        unmanaged: Unmanaged,
-        allocator: Allocator,
-        ctx: Context,
-
-        /// The type of the unmanaged hash map underlying this wrapper
-        pub const Unmanaged = HashMapUnmanaged(K, V, Context, max_load_percentage);
-        /// An entry, containing pointers to a key and value stored in the map
-        pub const Entry = Unmanaged.Entry;
-        /// A copy of a key and value which are no longer in the map
-        pub const KV = Unmanaged.KV;
-        /// The integer type that is the result of hashing
-        pub const Hash = Unmanaged.Hash;
-        /// The iterator type returned by iterator()
-        pub const Iterator = Unmanaged.Iterator;
-
-        pub const KeyIterator = Unmanaged.KeyIterator;
-        pub const ValueIterator = Unmanaged.ValueIterator;
-
-        /// The integer type used to store the size of the map
-        pub const Size = Unmanaged.Size;
-        /// The type returned from getOrPut and variants
-        pub const GetOrPutResult = Unmanaged.GetOrPutResult;
-
-        const Self = @This();
-
-        /// Create a managed hash map with an empty context.
-        /// If the context is not zero-sized, you must use
-        /// initContext(allocator, ctx) instead.
-        pub fn init(allocator: Allocator) Self {
-            if (@sizeOf(Context) != 0) {
-                @compileError("Context must be specified! Call initContext(allocator, ctx) instead.");
-            }
-            return .{
-                .unmanaged = .empty,
-                .allocator = allocator,
-                .ctx = undefined, // ctx is zero-sized so this is safe.
-            };
-        }
-
-        /// Create a managed hash map with a context
-        pub fn initContext(allocator: Allocator, ctx: Context) Self {
-            return .{
-                .unmanaged = .empty,
-                .allocator = allocator,
-                .ctx = ctx,
-            };
-        }
-
-        /// Puts the hash map into a state where any method call that would
-        /// cause an existing key or value pointer to become invalidated will
-        /// instead trigger an assertion.
-        ///
-        /// `lockPointers` may be called multiple times. This allows multiple
-        /// independent users of the hash map to keep it locked simultaneously.
-        ///
-        /// `unlockPointers` restores the hash map to its previous state when
-        /// called the same number of times as `lockPointers`.
-        pub fn lockPointers(self: *Self) void {
-            self.unmanaged.lockPointers();
-        }
-
-        /// Undoes one call to `lockPointers`.
-        pub fn unlockPointers(self: *Self) void {
-            self.unmanaged.unlockPointers();
-        }
-
-        /// Release the backing array and invalidate this map.
-        /// This does *not* deinit keys, values, or the context!
-        /// If your keys or values need to be released, ensure
-        /// that that is done before calling this function.
-        pub fn deinit(self: *Self) void {
-            self.unmanaged.deinit(self.allocator);
-            self.* = undefined;
-        }
-
-        /// Empty the map, but keep the backing allocation for future use.
-        /// This does *not* free keys or values! Be sure to
-        /// release them if they need deinitialization before
-        /// calling this function.
-        pub fn clearRetainingCapacity(self: *Self) void {
-            return self.unmanaged.clearRetainingCapacity();
-        }
-
-        /// Empty the map and release the backing allocation.
-        /// This does *not* free keys or values! Be sure to
-        /// release them if they need deinitialization before
-        /// calling this function.
-        pub fn clearAndFree(self: *Self) void {
-            return self.unmanaged.clearAndFree(self.allocator);
-        }
-
-        /// Return the number of items in the map.
-        pub fn count(self: Self) Size {
-            return self.unmanaged.count();
-        }
-
-        /// Create an iterator over the entries in the map.
-        /// The iterator is invalidated if the map is modified.
-        pub fn iterator(self: *const Self) Iterator {
-            return self.unmanaged.iterator();
-        }
-
-        /// Create an iterator over the keys in the map.
-        /// The iterator is invalidated if the map is modified.
-        pub fn keyIterator(self: Self) KeyIterator {
-            return self.unmanaged.keyIterator();
-        }
-
-        /// Create an iterator over the values in the map.
-        /// The iterator is invalidated if the map is modified.
-        pub fn valueIterator(self: Self) ValueIterator {
-            return self.unmanaged.valueIterator();
-        }
-
-        /// If key exists this function cannot fail.
-        /// If there is an existing item with `key`, then the result's
-        /// `Entry` pointers point to it, and found_existing is true.
-        /// Otherwise, puts a new item with undefined value, and
-        /// the `Entry` pointers point to it. Caller should then initialize
-        /// the value (but not the key).
-        pub fn getOrPut(self: *Self, key: K) Allocator.Error!GetOrPutResult {
-            return self.unmanaged.getOrPutContext(self.allocator, key, self.ctx);
-        }
-
-        /// If key exists this function cannot fail.
-        /// If there is an existing item with `key`, then the result's
-        /// `Entry` pointers point to it, and found_existing is true.
-        /// Otherwise, puts a new item with undefined key and value, and
-        /// the `Entry` pointers point to it. Caller must then initialize
-        /// the key and value.
-        pub fn getOrPutAdapted(self: *Self, key: anytype, ctx: anytype) Allocator.Error!GetOrPutResult {
-            return self.unmanaged.getOrPutContextAdapted(self.allocator, key, ctx, self.ctx);
-        }
-
-        /// If there is an existing item with `key`, then the result's
-        /// `Entry` pointers point to it, and found_existing is true.
-        /// Otherwise, puts a new item with undefined value, and
-        /// the `Entry` pointers point to it. Caller should then initialize
-        /// the value (but not the key).
-        /// If a new entry needs to be stored, this function asserts there
-        /// is enough capacity to store it.
-        pub fn getOrPutAssumeCapacity(self: *Self, key: K) GetOrPutResult {
-            return self.unmanaged.getOrPutAssumeCapacityContext(key, self.ctx);
-        }
-
-        /// If there is an existing item with `key`, then the result's
-        /// `Entry` pointers point to it, and found_existing is true.
-        /// Otherwise, puts a new item with undefined value, and
-        /// the `Entry` pointers point to it. Caller must then initialize
-        /// the key and value.
-        /// If a new entry needs to be stored, this function asserts there
-        /// is enough capacity to store it.
-        pub fn getOrPutAssumeCapacityAdapted(self: *Self, key: anytype, ctx: anytype) GetOrPutResult {
-            return self.unmanaged.getOrPutAssumeCapacityAdapted(key, ctx);
-        }
-
-        pub fn getOrPutValue(self: *Self, key: K, value: V) Allocator.Error!Entry {
-            return self.unmanaged.getOrPutValueContext(self.allocator, key, value, self.ctx);
-        }
-
-        /// Increases capacity, guaranteeing that insertions up until the
-        /// `expected_count` will not cause an allocation, and therefore cannot fail.
-        pub fn ensureTotalCapacity(self: *Self, expected_count: Size) Allocator.Error!void {
-            return self.unmanaged.ensureTotalCapacityContext(self.allocator, expected_count, self.ctx);
-        }
-
-        /// Increases capacity, guaranteeing that insertions up until
-        /// `additional_count` **more** items will not cause an allocation, and
-        /// therefore cannot fail.
-        pub fn ensureUnusedCapacity(self: *Self, additional_count: Size) Allocator.Error!void {
-            return self.unmanaged.ensureUnusedCapacityContext(self.allocator, additional_count, self.ctx);
-        }
-
-        /// Returns the number of total elements which may be present before it is
-        /// no longer guaranteed that no allocations will be performed.
-        pub fn capacity(self: Self) Size {
-            return self.unmanaged.capacity();
-        }
-
-        /// Clobbers any existing data. To detect if a put would clobber
-        /// existing data, see `getOrPut`.
-        pub fn put(self: *Self, key: K, value: V) Allocator.Error!void {
-            return self.unmanaged.putContext(self.allocator, key, value, self.ctx);
-        }
-
-        /// Inserts a key-value pair into the hash map, asserting that no previous
-        /// entry with the same key is already present
-        pub fn putNoClobber(self: *Self, key: K, value: V) Allocator.Error!void {
-            return self.unmanaged.putNoClobberContext(self.allocator, key, value, self.ctx);
-        }
-
-        /// Asserts there is enough capacity to store the new key-value pair.
-        /// Clobbers any existing data. To detect if a put would clobber
-        /// existing data, see `getOrPutAssumeCapacity`.
-        pub fn putAssumeCapacity(self: *Self, key: K, value: V) void {
-            return self.unmanaged.putAssumeCapacityContext(key, value, self.ctx);
-        }
-
-        /// Asserts there is enough capacity to store the new key-value pair.
-        /// Asserts that it does not clobber any existing data.
-        /// To detect if a put would clobber existing data, see `getOrPutAssumeCapacity`.
-        pub fn putAssumeCapacityNoClobber(self: *Self, key: K, value: V) void {
-            return self.unmanaged.putAssumeCapacityNoClobberContext(key, value, self.ctx);
-        }
-
-        /// Inserts a new `Entry` into the hash map, returning the previous one, if any.
-        pub fn fetchPut(self: *Self, key: K, value: V) Allocator.Error!?KV {
-            return self.unmanaged.fetchPutContext(self.allocator, key, value, self.ctx);
-        }
-
-        /// Inserts a new `Entry` into the hash map, returning the previous one, if any.
-        /// If insertion happens, asserts there is enough capacity without allocating.
-        pub fn fetchPutAssumeCapacity(self: *Self, key: K, value: V) ?KV {
-            return self.unmanaged.fetchPutAssumeCapacityContext(key, value, self.ctx);
-        }
-
-        /// Removes a value from the map and returns the removed kv pair.
-        pub fn fetchRemove(self: *Self, key: K) ?KV {
-            return self.unmanaged.fetchRemoveContext(key, self.ctx);
-        }
-
-        pub fn fetchRemoveAdapted(self: *Self, key: anytype, ctx: anytype) ?KV {
-            return self.unmanaged.fetchRemoveAdapted(key, ctx);
-        }
-
-        /// Finds the value associated with a key in the map
-        pub fn get(self: Self, key: K) ?V {
-            return self.unmanaged.getContext(key, self.ctx);
-        }
-        pub fn getAdapted(self: Self, key: anytype, ctx: anytype) ?V {
-            return self.unmanaged.getAdapted(key, ctx);
-        }
-
-        pub fn getPtr(self: Self, key: K) ?*V {
-            return self.unmanaged.getPtrContext(key, self.ctx);
-        }
-        pub fn getPtrAdapted(self: Self, key: anytype, ctx: anytype) ?*V {
-            return self.unmanaged.getPtrAdapted(key, ctx);
-        }
-
-        /// Finds the actual key associated with an adapted key in the map
-        pub fn getKey(self: Self, key: K) ?K {
-            return self.unmanaged.getKeyContext(key, self.ctx);
-        }
-        pub fn getKeyAdapted(self: Self, key: anytype, ctx: anytype) ?K {
-            return self.unmanaged.getKeyAdapted(key, ctx);
-        }
-
-        pub fn getKeyPtr(self: Self, key: K) ?*K {
-            return self.unmanaged.getKeyPtrContext(key, self.ctx);
-        }
-        pub fn getKeyPtrAdapted(self: Self, key: anytype, ctx: anytype) ?*K {
-            return self.unmanaged.getKeyPtrAdapted(key, ctx);
-        }
-
-        /// Finds the key and value associated with a key in the map
-        pub fn getEntry(self: Self, key: K) ?Entry {
-            return self.unmanaged.getEntryContext(key, self.ctx);
-        }
-
-        pub fn getEntryAdapted(self: Self, key: anytype, ctx: anytype) ?Entry {
-            return self.unmanaged.getEntryAdapted(key, ctx);
-        }
-
-        /// Check if the map contains a key
-        pub fn contains(self: Self, key: K) bool {
-            return self.unmanaged.containsContext(key, self.ctx);
-        }
-
-        pub fn containsAdapted(self: Self, key: anytype, ctx: anytype) bool {
-            return self.unmanaged.containsAdapted(key, ctx);
-        }
-
-        /// If there is an `Entry` with a matching key, it is deleted from
-        /// the hash map, and this function returns true.  Otherwise this
-        /// function returns false.
-        ///
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
-        pub fn remove(self: *Self, key: K) bool {
-            return self.unmanaged.removeContext(key, self.ctx);
-        }
-
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
-        pub fn removeAdapted(self: *Self, key: anytype, ctx: anytype) bool {
-            return self.unmanaged.removeAdapted(key, ctx);
-        }
-
-        /// Delete the entry with key pointed to by key_ptr from the hash map.
-        /// key_ptr is assumed to be a valid pointer to a key that is present
-        /// in the hash map.
-        ///
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
-        pub fn removeByPtr(self: *Self, key_ptr: *K) void {
-            self.unmanaged.removeByPtr(key_ptr);
-        }
-
-        /// Creates a copy of this map, using the same allocator
-        pub fn clone(self: Self) Allocator.Error!Self {
-            var other = try self.unmanaged.cloneContext(self.allocator, self.ctx);
-            return other.promoteContext(self.allocator, self.ctx);
-        }
-
-        /// Creates a copy of this map, using a specified allocator
-        pub fn cloneWithAllocator(self: Self, new_allocator: Allocator) Allocator.Error!Self {
-            var other = try self.unmanaged.cloneContext(new_allocator, self.ctx);
-            return other.promoteContext(new_allocator, self.ctx);
-        }
-
-        /// Creates a copy of this map, using a specified context
-        pub fn cloneWithContext(self: Self, new_ctx: anytype) Allocator.Error!HashMap(K, V, @TypeOf(new_ctx), max_load_percentage) {
-            var other = try self.unmanaged.cloneContext(self.allocator, new_ctx);
-            return other.promoteContext(self.allocator, new_ctx);
-        }
-
-        /// Creates a copy of this map, using a specified allocator and context.
-        pub fn cloneWithAllocatorAndContext(
-            self: Self,
-            new_allocator: Allocator,
-            new_ctx: anytype,
-        ) Allocator.Error!HashMap(K, V, @TypeOf(new_ctx), max_load_percentage) {
-            var other = try self.unmanaged.cloneContext(new_allocator, new_ctx);
-            return other.promoteContext(new_allocator, new_ctx);
-        }
-
-        /// Set the map to an empty state, making deinitialization a no-op, and
-        /// returning a copy of the original.
-        pub fn move(self: *Self) Self {
-            self.unmanaged.pointer_stability.assertUnlocked();
-            const result = self.*;
-            self.unmanaged = .empty;
-            return result;
-        }
-
-        /// Rehash the map, in-place.
-        ///
-        /// Over time, due to the current tombstone-based implementation, a
-        /// HashMap could become fragmented due to the buildup of tombstone
-        /// entries that causes a performance degradation due to excessive
-        /// probing. The kind of pattern that might cause this is a long-lived
-        /// HashMap with repeated inserts and deletes.
-        ///
-        /// After this function is called, there will be no tombstones in
-        /// the HashMap, each of the entries is rehashed and any existing
-        /// key/value pointers into the HashMap are invalidated.
-        pub fn rehash(self: *Self) void {
-            self.unmanaged.rehash(self.ctx);
-        }
-    };
-}
-
-/// A HashMap based on open addressing and linear probing.
-/// A lookup or modification typically incurs only 2 cache misses.
-/// No order is guaranteed and any modification invalidates live iterators.
-/// It achieves good performance with quite high load factors (by default,
-/// grow is triggered at 80% full) and only one byte of overhead per element.
-/// The struct itself is only 16 bytes for a small footprint. This comes at
-/// the price of handling size with u32, which should be reasonable enough
-/// for almost all uses.
-/// Deletions are achieved with tombstones.
+/// A hash map with default hashing and equality functions.
 ///
-/// Default initialization of this struct is deprecated; use `.empty` instead.
-pub const HashMapUnmanaged = Custom;
-fn Custom(
+/// See `AutoContext` for a description of the hashing and equality implementations.
+///
+/// No order is guaranteed and any modification invalidates live iterators.
+///
+/// Related:
+/// * `std.array_hash_map.Auto`
+/// * `Custom`
+/// * `String`
+pub fn Auto(comptime K: type, comptime V: type) type {
+    return Custom(K, V, AutoContext(K), default_max_load_percentage);
+}
+
+/// A hash map that uses a string of bytes for keys.
+///
+/// Only references to the bytes are stored in the hash map; memory is managed by the caller.
+/// However, the bytes themselves are considered for equality and hashing, not the references.
+///
+/// No order is guaranteed and any modification invalidates live iterators.
+///
+/// Related:
+/// * `std.array_hash_map.String`
+/// * `Auto`
+/// * `Custom`
+pub fn String(comptime V: type) type {
+    return Custom([]const u8, V, StringContext, default_max_load_percentage);
+}
+
+/// A hash map based on the provided hashing and equality functions.
+///
+/// No order is guaranteed and any modification invalidates live iterators.
+///
+/// Related:
+/// * `array_hash_map.Custom`
+/// * `String`
+/// * `Auto`
+pub fn Custom(
     comptime K: type,
     comptime V: type,
     comptime Context: type,
@@ -523,16 +65,16 @@ fn Custom(
         // This means that the hashmap only holds one live allocation, to
         // reduce memory fragmentation and struct size.
         /// Pointer to the metadata.
-        metadata: ?[*]Metadata = null,
+        metadata: ?[*]Metadata,
 
         /// Current number of elements in the hashmap.
-        size: Size = 0,
+        size: Size,
 
         // Having a countdown to grow reduces the number of instructions to
         // execute when determining if the hashmap has enough capacity already.
         /// Number of available slots before a grow is needed to satisfy the
         /// `max_load_percentage`.
-        available: Size = 0,
+        available: Size,
 
         /// Used to detect memory safety violations.
         pointer_stability: std.debug.SafetyLock = .{},
@@ -585,7 +127,7 @@ fn Custom(
         /// Not using the equality function means we don't have to read into
         /// the entries array, likely avoiding a cache miss and a potentially
         /// costly function call.
-        const Metadata = packed struct {
+        const Metadata = bitpack struct {
             const FingerPrint = u7;
 
             const free: FingerPrint = 0;
@@ -636,10 +178,10 @@ fn Custom(
             index: Size = 0,
 
             pub fn next(it: *Iterator) ?Entry {
-                assert(it.index <= it.hm.capacity());
+                assert(it.index <= it.hm.slotCapacity());
                 if (it.hm.size == 0) return null;
 
-                const cap = it.hm.capacity();
+                const cap = it.hm.slotCapacity();
                 const end = it.hm.metadata.? + cap;
                 var metadata = it.hm.metadata.? + it.index;
 
@@ -690,20 +232,21 @@ fn Custom(
             found_existing: bool,
         };
 
-        pub const Managed = HashMap(K, V, Context, max_load_percentage);
-
-        pub fn promote(self: Self, allocator: Allocator) Managed {
+        /// Initialize with at least enough capacity to hold `expected_count` elements.
+        pub fn initEnsureCapacity(gpa: Allocator, expected_count: Size) Allocator.Error!Self {
             if (@sizeOf(Context) != 0)
-                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call promoteContext instead.");
-            return promoteContext(self, allocator, undefined);
+                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call initEnsureCapacityContext instead.");
+            return .initEnsureCapacityContext(gpa, expected_count, undefined);
         }
-
-        pub fn promoteContext(self: Self, allocator: Allocator, ctx: Context) Managed {
-            return .{
-                .unmanaged = self,
-                .allocator = allocator,
-                .ctx = ctx,
-            };
+        pub fn initEnsureCapacityContext(
+            gpa: Allocator,
+            expected_count: Size,
+            ctx: Context,
+        ) Allocator.Error!Self {
+            var self: Self = .empty;
+            errdefer self.deinit(gpa);
+            try self.ensureTotalCapacityContext(gpa, expected_count, ctx);
+            return self;
         }
 
         /// Puts the hash map into a state where any method call that would
@@ -724,20 +267,16 @@ fn Custom(
             self.pointer_stability.unlockShared();
         }
 
-        fn isUnderMaxLoadPercentage(size: Size, cap: Size) bool {
-            return size * 100 < max_load_percentage * cap;
-        }
-
         pub fn deinit(self: *Self, allocator: Allocator) void {
             self.pointer_stability.assertUnlocked();
             self.deallocate(allocator);
             self.* = undefined;
         }
 
-        fn capacityForSize(size: Size) Size {
-            var new_cap: u32 = @intCast((@as(u64, size) * 100) / max_load_percentage + 1);
-            new_cap = math.ceilPowerOfTwo(u32, new_cap) catch unreachable;
-            return new_cap;
+        fn calcSlotCapacity(cap: Size) Size {
+            var slot_capacity: u32 = @intCast((@as(u64, cap) * 100) / max_load_percentage + 1);
+            slot_capacity = math.ceilPowerOfTwo(u32, slot_capacity) catch unreachable;
+            return slot_capacity;
         }
 
         pub fn ensureTotalCapacity(self: *Self, allocator: Allocator, new_size: Size) Allocator.Error!void {
@@ -767,7 +306,7 @@ fn Custom(
             if (self.metadata) |_| {
                 self.initMetadatas();
                 self.size = 0;
-                self.available = @truncate((self.capacity() * max_load_percentage) / 100);
+                self.available = @truncate((self.slotCapacity() * max_load_percentage) / 100);
             }
         }
 
@@ -796,8 +335,13 @@ fn Custom(
         }
 
         pub fn capacity(self: Self) Size {
-            if (self.metadata == null) return 0;
+            return @intCast(self.slotCapacity() * max_load_percentage / 100);
+        }
 
+        /// Returns the number of slots allocated. The true capacity is less than this due to
+        /// `max_load_percentage`.
+        fn slotCapacity(self: Self) Size {
+            if (self.metadata == null) return 0;
             return self.header().capacity;
         }
 
@@ -808,7 +352,7 @@ fn Custom(
         pub fn keyIterator(self: Self) KeyIterator {
             if (self.metadata) |metadata| {
                 return .{
-                    .len = self.capacity(),
+                    .len = self.slotCapacity(),
                     .metadata = metadata,
                     .items = self.keys(),
                 };
@@ -824,7 +368,7 @@ fn Custom(
         pub fn valueIterator(self: Self) ValueIterator {
             if (self.metadata) |metadata| {
                 return .{
-                    .len = self.capacity(),
+                    .len = self.slotCapacity(),
                     .metadata = metadata,
                     .items = self.values(),
                 };
@@ -848,6 +392,25 @@ fn Custom(
                 self.pointer_stability.lock();
                 defer self.pointer_stability.unlock();
                 try self.growIfNeeded(allocator, 1, ctx);
+            }
+            self.putAssumeCapacityNoClobberContext(key, value, ctx);
+        }
+
+        /// Like `putNoClobber`, but returns `error.OutOfMemory` if allocation is required.
+        pub fn putBoundedNoClobber(self: *Self, key: K, value: V) Allocator.Error!void {
+            if (@sizeOf(Context) != 0)
+                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call putBoundedNoClobberContext instead.");
+            return self.putBoundedNoClobberContext(key, value, undefined);
+        }
+        pub fn putBoundedNoClobberContext(
+            self: *Self,
+            key: K,
+            value: V,
+            ctx: Context,
+        ) Allocator.Error!void {
+            if (self.count() >= self.capacity()) {
+                assert(!self.containsContext(key, ctx));
+                return error.OutOfMemory;
             }
             self.putAssumeCapacityNoClobberContext(key, value, ctx);
         }
@@ -876,7 +439,7 @@ fn Custom(
             assert(!self.containsContext(key, ctx));
 
             const hash: Hash = ctx.hash(key);
-            const mask = self.capacity() - 1;
+            const mask = self.slotCapacity() - 1;
             var idx: usize = @truncate(hash & mask);
 
             var metadata = self.metadata.? + idx;
@@ -904,6 +467,25 @@ fn Custom(
         }
         pub fn fetchPutContext(self: *Self, allocator: Allocator, key: K, value: V, ctx: Context) Allocator.Error!?KV {
             const gop = try self.getOrPutContext(allocator, key, ctx);
+            var result: ?KV = null;
+            if (gop.found_existing) {
+                result = KV{
+                    .key = gop.key_ptr.*,
+                    .value = gop.value_ptr.*,
+                };
+            }
+            gop.value_ptr.* = value;
+            return result;
+        }
+
+        /// Like `fetchPut`, but returns `error.OutOfMemory` if allocation is required.
+        pub fn fetchPutBounded(self: *Self, key: K, value: V) Allocator.Error!?KV {
+            if (@sizeOf(Context) != 0)
+                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call fetchPutBoundedContext instead.");
+            return self.fetchPutBoundedContext(key, value, undefined);
+        }
+        pub fn fetchPutBoundedContext(self: *Self, key: K, value: V, ctx: Context) Allocator.Error!?KV {
+            const gop = try self.getOrPutBoundedContext(key, ctx);
             var result: ?KV = null;
             if (gop.found_existing) {
                 result = KV{
@@ -946,6 +528,8 @@ fn Custom(
             return self.fetchRemoveAdapted(key, ctx);
         }
         pub fn fetchRemoveAdapted(self: *Self, key: anytype, ctx: anytype) ?KV {
+            self.pointer_stability.lock();
+            defer self.pointer_stability.unlock();
             if (self.getIndex(key, ctx)) |idx| {
                 const old_key = &self.keys()[idx];
                 const old_val = &self.values()[idx];
@@ -977,10 +561,10 @@ fn Custom(
             // function is invalid for these parameters.
             const hash: Hash = ctx.hash(key);
 
-            const mask = self.capacity() - 1;
+            const mask = self.slotCapacity() - 1;
             const fingerprint = Metadata.takeFingerprint(hash);
             // Don't loop indefinitely when there are no empty slots.
-            var limit = self.capacity();
+            var limit = self.slotCapacity();
             var idx = @as(usize, @truncate(hash & mask));
 
             var metadata = self.metadata.? + idx;
@@ -1027,6 +611,17 @@ fn Custom(
         }
         pub fn putContext(self: *Self, allocator: Allocator, key: K, value: V, ctx: Context) Allocator.Error!void {
             const result = try self.getOrPutContext(allocator, key, ctx);
+            result.value_ptr.* = value;
+        }
+
+        /// Like `put`, but returns `error.OutOfMemory` if allocation is required.
+        pub fn putBounded(self: *Self, key: K, value: V) Allocator.Error!void {
+            if (@sizeOf(Context) != 0)
+                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call putBoundedContext instead.");
+            return self.putBoundedContext(key, value, undefined);
+        }
+        pub fn putBoundedContext(self: *Self, key: K, value: V, ctx: Context) Allocator.Error!void {
+            const result = try self.getOrPutBoundedContext(key, ctx);
             result.value_ptr.* = value;
         }
 
@@ -1115,19 +710,54 @@ fn Custom(
             {
                 self.pointer_stability.lock();
                 defer self.pointer_stability.unlock();
-                self.growIfNeeded(allocator, 1, ctx) catch |err| {
-                    // If allocation fails, try to do the lookup anyway.
-                    // If we find an existing item, we can return it.
-                    // Otherwise return the error, we could not add another.
-                    const index = self.getIndex(key, key_ctx) orelse return err;
-                    return GetOrPutResult{
-                        .key_ptr = &self.keys()[index],
-                        .value_ptr = &self.values()[index],
-                        .found_existing = true,
-                    };
+                self.growIfNeeded(allocator, 1, ctx) catch |err| switch (err) {
+                    error.OutOfMemory => return self.gopExistsOrOom(key, key_ctx),
                 };
             }
             return self.getOrPutAssumeCapacityAdapted(key, key_ctx);
+        }
+
+        /// Like `getOrPut`, but returns `error.OutOfMemory` if allocation is required.
+        pub fn getOrPutBounded(self: *Self, key: K) Allocator.Error!GetOrPutResult {
+            if (@sizeOf(Context) != 0)
+                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call getOrPutBoundedContext instead.");
+            return self.getOrPutBoundedContext(key, undefined);
+        }
+        pub fn getOrPutBoundedContext(
+            self: *Self,
+            key: K,
+            ctx: Context,
+        ) Allocator.Error!GetOrPutResult {
+            const gop = try self.getOrPutBoundedAdapted(key, ctx);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = key;
+            }
+            return gop;
+        }
+        pub fn getOrPutBoundedAdapted(
+            self: *Self,
+            key: anytype,
+            key_ctx: anytype,
+        ) Allocator.Error!GetOrPutResult {
+            assert(self.count() <= self.capacity());
+            if (self.count() == self.capacity()) return self.gopExistsOrOom(key, key_ctx);
+            return self.getOrPutAssumeCapacityAdapted(key, key_ctx);
+        }
+
+        /// If allocation fails or is not allowed, try to do the lookup anyway.
+        /// If we find an existing item, we can return it.
+        /// Otherwise return the error, we could not add another.
+        fn gopExistsOrOom(
+            self: *@This(),
+            key: anytype,
+            key_ctx: anytype,
+        ) Allocator.Error!GetOrPutResult {
+            const index = self.getIndex(key, key_ctx) orelse return error.OutOfMemory;
+            return GetOrPutResult{
+                .key_ptr = &self.keys()[index],
+                .value_ptr = &self.values()[index],
+                .found_existing = true,
+            };
         }
 
         pub fn getOrPutAssumeCapacity(self: *Self, key: K) GetOrPutResult {
@@ -1148,12 +778,12 @@ fn Custom(
             // function is invalid for these parameters.
             const hash: Hash = ctx.hash(key);
 
-            const mask = self.capacity() - 1;
+            const mask = self.slotCapacity() - 1;
             const fingerprint = Metadata.takeFingerprint(hash);
-            var limit = self.capacity();
+            var limit = self.slotCapacity();
             var idx = @as(usize, @truncate(hash & mask));
 
-            var first_tombstone_idx: usize = self.capacity(); // invalid index
+            var first_tombstone_idx: usize = self.slotCapacity(); // invalid index
             var metadata = self.metadata.? + idx;
             while (!metadata[0].isFree() and limit != 0) {
                 if (metadata[0].isUsed() and metadata[0].fingerprint == fingerprint) {
@@ -1168,7 +798,7 @@ fn Custom(
                             .found_existing = true,
                         };
                     }
-                } else if (first_tombstone_idx == self.capacity() and metadata[0].isTombstone()) {
+                } else if (first_tombstone_idx == self.slotCapacity() and metadata[0].isTombstone()) {
                     first_tombstone_idx = idx;
                 }
 
@@ -1177,7 +807,7 @@ fn Custom(
                 metadata = self.metadata.? + idx;
             }
 
-            if (first_tombstone_idx < self.capacity()) {
+            if (first_tombstone_idx < self.slotCapacity()) {
                 // Cheap try to lower probing lengths after deletions. Recycle a tombstone.
                 idx = first_tombstone_idx;
                 metadata = self.metadata.? + idx;
@@ -1199,18 +829,42 @@ fn Custom(
             };
         }
 
-        pub fn getOrPutValue(self: *Self, allocator: Allocator, key: K, value: V) Allocator.Error!Entry {
+        pub fn getOrPutValue(self: *Self, allocator: Allocator, key: K, value: V) Allocator.Error!GetOrPutResult {
             if (@sizeOf(Context) != 0)
                 @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call getOrPutValueContext instead.");
             return self.getOrPutValueContext(allocator, key, value, undefined);
         }
-        pub fn getOrPutValueContext(self: *Self, allocator: Allocator, key: K, value: V, ctx: Context) Allocator.Error!Entry {
+        pub fn getOrPutValueContext(self: *Self, allocator: Allocator, key: K, value: V, ctx: Context) Allocator.Error!GetOrPutResult {
             const res = try self.getOrPutAdapted(allocator, key, ctx);
             if (!res.found_existing) {
                 res.key_ptr.* = key;
                 res.value_ptr.* = value;
             }
-            return Entry{ .key_ptr = res.key_ptr, .value_ptr = res.value_ptr };
+            return res;
+        }
+
+        /// Like `getOrPutValue`, but returns `error.OutOfMemory` if allocation is required.
+        pub fn getOrPutValueBounded(
+            self: *Self,
+            key: K,
+            value: V,
+        ) Allocator.Error!GetOrPutResult {
+            if (@sizeOf(Context) != 0)
+                @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call getOrPutValueBoundedContext instead.");
+            return self.getOrPutValueBoundedContext(key, value, undefined);
+        }
+        pub fn getOrPutValueBoundedContext(
+            self: *Self,
+            key: K,
+            value: V,
+            ctx: Context,
+        ) Allocator.Error!GetOrPutResult {
+            const res = try self.getOrPutBoundedAdapted(key, ctx);
+            if (!res.found_existing) {
+                res.key_ptr.* = key;
+                res.value_ptr.* = value;
+            }
+            return res;
         }
 
         /// Return true if there is a value associated with key in the map.
@@ -1234,27 +888,20 @@ fn Custom(
             self.available += 1;
         }
 
-        /// If there is an `Entry` with a matching key, it is deleted from
-        /// the hash map, and this function returns true.  Otherwise this
-        /// function returns false.
-        ///
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
+        /// If there is an `Entry` with a matching key, it is deleted from the hash map, the unused
+        /// capacity is increased by one, and this function returns true. Otherwise, this function
+        /// returns false.
         pub fn remove(self: *Self, key: K) bool {
             if (@sizeOf(Context) != 0)
                 @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call removeContext instead.");
             return self.removeContext(key, undefined);
         }
-
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
         pub fn removeContext(self: *Self, key: K, ctx: Context) bool {
             return self.removeAdapted(key, ctx);
         }
-
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
         pub fn removeAdapted(self: *Self, key: anytype, ctx: anytype) bool {
+            self.pointer_stability.lock();
+            defer self.pointer_stability.unlock();
             if (self.getIndex(key, ctx)) |idx| {
                 self.removeByIndex(idx);
                 return true;
@@ -1263,18 +910,17 @@ fn Custom(
             return false;
         }
 
-        /// Delete the entry with key pointed to by key_ptr from the hash map.
-        /// key_ptr is assumed to be a valid pointer to a key that is present
-        /// in the hash map.
-        ///
-        /// TODO: answer the question in these doc comments, does this
-        /// increase the unused capacity by one?
-        pub fn removeByPtr(self: *Self, key_ptr: *K) void {
+        /// Delete the entry with key pointed to by key_ptr from the hash map, increasing the
+        /// available capacity by one. key_ptr is assumed to be a valid pointer to a key that is
+        /// present in the hash map.
+        pub fn removeByPtr(self: *Self, key_ptr: *const K) void {
+            self.pointer_stability.lock();
+            defer self.pointer_stability.unlock();
             // if @sizeOf(K) == 0 then there is at most one item in the hash
             // map, which is assumed to exist as key_ptr must be valid.  This
             // item must be at index 0.
             const idx = if (@sizeOf(K) > 0)
-                @as([*]K, @ptrCast(key_ptr)) - self.keys()
+                @as([*]const K, @ptrCast(key_ptr)) - self.keys()
             else
                 0;
 
@@ -1282,20 +928,12 @@ fn Custom(
         }
 
         fn initMetadatas(self: *Self) void {
-            @memset(@as([*]u8, @ptrCast(self.metadata.?))[0 .. @sizeOf(Metadata) * self.capacity()], 0);
-        }
-
-        // This counts the number of occupied slots (not counting tombstones), which is
-        // what has to stay under the max_load_percentage of capacity.
-        fn load(self: Self) Size {
-            const max_load = (self.capacity() * max_load_percentage) / 100;
-            assert(max_load >= self.available);
-            return @as(Size, @truncate(max_load - self.available));
+            @memset(@as([*]u8, @ptrCast(self.metadata.?))[0 .. @sizeOf(Metadata) * self.slotCapacity()], 0);
         }
 
         fn growIfNeeded(self: *Self, allocator: Allocator, new_count: Size, ctx: Context) Allocator.Error!void {
             if (new_count > self.available) {
-                try self.grow(allocator, capacityForSize(self.load() + new_count), ctx);
+                try self.grow(allocator, calcSlotCapacity(self.count() + new_count), ctx);
             }
         }
 
@@ -1304,21 +942,21 @@ fn Custom(
                 @compileError("Cannot infer context " ++ @typeName(Context) ++ ", call cloneContext instead.");
             return self.cloneContext(allocator, @as(Context, undefined));
         }
-        pub fn cloneContext(self: Self, allocator: Allocator, new_ctx: anytype) Allocator.Error!HashMapUnmanaged(K, V, @TypeOf(new_ctx), max_load_percentage) {
-            var other: HashMapUnmanaged(K, V, @TypeOf(new_ctx), max_load_percentage) = .empty;
+        pub fn cloneContext(self: Self, allocator: Allocator, new_ctx: anytype) Allocator.Error!Custom(K, V, @TypeOf(new_ctx), max_load_percentage) {
+            var other: Custom(K, V, @TypeOf(new_ctx), max_load_percentage) = .empty;
             if (self.size == 0)
                 return other;
 
-            const new_cap = capacityForSize(self.size);
-            try other.allocate(allocator, new_cap);
+            const new_slot_capacity = calcSlotCapacity(self.size);
+            try other.allocate(allocator, new_slot_capacity);
             other.initMetadatas();
-            other.available = @truncate((new_cap * max_load_percentage) / 100);
+            other.available = @truncate((new_slot_capacity * max_load_percentage) / 100);
 
             var i: Size = 0;
             var metadata = self.metadata.?;
             const keys_ptr = self.keys();
             const values_ptr = self.values();
-            while (i < self.capacity()) : (i += 1) {
+            while (i < self.slotCapacity()) : (i += 1) {
                 if (metadata[i].isUsed()) {
                     other.putAssumeCapacityNoClobberContext(keys_ptr[i], values_ptr[i], new_ctx);
                     if (other.size == self.size)
@@ -1349,8 +987,17 @@ fn Custom(
         /// After this function is called, there will be no tombstones in
         /// the HashMap, each of the entries is rehashed and any existing
         /// key/value pointers into the HashMap are invalidated.
-        pub fn rehash(self: *Self, ctx: anytype) void {
-            const mask = self.capacity() - 1;
+        pub fn rehash(self: *Self) void {
+            if (@sizeOf(Context) != 0)
+                @compileError("cannot infer context " ++ @typeName(Context) ++ "; call rehashContext instead");
+            return rehashContext(self, @as(Context, undefined));
+        }
+
+        pub fn rehashContext(self: *Self, ctx: anytype) void {
+            self.pointer_stability.lock();
+            defer self.pointer_stability.unlock();
+
+            const mask = self.slotCapacity() - 1;
 
             var metadata = self.metadata.?;
             var keys_ptr = self.keys();
@@ -1361,14 +1008,14 @@ fn Custom(
             // fingerprint to mark used buckets as being used and either free
             // (needing to be rehashed) or tombstone (already rehashed).
 
-            while (curr < self.capacity()) : (curr += 1) {
+            while (curr < self.slotCapacity()) : (curr += 1) {
                 metadata[curr].fingerprint = Metadata.free;
             }
 
             // Now iterate over all the buckets, rehashing them
 
             curr = 0;
-            while (curr < self.capacity()) {
+            while (curr < self.slotCapacity()) {
                 if (!metadata[curr].isUsed()) {
                     assert(metadata[curr].isFree());
                     curr += 1;
@@ -1427,13 +1074,13 @@ fn Custom(
             }
         }
 
-        fn grow(self: *Self, allocator: Allocator, new_capacity: Size, ctx: Context) Allocator.Error!void {
+        fn grow(self: *Self, allocator: Allocator, new_slot_capacity: Size, ctx: Context) Allocator.Error!void {
             @branchHint(.cold);
-            const new_cap = @max(new_capacity, minimal_capacity);
-            assert(new_cap > self.capacity());
+            const new_cap = @max(new_slot_capacity, minimal_capacity);
+            assert(new_cap > self.slotCapacity());
             assert(std.math.isPowerOfTwo(new_cap));
 
-            var map: Self = .{};
+            var map: Self = .empty;
             try map.allocate(allocator, new_cap);
             errdefer comptime unreachable;
             map.pointer_stability.lock();
@@ -1441,7 +1088,7 @@ fn Custom(
             map.available = @truncate((new_cap * max_load_percentage) / 100);
 
             if (self.size != 0) {
-                const old_capacity = self.capacity();
+                const old_capacity = self.slotCapacity();
                 for (
                     self.metadata.?[0..old_capacity],
                     self.keys()[0..old_capacity],
@@ -1501,7 +1148,7 @@ fn Custom(
             const val_align = if (@sizeOf(V) == 0) 1 else @alignOf(V);
             const max_align = comptime @max(header_align, key_align, val_align);
 
-            const cap: usize = self.capacity();
+            const cap: usize = self.slotCapacity();
             const meta_size = @sizeOf(Header) + cap * @sizeOf(Metadata);
             comptime assert(@alignOf(Metadata) == 1);
 
@@ -1538,19 +1185,108 @@ fn Custom(
     };
 }
 
+pub fn getAutoHashFn(comptime K: type, comptime Context: type) (fn (Context, K) u64) {
+    comptime {
+        assert(@hasDecl(std.hash_map, "String")); // detect when the following message needs updated
+        if (K == []const u8) {
+            @compileError("std.hash.autoHash does not allow slices here (" ++
+                @typeName(K) ++
+                ") because the intent is unclear. " ++
+                "Consider using std.hash_map.String for hashing the contents of []const u8. " ++
+                "Alternatively, consider using std.hash.autoHashStrat or providing your own hash function instead.");
+        }
+    }
+
+    return struct {
+        fn hash(ctx: Context, key: K) u64 {
+            _ = ctx;
+            if (std.meta.hasUniqueRepresentation(K)) {
+                return Wyhash.hash(0, std.mem.asBytes(&key));
+            } else {
+                var hasher = Wyhash.init(0);
+                autoHash(&hasher, key);
+                return hasher.final();
+            }
+        }
+    }.hash;
+}
+
+pub fn getAutoEqlFn(comptime K: type, comptime Context: type) (fn (Context, K, K) bool) {
+    return struct {
+        fn eql(ctx: Context, a: K, b: K) bool {
+            _ = ctx;
+            return std.meta.eql(a, b);
+        }
+    }.eql;
+}
+
+pub fn AutoContext(comptime K: type) type {
+    return struct {
+        pub const hash = getAutoHashFn(K, @This());
+        pub const eql = getAutoEqlFn(K, @This());
+    };
+}
+
+pub const StringContext = struct {
+    pub fn hash(self: @This(), s: []const u8) u64 {
+        _ = self;
+        return hashString(s);
+    }
+    pub fn eql(self: @This(), a: []const u8, b: []const u8) bool {
+        _ = self;
+        return eqlString(a, b);
+    }
+};
+
+pub fn eqlString(a: []const u8, b: []const u8) bool {
+    return mem.eql(u8, a, b);
+}
+
+pub fn hashString(s: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, s);
+}
+
+pub const StringIndexContext = struct {
+    bytes: *const std.ArrayList(u8),
+
+    pub fn eql(_: @This(), a: u32, b: u32) bool {
+        return a == b;
+    }
+
+    pub fn hash(ctx: @This(), key: u32) u64 {
+        return hashString(mem.sliceTo(ctx.bytes.items[key..], 0));
+    }
+};
+
+pub const StringIndexAdapter = struct {
+    bytes: *const std.ArrayList(u8),
+
+    pub fn eql(ctx: @This(), a: []const u8, b: u32) bool {
+        return mem.eql(u8, a, mem.sliceTo(ctx.bytes.items[b..], 0));
+    }
+
+    pub fn hash(_: @This(), adapted_key: []const u8) u64 {
+        assert(mem.findScalar(u8, adapted_key, 0) == null);
+        return hashString(adapted_key);
+    }
+};
+
+pub const default_max_load_percentage = 80;
+
 const testing = std.testing;
-const expect = std.testing.expect;
-const expectEqual = std.testing.expectEqual;
+const expect = testing.expect;
+const expectEqual = testing.expectEqual;
 
 test "basic usage" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     const count = 5;
     var i: u32 = 0;
     var total: u32 = 0;
     while (i < count) : (i += 1) {
-        try map.put(i, i);
+        try map.put(gpa, i, i);
         total += i;
     }
 
@@ -1571,39 +1307,59 @@ test "basic usage" {
 }
 
 test "ensureTotalCapacity" {
-    var map = AutoHashMap(i32, i32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(i32, i32) = .empty;
+    defer map.deinit(gpa);
 
-    try map.ensureTotalCapacity(20);
+    try map.ensureTotalCapacity(gpa, 20);
     const initial_capacity = map.capacity();
-    try testing.expect(initial_capacity >= 20);
+    try expect(initial_capacity >= 20);
     var i: i32 = 0;
-    while (i < 20) : (i += 1) {
-        try testing.expect(map.fetchPutAssumeCapacity(i, i + 10) == null);
+    while (i < map.capacity()) : (i += 1) {
+        try expect(map.fetchPutAssumeCapacity(i, i + 10) == null);
     }
     // shouldn't resize from putAssumeCapacity
-    try testing.expect(initial_capacity == map.capacity());
+    try expect(initial_capacity == map.capacity());
+}
+
+test "initEnsureCapacity" {
+    const gpa = testing.allocator;
+    const expected_count = 20;
+
+    var map: Auto(i32, i32) = try .initEnsureCapacity(gpa, expected_count);
+    defer map.deinit(gpa);
+
+    const initial_capacity = map.capacity();
+    try expect(initial_capacity >= expected_count);
+    var i: i32 = 0;
+    while (i < expected_count) : (i += 1) {
+        try expect(map.fetchPutAssumeCapacity(i, i + 10) == null);
+    }
+    // shouldn't resize from fetchPutAssumeCapacity
+    try expect(initial_capacity == map.capacity());
 }
 
 test "ensureUnusedCapacity with tombstones" {
-    var map = AutoHashMap(i32, i32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(i32, i32) = .empty;
+    defer map.deinit(gpa);
 
     var i: i32 = 0;
     while (i < 100) : (i += 1) {
-        try map.ensureUnusedCapacity(1);
+        try map.ensureUnusedCapacity(gpa, 1);
         map.putAssumeCapacity(i, i);
         _ = map.remove(i);
     }
 }
 
 test "clearRetainingCapacity" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     map.clearRetainingCapacity();
 
-    try map.put(1, 1);
+    try map.put(gpa, 1, 1);
     try expectEqual(map.get(1).?, 1);
     try expectEqual(map.count(), 1);
 
@@ -1623,14 +1379,15 @@ test "clearRetainingCapacity" {
 }
 
 test "grow" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     const growTo = 12456;
 
     var i: u32 = 0;
     while (i < growTo) : (i += 1) {
-        try map.put(i, i);
+        try map.put(gpa, i, i);
     }
     try expectEqual(map.count(), growTo);
 
@@ -1649,71 +1406,116 @@ test "grow" {
 }
 
 test "clone" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
-    var a = try map.clone();
-    defer a.deinit();
+    var a = try map.clone(gpa);
+    defer a.deinit(gpa);
 
     try expectEqual(a.count(), 0);
 
-    try a.put(1, 1);
-    try a.put(2, 2);
-    try a.put(3, 3);
+    try a.put(gpa, 1, 1);
+    try a.put(gpa, 2, 2);
+    try a.put(gpa, 3, 3);
 
-    var b = try a.clone();
-    defer b.deinit();
+    var b = try a.clone(gpa);
+    defer b.deinit(gpa);
 
     try expectEqual(b.count(), 3);
     try expectEqual(b.get(1).?, 1);
     try expectEqual(b.get(2).?, 2);
     try expectEqual(b.get(3).?, 3);
 
-    var original = AutoHashMap(i32, i32).init(std.testing.allocator);
-    defer original.deinit();
+    var original: Auto(i32, i32) = .empty;
+    defer original.deinit(gpa);
 
     var i: u8 = 0;
     while (i < 10) : (i += 1) {
-        try original.putNoClobber(i, i * 10);
+        try original.putNoClobber(gpa, i, i * 10);
     }
 
-    var copy = try original.clone();
-    defer copy.deinit();
+    var copy = try original.clone(gpa);
+    defer copy.deinit(gpa);
 
     i = 0;
     while (i < 10) : (i += 1) {
-        try testing.expect(copy.get(i).? == i * 10);
+        try expect(copy.get(i).? == i * 10);
+    }
+}
+
+test "move" {
+    const gpa = testing.allocator;
+
+    {
+        var map: Auto(usize, usize) = try .initEnsureCapacity(gpa, 10);
+        defer map.deinit(gpa);
+        for (0..10) |i| try map.put(gpa, i, i + 1);
+
+        var moved: Auto(usize, usize) = map.move();
+        defer moved.deinit(gpa);
+
+        try testing.expectEqual(0, map.count());
+        try testing.expectEqual(10, moved.count());
+
+        for (0..10) |i| {
+            try testing.expectEqual(null, map.get(i));
+            try testing.expectEqual(i + 1, moved.get(i).?);
+        }
+    }
+
+    {
+        var map: Auto(usize, usize) = .empty;
+        defer map.deinit(gpa);
+        for (0..10) |i| try map.put(gpa, i, i + 1);
+
+        var moved: Auto(usize, usize) = map.move();
+        defer moved.deinit(gpa);
+
+        try testing.expectEqual(0, map.count());
+        try testing.expectEqual(10, moved.count());
+
+        for (0..10) |i| {
+            try testing.expectEqual(null, map.get(i));
+            try testing.expectEqual(i + 1, moved.get(i).?);
+        }
     }
 }
 
 test "ensureTotalCapacity with existing elements" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
-    try map.put(0, 0);
-    try expectEqual(map.count(), 1);
-    try expectEqual(map.capacity(), @TypeOf(map).Unmanaged.minimal_capacity);
+    try map.put(gpa, 0, 0);
+    try expectEqual(1, map.count());
+    try expectEqual(
+        @TypeOf(map).minimal_capacity * default_max_load_percentage / 100,
+        map.capacity(),
+    );
 
-    try map.ensureTotalCapacity(65);
-    try expectEqual(map.count(), 1);
-    try expectEqual(map.capacity(), 128);
+    try map.ensureTotalCapacity(gpa, 65);
+    try expectEqual(1, map.count());
+    try expectEqual(128 * default_max_load_percentage / 100, map.capacity());
 }
 
 test "ensureTotalCapacity satisfies max load factor" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
-    try map.ensureTotalCapacity(127);
-    try expectEqual(map.capacity(), 256);
+    try map.ensureTotalCapacity(gpa, 127);
+    try expectEqual(256 * default_max_load_percentage / 100, map.capacity());
 }
 
 test "remove" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     var i: u32 = 0;
     while (i < 16) : (i += 1) {
-        try map.put(i, i);
+        try map.put(gpa, i, i);
     }
 
     i = 0;
@@ -1740,12 +1542,13 @@ test "remove" {
 }
 
 test "reverse removes" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     var i: u32 = 0;
     while (i < 16) : (i += 1) {
-        try map.putNoClobber(i, i);
+        try map.putNoClobber(gpa, i, i);
     }
 
     i = 16;
@@ -1762,12 +1565,14 @@ test "reverse removes" {
 }
 
 test "multiple removes on same metadata" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     var i: u32 = 0;
     while (i < 16) : (i += 1) {
-        try map.put(i, i);
+        try map.put(gpa, i, i);
     }
 
     _ = map.remove(7);
@@ -1788,10 +1593,10 @@ test "multiple removes on same metadata" {
         }
     }
 
-    try map.put(15, 15);
-    try map.put(13, 13);
-    try map.put(14, 14);
-    try map.put(7, 7);
+    try map.put(gpa, 15, 15);
+    try map.put(gpa, 13, 13);
+    try map.put(gpa, 14, 14);
+    try map.put(gpa, 7, 7);
     i = 0;
     while (i < 16) : (i += 1) {
         try expectEqual(map.get(i).?, i);
@@ -1799,27 +1604,29 @@ test "multiple removes on same metadata" {
 }
 
 test "put and remove loop in random order" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    var keys = std.array_list.Managed(u32).init(std.testing.allocator);
-    defer keys.deinit();
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
+
+    var keys: std.ArrayList(u32) = .empty;
+    defer keys.deinit(testing.allocator);
 
     const size = 32;
     const iterations = 100;
 
     var i: u32 = 0;
     while (i < size) : (i += 1) {
-        try keys.append(i);
+        try keys.append(testing.allocator, i);
     }
-    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    var prng = std.Random.DefaultPrng.init(testing.random_seed);
     const random = prng.random();
 
     while (i < iterations) : (i += 1) {
         random.shuffle(u32, keys.items);
 
         for (keys.items) |key| {
-            try map.put(key, key);
+            try map.put(gpa, key, key);
         }
         try expectEqual(map.count(), size);
 
@@ -1831,25 +1638,27 @@ test "put and remove loop in random order" {
 }
 
 test "remove many elements in random order" {
-    const Map = AutoHashMap(u32, u32);
-    const n = 1000 * 100;
-    var map = Map.init(std.heap.page_allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    var keys = std.array_list.Managed(u32).init(std.heap.page_allocator);
-    defer keys.deinit();
+    const Map = Auto(u32, u32);
+    const n = 1000 * 100;
+    var map: Map = .empty;
+    defer map.deinit(gpa);
+
+    var keys: std.ArrayList(u32) = .empty;
+    defer keys.deinit(testing.allocator);
 
     var i: u32 = 0;
     while (i < n) : (i += 1) {
-        keys.append(i) catch unreachable;
+        keys.append(testing.allocator, i) catch unreachable;
     }
 
-    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    var prng = std.Random.DefaultPrng.init(testing.random_seed);
     const random = prng.random();
     random.shuffle(u32, keys.items);
 
     for (keys.items) |key| {
-        map.put(key, key) catch unreachable;
+        map.put(gpa, key, key) catch unreachable;
     }
 
     random.shuffle(u32, keys.items);
@@ -1861,12 +1670,14 @@ test "remove many elements in random order" {
 }
 
 test "put" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     var i: u32 = 0;
     while (i < 16) : (i += 1) {
-        try map.put(i, i);
+        try map.put(gpa, i, i);
     }
 
     i = 0;
@@ -1876,7 +1687,7 @@ test "put" {
 
     i = 0;
     while (i < 16) : (i += 1) {
-        try map.put(i, i * 16 + 1);
+        try map.put(gpa, i, i * 16 + 1);
     }
 
     i = 0;
@@ -1886,10 +1697,12 @@ test "put" {
 }
 
 test "putAssumeCapacity" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    try map.ensureTotalCapacity(20);
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
+
+    try map.ensureTotalCapacity(gpa, 20);
     var i: u32 = 0;
     while (i < 20) : (i += 1) {
         map.putAssumeCapacityNoClobber(i, i);
@@ -1916,11 +1729,13 @@ test "putAssumeCapacity" {
 }
 
 test "repeat putAssumeCapacity/remove" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    try map.ensureTotalCapacity(20);
-    const limit = map.unmanaged.available;
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
+
+    try map.ensureTotalCapacity(gpa, 20);
+    const limit = map.available;
 
     var i: u32 = 0;
     while (i < limit) : (i += 1) {
@@ -1931,7 +1746,7 @@ test "repeat putAssumeCapacity/remove" {
     // Put to different keys so entries don't land in the just-freed slot.
     i = 0;
     while (i < 10 * limit) : (i += 1) {
-        try testing.expect(map.remove(i));
+        try expect(map.remove(i));
         if (i % 2 == 0) {
             map.putAssumeCapacityNoClobber(limit + i, i);
         } else {
@@ -1943,22 +1758,24 @@ test "repeat putAssumeCapacity/remove" {
     while (i < 10 * limit) : (i += 1) {
         try expectEqual(map.get(limit + i), i);
     }
-    try expectEqual(map.unmanaged.available, 0);
-    try expectEqual(map.unmanaged.count(), limit);
+    try expectEqual(map.available, 0);
+    try expectEqual(map.count(), limit);
 }
 
 test "getOrPut" {
-    var map = AutoHashMap(u32, u32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+
+    var map: Auto(u32, u32) = .empty;
+    defer map.deinit(gpa);
 
     var i: u32 = 0;
     while (i < 10) : (i += 1) {
-        try map.put(i * 2, 2);
+        try map.put(gpa, i * 2, 2);
     }
 
     i = 0;
     while (i < 20) : (i += 1) {
-        _ = try map.getOrPutValue(i, 1);
+        _ = try map.getOrPutValue(gpa, i, 1);
     }
 
     i = 0;
@@ -1971,55 +1788,60 @@ test "getOrPut" {
 }
 
 test "basic hash map usage" {
-    var map = AutoHashMap(i32, i32).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    try testing.expect((try map.fetchPut(1, 11)) == null);
-    try testing.expect((try map.fetchPut(2, 22)) == null);
-    try testing.expect((try map.fetchPut(3, 33)) == null);
-    try testing.expect((try map.fetchPut(4, 44)) == null);
+    var map: Auto(i32, i32) = .empty;
+    defer map.deinit(gpa);
 
-    try map.putNoClobber(5, 55);
-    try testing.expect((try map.fetchPut(5, 66)).?.value == 55);
-    try testing.expect((try map.fetchPut(5, 55)).?.value == 66);
+    try expect((try map.fetchPut(gpa, 1, 11)) == null);
+    try expect((try map.fetchPut(gpa, 2, 22)) == null);
+    try expect((try map.fetchPut(gpa, 3, 33)) == null);
+    try expect((try map.fetchPut(gpa, 4, 44)) == null);
 
-    const gop1 = try map.getOrPut(5);
-    try testing.expect(gop1.found_existing == true);
-    try testing.expect(gop1.value_ptr.* == 55);
+    try map.putNoClobber(gpa, 5, 55);
+    try expect((try map.fetchPut(gpa, 5, 66)).?.value == 55);
+    try expect((try map.fetchPut(gpa, 5, 55)).?.value == 66);
+
+    const gop1 = try map.getOrPut(gpa, 5);
+    try expect(gop1.found_existing == true);
+    try expect(gop1.value_ptr.* == 55);
     gop1.value_ptr.* = 77;
-    try testing.expect(map.getEntry(5).?.value_ptr.* == 77);
+    try expect(map.getEntry(5).?.value_ptr.* == 77);
 
-    const gop2 = try map.getOrPut(99);
-    try testing.expect(gop2.found_existing == false);
+    const gop2 = try map.getOrPut(gpa, 99);
+    try expect(gop2.found_existing == false);
     gop2.value_ptr.* = 42;
-    try testing.expect(map.getEntry(99).?.value_ptr.* == 42);
+    try expect(map.getEntry(99).?.value_ptr.* == 42);
 
-    const gop3 = try map.getOrPutValue(5, 5);
-    try testing.expect(gop3.value_ptr.* == 77);
+    const gop3 = try map.getOrPutValue(gpa, 5, 5);
+    try expect(gop3.value_ptr.* == 77);
+    try expect(gop3.found_existing);
 
-    const gop4 = try map.getOrPutValue(100, 41);
-    try testing.expect(gop4.value_ptr.* == 41);
+    const gop4 = try map.getOrPutValue(gpa, 100, 41);
+    try expect(gop4.value_ptr.* == 41);
+    try expect(!gop4.found_existing);
 
-    try testing.expect(map.contains(2));
-    try testing.expect(map.getEntry(2).?.value_ptr.* == 22);
-    try testing.expect(map.get(2).? == 22);
+    try expect(map.contains(2));
+    try expect(map.getEntry(2).?.value_ptr.* == 22);
+    try expect(map.get(2).? == 22);
 
     const rmv1 = map.fetchRemove(2);
-    try testing.expect(rmv1.?.key == 2);
-    try testing.expect(rmv1.?.value == 22);
-    try testing.expect(map.fetchRemove(2) == null);
-    try testing.expect(map.remove(2) == false);
-    try testing.expect(map.getEntry(2) == null);
-    try testing.expect(map.get(2) == null);
+    try expect(rmv1.?.key == 2);
+    try expect(rmv1.?.value == 22);
+    try expect(map.fetchRemove(2) == null);
+    try expect(map.remove(2) == false);
+    try expect(map.getEntry(2) == null);
+    try expect(map.get(2) == null);
 
-    try testing.expect(map.remove(3) == true);
+    try expect(map.remove(3) == true);
 }
 
 test "getOrPutAdapted" {
+    const gpa = testing.allocator;
     const AdaptedContext = struct {
         fn eql(self: @This(), adapted_key: []const u8, test_key: u64) bool {
             _ = self;
-            return std.fmt.parseInt(u64, adapted_key, 10) catch unreachable == test_key;
+            return (std.fmt.parseInt(u64, adapted_key, 10) catch unreachable) == test_key;
         }
         fn hash(self: @This(), adapted_key: []const u8) u64 {
             _ = self;
@@ -2027,8 +1849,8 @@ test "getOrPutAdapted" {
             return (AutoContext(u64){}).hash(key);
         }
     };
-    var map = AutoHashMap(u64, u64).init(testing.allocator);
-    defer map.deinit();
+    var map: Auto(u64, u64) = .empty;
+    defer map.deinit(gpa);
 
     const keys = [_][]const u8{
         "1231",
@@ -2046,83 +1868,89 @@ test "getOrPutAdapted" {
     var real_keys: [keys.len]u64 = undefined;
 
     inline for (keys, 0..) |key_str, i| {
-        const result = try map.getOrPutAdapted(key_str, AdaptedContext{});
-        try testing.expect(!result.found_existing);
+        const result = try map.getOrPutAdapted(gpa, key_str, AdaptedContext{});
+        try expect(!result.found_existing);
         real_keys[i] = std.fmt.parseInt(u64, key_str, 10) catch unreachable;
         result.key_ptr.* = real_keys[i];
         result.value_ptr.* = i * 2;
     }
 
-    try testing.expectEqual(map.count(), keys.len);
+    try expectEqual(map.count(), keys.len);
 
     inline for (keys, 0..) |key_str, i| {
         const result = map.getOrPutAssumeCapacityAdapted(key_str, AdaptedContext{});
-        try testing.expect(result.found_existing);
-        try testing.expectEqual(real_keys[i], result.key_ptr.*);
-        try testing.expectEqual(@as(u64, i) * 2, result.value_ptr.*);
-        try testing.expectEqual(real_keys[i], map.getKeyAdapted(key_str, AdaptedContext{}).?);
+        try expect(result.found_existing);
+        try expectEqual(real_keys[i], result.key_ptr.*);
+        try expectEqual(@as(u64, i) * 2, result.value_ptr.*);
+        try expectEqual(real_keys[i], map.getKeyAdapted(key_str, AdaptedContext{}).?);
     }
 }
 
 test "ensureUnusedCapacity" {
-    var map = AutoHashMap(u64, u64).init(testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    try map.ensureUnusedCapacity(32);
+    var map: Auto(u64, u64) = .empty;
+    defer map.deinit(gpa);
+
+    try map.ensureUnusedCapacity(gpa, 32);
     const capacity = map.capacity();
-    try map.ensureUnusedCapacity(32);
+    try map.ensureUnusedCapacity(gpa, 32);
 
     // Repeated ensureUnusedCapacity() calls with no insertions between
     // should not change the capacity.
-    try testing.expectEqual(capacity, map.capacity());
+    try expectEqual(capacity, map.capacity());
 }
 
 test "removeByPtr" {
-    var map = AutoHashMap(i32, u64).init(testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+
+    var map: Auto(i32, u64) = .empty;
+    defer map.deinit(gpa);
 
     var i: i32 = undefined;
 
     i = 0;
     while (i < 10) : (i += 1) {
-        try map.put(i, 0);
+        try map.put(gpa, i, 0);
     }
 
-    try testing.expect(map.count() == 10);
+    try expect(map.count() == 10);
 
     i = 0;
     while (i < 10) : (i += 1) {
         const key_ptr = map.getKeyPtr(i);
-        try testing.expect(key_ptr != null);
+        try expect(key_ptr != null);
 
         if (key_ptr) |ptr| {
             map.removeByPtr(ptr);
         }
     }
 
-    try testing.expect(map.count() == 0);
+    try expect(map.count() == 0);
 }
 
 test "removeByPtr 0 sized key" {
-    var map = AutoHashMap(u0, u64).init(testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
 
-    try map.put(0, 0);
+    var map: Auto(u0, u64) = .empty;
+    defer map.deinit(gpa);
 
-    try testing.expect(map.count() == 1);
+    try map.put(gpa, 0, 0);
+
+    try expect(map.count() == 1);
 
     const key_ptr = map.getKeyPtr(0);
-    try testing.expect(key_ptr != null);
+    try expect(key_ptr != null);
 
     if (key_ptr) |ptr| {
         map.removeByPtr(ptr);
     }
 
-    try testing.expect(map.count() == 0);
+    try expect(map.count() == 0);
 }
 
 test "repeat fetchRemove" {
-    var map: AutoHashMapUnmanaged(u64, void) = .empty;
+    var map: Auto(u64, void) = .empty;
     defer map.deinit(testing.allocator);
 
     try map.ensureTotalCapacity(testing.allocator, 4);
@@ -2135,24 +1963,26 @@ test "repeat fetchRemove" {
     // fetchRemove() should make slots available.
     var i: usize = 0;
     while (i < 10) : (i += 1) {
-        try testing.expect(map.fetchRemove(3) != null);
+        try expect(map.fetchRemove(3) != null);
         map.putAssumeCapacity(3, {});
     }
 
-    try testing.expect(map.get(0) != null);
-    try testing.expect(map.get(1) != null);
-    try testing.expect(map.get(2) != null);
-    try testing.expect(map.get(3) != null);
+    try expect(map.get(0) != null);
+    try expect(map.get(1) != null);
+    try expect(map.get(2) != null);
+    try expect(map.get(3) != null);
 }
 
 test "getOrPut allocation failure" {
-    var map: std.StringHashMapUnmanaged(void) = .empty;
-    try testing.expectError(error.OutOfMemory, map.getOrPut(std.testing.failing_allocator, "hello"));
+    var map: String(void) = .empty;
+    try testing.expectError(error.OutOfMemory, map.getOrPut(testing.failing_allocator, "hello"));
 }
 
 test "rehash" {
-    var map = AutoHashMap(usize, usize).init(std.testing.allocator);
-    defer map.deinit();
+    const gpa = testing.allocator;
+
+    var map: Auto(usize, usize) = .empty;
+    defer map.deinit(gpa);
 
     var prng = std.Random.DefaultPrng.init(0);
     const random = prng.random();
@@ -2160,7 +1990,7 @@ test "rehash" {
     const count = 4 * random.intRangeLessThan(u32, 100_000, 500_000);
 
     for (0..count) |i| {
-        try map.put(i, i);
+        try map.put(gpa, i, i);
         if (i % 3 == 0) {
             try expectEqual(map.remove(i), true);
         }
@@ -2182,7 +2012,7 @@ test "rehash" {
 test "removeByPtr, key is array" {
     const gpa = testing.allocator;
 
-    var map: AutoHashMapUnmanaged([2]u32, u32) = .empty;
+    var map: Auto([2]u32, u32) = .empty;
     defer map.deinit(gpa);
 
     const key: [2]u32 = .{ 1, 2 };
@@ -2196,4 +2026,269 @@ test "removeByPtr, key is array" {
 
     try expectEqual(0, map.count());
     try expectEqual(null, map.get(key));
+}
+
+test "key value iterators" {
+    const gpa = testing.allocator;
+
+    var map: Auto(usize, usize) = .empty;
+    defer map.deinit(gpa);
+
+    for (0..3) |i| try map.put(gpa, i, i + 1);
+
+    var found_key: [3]bool = @splat(false);
+    var keys = map.keyIterator();
+    for (0..3) |_| {
+        const key = keys.next().?.*;
+        try expect(!found_key[key]);
+        found_key[key] = true;
+    }
+    try expectEqual(null, keys.next());
+    for (found_key) |found| try expect(found);
+
+    var found_value: [3]bool = @splat(false);
+    var values = map.valueIterator();
+    for (0..3) |_| {
+        const value = values.next().?.*;
+        try expect(!found_value[value - 1]);
+        found_value[value - 1] = true;
+    }
+    try expectEqual(null, values.next());
+    for (found_value) |found| try expect(found);
+}
+
+test "put bounded no clobber" {
+    const gpa = testing.allocator;
+    const expected_count = 20;
+    var map: Auto(i32, i32) = try .initEnsureCapacity(
+        testing.allocator,
+        expected_count,
+    );
+    defer map.deinit(gpa);
+    try expect(map.capacity() >= expected_count);
+
+    map.lockPointers();
+    defer map.unlockPointers();
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try map.putBoundedNoClobber(i, i + 1);
+    }
+
+    for (0..expected_count) |u| {
+        const i: i32 = @intCast(u);
+        try testing.expectError(error.OutOfMemory, map.putBoundedNoClobber(-(i + 1), 0));
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expectEqual(i + 1, map.get(i).?);
+    }
+}
+
+test "fetch put bounded" {
+    const gpa = testing.allocator;
+
+    const expected_count = 20;
+    var map: Auto(i32, i32) = try .initEnsureCapacity(gpa, expected_count);
+    defer map.deinit(gpa);
+    try expect(map.capacity() >= expected_count);
+
+    map.lockPointers();
+    defer map.unlockPointers();
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        // Not found, not full
+        try expectEqual(null, try map.fetchPutBounded(i, i + 1));
+        // Found, not full
+        try expectEqual(Auto(i32, i32).KV{
+            .key = i,
+            .value = i + 1,
+        }, try map.fetchPutBounded(i, (i + 1) * 2));
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        // Not found, full
+        try testing.expectError(error.OutOfMemory, map.fetchPutBounded(-(i + 1), 0));
+        // Found, full
+        try expectEqual(Auto(i32, i32).KV{
+            .key = i,
+            .value = (i + 1) * 2,
+        }, try map.fetchPutBounded(i, (i + 1) * 2 + 1));
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expectEqual((i + 1) * 2 + 1, map.get(i).?);
+    }
+}
+
+test "put bounded" {
+    const gpa = testing.allocator;
+
+    const expected_count = 20;
+    var map: Auto(i32, i32) = try .initEnsureCapacity(gpa, expected_count);
+    defer map.deinit(gpa);
+    try expect(map.capacity() >= expected_count);
+
+    map.lockPointers();
+    defer map.unlockPointers();
+
+    // Not full
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try map.putBounded(i, i);
+        try map.putBounded(i, i + 1);
+    }
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expectEqual(i + 1, map.get(i).?);
+    }
+
+    // Full
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try testing.expectError(error.OutOfMemory, map.putBounded(-(i + 1), 0));
+        try map.putBounded(i, (i + 1) * 2);
+    }
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expectEqual((i + 1) * 2, map.get(i).?);
+    }
+}
+
+test "get or put bounded" {
+    const gpa = testing.allocator;
+
+    const expected_count = 20;
+    var map: Auto(i32, i32) = try .initEnsureCapacity(gpa, expected_count);
+    defer map.deinit(gpa);
+    try expect(map.capacity() >= expected_count);
+
+    map.lockPointers();
+    defer map.unlockPointers();
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+
+        // Not found, not full
+        const not_found = try map.getOrPutBounded(i);
+        try expectEqual(i, not_found.key_ptr.*);
+        try expect(!not_found.found_existing);
+        not_found.value_ptr.* = i + 1;
+
+        // Found, not full
+        const found = try map.getOrPutBounded(i);
+        try expectEqual(i, found.key_ptr.*);
+        try expectEqual(i + 1, found.value_ptr.*);
+        try expect(found.found_existing);
+        found.value_ptr.* *= 2;
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+
+        // Not found, full
+        try testing.expectError(
+            error.OutOfMemory,
+            map.getOrPutBounded(-(i + 1)),
+        );
+
+        // Found, full
+        const found = try map.getOrPutBounded(i);
+        try expectEqual(i, found.key_ptr.*);
+        try expectEqual((i + 1) * 2, found.value_ptr.*);
+        try expect(found.found_existing);
+        found.value_ptr.* += 1;
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expectEqual((i + 1) * 2 + 1, map.get(i).?);
+    }
+}
+
+test "get or put value bounded" {
+    const gpa = testing.allocator;
+
+    const expected_count = 20;
+    var map: Auto(i32, i32) = try .initEnsureCapacity(gpa, expected_count);
+    defer map.deinit(gpa);
+    try expect(map.capacity() >= expected_count);
+
+    map.lockPointers();
+    defer map.unlockPointers();
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+
+        // Not found, not full
+        const not_found = try map.getOrPutValueBounded(i, i + 1);
+        try expectEqual(i, not_found.key_ptr.*);
+        try expectEqual(i + 1, not_found.value_ptr.*);
+        try expect(!not_found.found_existing);
+
+        // Found, not full
+        const found = try map.getOrPutValueBounded(i, (i + 1) * 2);
+        try expectEqual(i, found.key_ptr.*);
+        try expectEqual(i + 1, not_found.value_ptr.*);
+        try expect(found.found_existing);
+        found.value_ptr.* *= 2;
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+
+        // Not found, full
+        try testing.expectError(
+            error.OutOfMemory,
+            map.getOrPutValueBounded(-(i + 1), 0),
+        );
+
+        // Found, full
+        const found = try map.getOrPutValueBounded(i, (i + 1) * 2 + 1);
+        try expectEqual(i, found.key_ptr.*);
+        try expectEqual((i + 1) * 2, found.value_ptr.*);
+        try expect(found.found_existing);
+        found.value_ptr.* += 1;
+    }
+
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expectEqual((i + 1) * 2 + 1, map.get(i).?);
+    }
+}
+
+test "remove increases available capacity" {
+    const gpa = testing.allocator;
+
+    const expected_count = 20;
+    var map: Auto(i32, i32) = try .initEnsureCapacity(gpa, expected_count);
+    defer map.deinit(gpa);
+    try expect(map.capacity() >= expected_count);
+
+    // Fill the hash map
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try map.putBounded(i, i + 1);
+    }
+
+    // No more inserts should be allowed
+    try testing.expectError(error.OutOfMemory, map.putBounded(-1, 0));
+    try testing.expectEqual(0, map.available);
+
+    // Removing an item makes room for one more
+    for (0..map.capacity()) |u| {
+        const i: i32 = @intCast(u);
+        try expect(map.remove(i));
+        try testing.expectEqual(1, map.available);
+        try map.putBounded(-i, i + 1);
+        try testing.expectEqual(0, map.available);
+    }
+
+    // No more inserts should be allowed
+    try testing.expectError(error.OutOfMemory, map.putBounded(1, 0));
+    try testing.expectEqual(0, map.available);
 }

@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const mem = std.mem;
 const maxInt = std.math.maxInt;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const windows = std.os.windows;
 const ntdll = std.os.windows.ntdll;
 const posix = std.posix;
@@ -24,7 +24,7 @@ pub const vtable: Allocator.VTable = .{
 /// that don't provide a hint (for security reasons, but it serves our needs
 /// too).
 const enable_hints = switch (builtin.target.os.tag) {
-    .linux => !builtin.target.cpu.arch.isSPARC(), // https://bugzilla.kernel.org/show_bug.cgi?id=221820
+    .linux => !builtin.target.cpu.arch.isSparc(), // https://bugzilla.kernel.org/show_bug.cgi?id=221820
     .openbsd => false,
     else => true,
 };

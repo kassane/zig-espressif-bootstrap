@@ -3,6 +3,7 @@
 const ElfFile = @This();
 
 const std = @import("std");
+const assert = std.safety.assert;
 const Io = std.Io;
 const Endian = std.builtin.Endian;
 const Dwarf = std.debug.Dwarf;
@@ -13,7 +14,7 @@ is_64: bool,
 endian: Endian,
 
 /// This is `null` iff any of the required DWARF sections were missing. `ElfFile.load` does *not*
-/// call `Dwarf.open`, `Dwarf.scanAllFunctions`, etc; that is the caller's responsibility.
+/// call `Dwarf.open`; that is the caller's responsibility.
 dwarf: ?Dwarf,
 
 /// If non-`null`, describes the `.eh_frame` section, which can be used with `Dwarf.Unwind`.
@@ -31,11 +32,11 @@ symbol_search_table: ?[]usize,
 
 /// The memory-mapped ELF file, which is referenced by `dwarf`. This field is here only so that
 /// this memory can be unmapped by `ElfFile.deinit`.
-mapped_file: []align(std.heap.page_size_min) const u8,
+mapped_file: Io.File.MemoryMap,
 /// Sometimes, debug info is stored separately to the main ELF file. In that case, `mapped_file`
 /// is the mapped ELF binary, and `mapped_debug_file` is the mapped debug info file. Both must
 /// be unmapped by `ElfFile.deinit`.
-mapped_debug_file: ?[]align(std.heap.page_size_min) const u8,
+mapped_debug_file: ?Io.File.MemoryMap,
 
 arena: std.heap.ArenaAllocator.State,
 
@@ -90,20 +91,21 @@ pub const DebugInfoSearchPaths = struct {
     }
 };
 
-pub fn deinit(ef: *ElfFile, gpa: Allocator) void {
+pub fn deinit(ef: *ElfFile, gpa: Allocator, io: std.Io) void {
     if (ef.dwarf) |*dwarf| dwarf.deinit(gpa);
     if (ef.symbol_search_table) |t| gpa.free(t);
     var arena = ef.arena.promote(gpa);
     arena.deinit();
 
-    std.posix.munmap(ef.mapped_file);
-    if (ef.mapped_debug_file) |m| std.posix.munmap(m);
+    ef.mapped_file.destroy(io);
+    if (ef.mapped_debug_file) |*m| m.destroy(io);
 
     ef.* = undefined;
 }
 
-pub const LoadError = error{
-    OutOfMemory,
+pub const LoadError = Allocator.Error || Io.Cancelable || error{
+    Unexpected,
+    ReadFailed,
     Overflow,
     TruncatedElfFile,
     InvalidCompressedSection,
@@ -111,16 +113,6 @@ pub const LoadError = error{
     InvalidElfVersion,
     InvalidElfClass,
     InvalidElfEndian,
-    // The remaining errors all occur when attemping to stat or mmap a file.
-    SystemResources,
-    MemoryMappingNotSupported,
-    AccessDenied,
-    LockedMemoryLimitExceeded,
-    ProcessFdQuotaExceeded,
-    SystemFdQuotaExceeded,
-    Streaming,
-    Canceled,
-    Unexpected,
 };
 
 pub fn load(
@@ -138,11 +130,11 @@ pub fn load(
         error.CrcMismatch => unreachable, // we passed crc as null
         else => |e| return e,
     };
-    errdefer std.posix.munmap(result.mapped_mem);
+    errdefer result.mapped_file.destroy(io);
 
     // `loadInner` did most of the work, but we might need to load an external debug info file
 
-    const di_mapped_mem: ?[]align(std.heap.page_size_min) const u8 = load_di: {
+    const di_mapped_file: ?Io.File.MemoryMap = load_di: {
         if (result.sections.get(.debug_info) != null and
             result.sections.get(.debug_abbrev) != null and
             result.sections.get(.debug_str) != null and
@@ -218,31 +210,32 @@ pub fn load(
             {
                 break :dwarf null; // debug info not present
             }
-            var sections: Dwarf.SectionArray = @splat(null);
-            const info = @typeInfo(Dwarf.Section.Id).@"enum";
-            inline for (info.field_names, info.field_values) |f_name, f_value| {
-                if (result.sections.get(@field(Section.Id, f_name))) |s| {
-                    sections[f_value] = .{ .data = s.bytes, .owned = false };
-                }
-            }
-            break :dwarf .{ .sections = sections };
+            var dwarf: Dwarf = .empty;
+            dwarf.endian = result.endian;
+            for (
+                &dwarf.sections.values,
+                result.sections.values[0..dwarf.sections.values.len],
+            ) |*dwarf_section, section| if (section) |s| {
+                dwarf_section.* = .{ .slice = s.bytes };
+            };
+            break :dwarf dwarf;
         },
         .eh_frame = if (result.sections.get(.eh_frame)) |s| .{
-            .vaddr = s.header.sh_addr,
+            .vaddr = s.header.addr,
             .bytes = s.bytes,
         } else null,
         .debug_frame = if (result.sections.get(.debug_frame)) |s| .{
-            .vaddr = s.header.sh_addr,
+            .vaddr = s.header.addr,
             .bytes = s.bytes,
         } else null,
         .strtab = if (result.sections.get(.strtab)) |s| s.bytes else null,
         .symtab = if (result.sections.get(.symtab)) |s| .{
-            .entry_size = s.header.sh_entsize,
+            .entry_size = s.header.entsize,
             .bytes = s.bytes,
         } else null,
         .symbol_search_table = null,
-        .mapped_file = result.mapped_mem,
-        .mapped_debug_file = di_mapped_mem,
+        .mapped_file = result.mapped_file,
+        .mapped_debug_file = di_mapped_file,
         .arena = arena_instance.state,
     };
 }
@@ -262,7 +255,7 @@ pub fn searchSymtab(ef: *ElfFile, gpa: Allocator, vaddr: u64) error{
 
     switch (ef.is_64) {
         inline true, false => |is_64| {
-            const Sym = if (is_64) elf.Elf64_Sym else elf.Elf32_Sym;
+            const Sym = if (is_64) elf.Elf64.Sym else elf.Elf32.Sym;
             if (symtab.entry_size != @sizeOf(Sym)) return error.BadSymtab;
             const symbols: []align(1) const Sym = @ptrCast(symtab.bytes);
             if (ef.symbol_search_table == null) {
@@ -279,8 +272,8 @@ pub fn searchSymtab(ef: *ElfFile, gpa: Allocator, vaddr: u64) error{
                     // the target address is after the *end* of this symbol. This synchronizes with
                     // the logic in `buildSymbolSearchTable` which sorts by *end* address.
                     var sym = ctx.symbols[sym_index];
-                    if (ctx.swap_endian) std.mem.byteSwapAllFields(Sym, &sym);
-                    const sym_end = sym.st_value + sym.st_size;
+                    if (ctx.swap_endian) std.mem.byteSwap(Sym, &sym);
+                    const sym_end = sym.value + sym.size;
                     return ctx.target >= sym_end;
                 }
             };
@@ -291,10 +284,10 @@ pub fn searchSymtab(ef: *ElfFile, gpa: Allocator, vaddr: u64) error{
             }), SearchContext.predicate);
             if (sym_index_index == search_table.len) return .unknown;
             var sym = symbols[search_table[sym_index_index]];
-            if (swap_endian) std.mem.byteSwapAllFields(Sym, &sym);
-            if (vaddr < sym.st_value or vaddr >= sym.st_value + sym.st_size) return .unknown;
+            if (swap_endian) std.mem.byteSwap(Sym, &sym);
+            if (vaddr < sym.value or vaddr >= sym.value + sym.size) return .unknown;
             return .{
-                .name = std.mem.sliceTo(strtab[sym.st_name..], 0),
+                .name = std.mem.sliceTo(strtab[sym.name..], 0),
                 .compile_unit_name = null,
                 .source_location = null,
             };
@@ -313,9 +306,9 @@ fn buildSymbolSearchTable(gpa: Allocator, endian: Endian, comptime Sym: type, sy
 
     for (symbols, 0..) |sym_orig, sym_index| {
         var sym = sym_orig;
-        if (swap_endian) std.mem.byteSwapAllFields(Sym, &sym);
-        if (sym.st_name == 0) continue;
-        if (sym.st_shndx == elf.SHN_UNDEF) continue;
+        if (swap_endian) std.mem.byteSwap(Sym, &sym);
+        if (sym.name == 0) continue;
+        if (sym.shndx == elf.SHN_UNDEF) continue;
         try result.append(gpa, sym_index);
     }
 
@@ -327,11 +320,11 @@ fn buildSymbolSearchTable(gpa: Allocator, endian: Endian, comptime Sym: type, sy
             var lhs_sym = ctx.symbols[lhs_sym_index];
             var rhs_sym = ctx.symbols[rhs_sym_index];
             if (ctx.swap_endian) {
-                std.mem.byteSwapAllFields(Sym, &lhs_sym);
-                std.mem.byteSwapAllFields(Sym, &rhs_sym);
+                std.mem.byteSwap(Sym, &lhs_sym);
+                std.mem.byteSwap(Sym, &rhs_sym);
             }
-            const lhs_val = lhs_sym.st_value + lhs_sym.st_size;
-            const rhs_val = rhs_sym.st_value + rhs_sym.st_size;
+            const lhs_val = lhs_sym.value + lhs_sym.size;
+            const rhs_val = rhs_sym.value + rhs_sym.size;
             return lhs_val < rhs_val;
         }
     };
@@ -345,7 +338,7 @@ fn buildSymbolSearchTable(gpa: Allocator, endian: Endian, comptime Sym: type, sy
 
 /// Only used locally, during `load`.
 const Section = struct {
-    header: elf.Elf64_Shdr,
+    header: elf.Elf64.Shdr,
     bytes: []const u8,
     const Id = enum {
         // DWARF sections: see `Dwarf.Section.Id`.
@@ -366,6 +359,13 @@ const Section = struct {
         debug_frame,
         symtab,
         strtab,
+
+        comptime {
+            const dwarf_ids = @typeInfo(Dwarf.Section.Id).@"enum".field_names;
+            for (@typeInfo(Id).@"enum".field_names[0..dwarf_ids.len], dwarf_ids) |id, dwarf_id| {
+                assert(std.mem.eql(u8, id, dwarf_id));
+            }
+        }
     };
     const Array = std.enums.EnumArray(Section.Id, ?Section);
 };
@@ -377,13 +377,15 @@ fn loadSeparateDebugFile(
     opt_crc: ?u32,
     comptime fmt: []const u8,
     args: anytype,
-) Allocator.Error!?[]align(std.heap.page_size_min) const u8 {
-    const path = try std.fmt.allocPrint(arena, fmt, args);
+) (Allocator.Error || Io.Cancelable)!?std.Io.File.MemoryMap {
+    const path = try arena.print(fmt, args);
     const elf_file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer elf_file.close(io);
 
-    const result = loadInner(arena, io, elf_file, opt_crc) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
+    var result = loadInner(arena, io, elf_file, opt_crc) catch |err| switch (err) {
+        error.OutOfMemory,
+        error.Canceled,
+        => |e| return e,
         error.CrcMismatch => return null,
         else => return null,
     };
@@ -405,7 +407,7 @@ fn loadSeparateDebugFile(
         result.endian != main_loaded.endian or
         !have_debug_sections)
     {
-        std.posix.munmap(result.mapped_mem);
+        result.mapped_file.destroy(io);
         return null;
     }
 
@@ -416,52 +418,56 @@ fn loadSeparateDebugFile(
         }
     }
 
-    return result.mapped_mem;
+    return result.mapped_file;
 }
 
 const LoadInnerResult = struct {
     is_64: bool,
     endian: Endian,
     sections: Section.Array,
-    mapped_mem: []align(std.heap.page_size_min) const u8,
+    mapped_file: Io.File.MemoryMap,
 };
 fn loadInner(
     arena: Allocator,
     io: Io,
     elf_file: Io.File,
     opt_crc: ?u32,
-) (LoadError || error{ CrcMismatch, Streaming, Canceled })!LoadInnerResult {
-    const mapped_mem: []align(std.heap.page_size_min) const u8 = mapped: {
+) (LoadError || error{CrcMismatch})!LoadInnerResult {
+    var mapped_file: Io.File.MemoryMap = mapped: {
         const file_len = std.math.cast(
             usize,
             elf_file.length(io) catch |err| switch (err) {
+                error.Canceled,
+                error.Unexpected,
+                => |e| return e,
                 error.PermissionDenied => unreachable, // not asking for PROT_EXEC
-                else => |e| return e,
+                else => return error.ReadFailed,
             },
         ) orelse return error.Overflow;
 
-        break :mapped std.posix.mmap(
-            null,
-            file_len,
-            .{ .READ = true },
-            .{ .TYPE = .SHARED },
-            elf_file.handle,
-            0,
-        ) catch |err| switch (err) {
-            error.MappingAlreadyExists => unreachable, // not using FIXED_NOREPLACE
+        break :mapped elf_file.createMemoryMap(io, .{
+            .len = file_len,
+            .protection = .{ .read = true },
+            .populate = false,
+        }) catch |err| switch (err) {
+            error.OutOfMemory,
+            error.Canceled,
+            error.Unexpected,
+            => |e| return e,
             error.PermissionDenied => unreachable, // not asking for PROT_EXEC
-            else => |e| return e,
+            error.NotOpenForReading => unreachable, // we open the file with read permission
+            else => return error.ReadFailed,
         };
     };
+    errdefer mapped_file.destroy(io);
 
     if (opt_crc) |crc| {
-        if (std.hash.Crc32.hash(mapped_mem) != crc) {
+        if (std.hash.Crc32.hash(mapped_file.memory) != crc) {
             return error.CrcMismatch;
         }
     }
-    errdefer std.posix.munmap(mapped_mem);
 
-    var fr: std.Io.Reader = .fixed(mapped_mem);
+    var fr: Io.Reader = .fixed(mapped_file.memory);
 
     const header = elf.Header.read(&fr) catch |err| switch (err) {
         error.ReadFailed => unreachable,
@@ -482,22 +488,22 @@ fn loadInner(
     );
     fr.seek = std.math.cast(usize, shstrtab_shdr_off) orelse return error.Overflow;
     const shstrtab: []const u8 = if (header.is_64) shstrtab: {
-        const shdr = fr.takeStruct(elf.Elf64_Shdr, endian) catch return error.TruncatedElfFile;
-        if (shdr.sh_offset + shdr.sh_size > mapped_mem.len) return error.TruncatedElfFile;
-        break :shstrtab mapped_mem[@intCast(shdr.sh_offset)..][0..@intCast(shdr.sh_size)];
+        const shdr = fr.takeStruct(elf.Elf64.Shdr, endian) catch return error.TruncatedElfFile;
+        if (shdr.offset + shdr.size > mapped_file.memory.len) return error.TruncatedElfFile;
+        break :shstrtab mapped_file.memory[@intCast(shdr.offset)..][0..@intCast(shdr.size)];
     } else shstrtab: {
-        const shdr = fr.takeStruct(elf.Elf32_Shdr, endian) catch return error.TruncatedElfFile;
-        if (shdr.sh_offset + shdr.sh_size > mapped_mem.len) return error.TruncatedElfFile;
-        break :shstrtab mapped_mem[@intCast(shdr.sh_offset)..][0..@intCast(shdr.sh_size)];
+        const shdr = fr.takeStruct(elf.Elf32.Shdr, endian) catch return error.TruncatedElfFile;
+        if (shdr.offset + shdr.size > mapped_file.memory.len) return error.TruncatedElfFile;
+        break :shstrtab mapped_file.memory[@intCast(shdr.offset)..][0..@intCast(shdr.size)];
     };
 
     var sections: Section.Array = .initFill(null);
 
-    var it = header.iterateSectionHeadersBuffer(mapped_mem);
+    var it = header.iterateSectionHeadersBuffer(mapped_file.memory);
     while (it.next() catch return error.TruncatedElfFile) |shdr| {
-        if (shdr.sh_type == elf.SHT_NULL or shdr.sh_type == elf.SHT_NOBITS) continue;
-        if (shdr.sh_name > shstrtab.len) return error.TruncatedElfFile;
-        const name = std.mem.sliceTo(shstrtab[@intCast(shdr.sh_name)..], 0);
+        if (shdr.type == .NULL or shdr.type == .NOBITS) continue;
+        if (shdr.name > shstrtab.len) return error.TruncatedElfFile;
+        const name = std.mem.sliceTo(shstrtab[@intCast(shdr.name)..], 0);
 
         const section_id: Section.Id = inline for (
             @typeInfo(Section.Id).@"enum".field_names,
@@ -510,18 +516,18 @@ fn loadInner(
 
         if (sections.get(section_id) != null) continue;
 
-        if (shdr.sh_offset + shdr.sh_size > mapped_mem.len) return error.TruncatedElfFile;
-        const raw_section_bytes = mapped_mem[@intCast(shdr.sh_offset)..][0..@intCast(shdr.sh_size)];
+        if (shdr.offset + shdr.size > mapped_file.memory.len) return error.TruncatedElfFile;
+        const raw_section_bytes = mapped_file.memory[@intCast(shdr.offset)..][0..@intCast(shdr.size)];
         const section_bytes: []const u8 = bytes: {
-            if ((shdr.sh_flags & elf.SHF_COMPRESSED) == 0) break :bytes raw_section_bytes;
+            if (!shdr.flags.shf.COMPRESSED) break :bytes raw_section_bytes;
 
-            var section_reader: std.Io.Reader = .fixed(raw_section_bytes);
+            var section_reader: Io.Reader = .fixed(raw_section_bytes);
             const ch_type: elf.COMPRESS, const ch_size: u64 = if (header.is_64) ch: {
-                const chdr = section_reader.takeStruct(elf.Elf64_Chdr, endian) catch return error.InvalidCompressedSection;
-                break :ch .{ chdr.ch_type, chdr.ch_size };
+                const chdr = section_reader.takeStruct(elf.Elf64.Chdr, endian) catch return error.InvalidCompressedSection;
+                break :ch .{ chdr.type, chdr.size };
             } else ch: {
-                const chdr = section_reader.takeStruct(elf.Elf32_Chdr, endian) catch return error.InvalidCompressedSection;
-                break :ch .{ chdr.ch_type, chdr.ch_size };
+                const chdr = section_reader.takeStruct(elf.Elf32.Chdr, endian) catch return error.InvalidCompressedSection;
+                break :ch .{ chdr.type, chdr.size };
             };
             if (ch_type != .ZLIB) {
                 // The compression algorithm is unsupported, but don't make that a hard error; the
@@ -530,7 +536,7 @@ fn loadInner(
             }
 
             const buf = try arena.alloc(u8, std.math.cast(usize, ch_size) orelse return error.Overflow);
-            var fw: std.Io.Writer = .fixed(buf);
+            var fw: Io.Writer = .fixed(buf);
             var decompress: std.compress.flate.Decompress = .init(&section_reader, .zlib, &.{});
             const n = decompress.reader.streamRemaining(&fw) catch |err| switch (err) {
                 // If a write failed, then `buf` filled up, so `ch_size` was incorrect
@@ -549,6 +555,6 @@ fn loadInner(
         .is_64 = header.is_64,
         .endian = endian,
         .sections = sections,
-        .mapped_mem = mapped_mem,
+        .mapped_file = mapped_file,
     };
 }

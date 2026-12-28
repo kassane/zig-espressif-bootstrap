@@ -4,14 +4,14 @@ const std = @import("../std.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const max_u32 = std.math.maxInt(u32);
 const native_endian = builtin.target.cpu.arch.endian();
 
 string_bytes: []u8,
 steps: []Step,
 path_deps: []PathDep,
-unlazy_deps: []String,
+unlazy_deps: []UnlazyDep,
 system_integrations: []SystemIntegration,
 available_options: []AvailableOption,
 search_prefixes: []String,
@@ -38,7 +38,7 @@ pub const Header = extern struct {
     generated_files_len: u32,
     flags: Flags,
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         poisoned: bool,
         _: u31 = 0,
     };
@@ -52,7 +52,7 @@ pub const Wip = struct {
     targets_table: TargetsTable = .empty,
 
     string_bytes: std.ArrayList(u8) = .empty,
-    unlazy_deps: std.ArrayList(String) = .empty,
+    unlazy_deps: std.ArrayList(UnlazyDep) = .empty,
     system_integrations: std.ArrayList(SystemIntegration) = .empty,
     available_options: std.ArrayList(AvailableOption) = .empty,
     steps: std.ArrayList(Step) = .empty,
@@ -227,6 +227,27 @@ pub const Wip = struct {
         return @fromBackingInt(@intCast(revert_index));
     }
 
+    pub fn addStringListInterned(wip: *Wip, list: []const String) Allocator.Error!StringList {
+        // Increase size of extra to support the list. Add the string list
+        // there. Then check for duplicate, reverting list if already found.
+        const gpa = wip.gpa;
+        const revert_index: u32 = @intCast(wip.extra.items.len);
+        const added = try wip.extra.addManyAsSlice(gpa, list.len + 1);
+        added[0] = @intCast(list.len);
+        @memcpy(added[1..], @as([]const u32, @ptrCast(list)));
+        const gop = try wip.dedupe_table.getOrPutContext(gpa, .{
+            .index = revert_index,
+            .len = @intCast(added.len),
+        }, @as(ExtraSlice.Context, .{ .extra = wip.extra.items }));
+
+        if (gop.found_existing) {
+            wip.extra.items.len = revert_index;
+            return @fromBackingInt(@intCast(gop.key_ptr.index));
+        }
+
+        return @fromBackingInt(@intCast(revert_index));
+    }
+
     pub fn addBytes(wip: *Wip, bytes: []const u8) Allocator.Error!Bytes {
         try wip.string_bytes.appendSlice(wip.gpa, bytes);
         return .{
@@ -260,6 +281,7 @@ pub const Wip = struct {
             .windows => |win_ver| .{ .windows = win_ver },
         } else .default;
         const glibc_version: ?String = if (q.glibc_version) |sem_ver| try wip.addSemVer(sem_ver) else null;
+        const musl_version: ?String = if (q.musl_version) |sem_ver| try wip.addSemVer(sem_ver) else null;
         const dynamic_linker: ?String = if (q.dynamic_linker) |*dl|
             if (dl.get()) |s| try wip.addString(s) else .empty
         else
@@ -279,11 +301,15 @@ pub const Wip = struct {
                 .os_version_max = os_version_max,
                 .glibc_version = glibc_version != null,
                 .android_api_level = q.android_api_level != null,
+            },
+            .flags2 = .{
                 .dynamic_linker = dynamic_linker != null,
+                .musl_version = musl_version != null,
             },
             .cpu_features_add = .{ .value = if (cpu_features_add_empty) null else q.cpu_features_add },
             .cpu_features_sub = .{ .value = if (cpu_features_sub_empty) null else q.cpu_features_sub },
             .glibc_version = .{ .value = glibc_version },
+            .musl_version = .{ .value = musl_version },
             .android_api_level = .{ .value = q.android_api_level },
             .dynamic_linker = .{ .value = dynamic_linker },
             .cpu_name = .{ .value = cpu_name },
@@ -307,10 +333,11 @@ pub const Wip = struct {
         const gpa = wip.gpa;
         const cpu_name: String = try wip.addString(t.cpu.model.name);
 
-        const os_version_min: TargetQuery.OsVersion, const os_version_max: TargetQuery.OsVersion, const glibc_version: ?String, const android_api_level: ?u32 = switch (t.os.versionRange()) {
+        const os_version_min: TargetQuery.OsVersion, const os_version_max: TargetQuery.OsVersion, const glibc_version: ?String, const musl_version: ?String, const android_api_level: ?u32 = switch (t.os.versionRange()) {
             .none => .{
                 .none,
                 .none,
+                null,
                 null,
                 null,
             },
@@ -319,22 +346,26 @@ pub const Wip = struct {
                 .{ .semver = try wip.addSemVer(range.max) },
                 null,
                 null,
+                null,
             },
             .hurd => |hurd| .{
                 .{ .semver = try wip.addSemVer(hurd.range.min) },
                 .{ .semver = try wip.addSemVer(hurd.range.max) },
                 try wip.addSemVer(hurd.glibc),
                 null,
+                null,
             },
             .linux => |linux| .{
                 .{ .semver = try wip.addSemVer(linux.range.min) },
                 .{ .semver = try wip.addSemVer(linux.range.max) },
                 try wip.addSemVer(linux.glibc),
+                try wip.addSemVer(linux.musl),
                 linux.android,
             },
             .windows => |range| .{
                 .{ .windows = range.min },
                 .{ .windows = range.max },
+                null,
                 null,
                 null,
             },
@@ -354,11 +385,15 @@ pub const Wip = struct {
                 .os_version_max = os_version_max,
                 .glibc_version = glibc_version != null,
                 .android_api_level = android_api_level != null,
+            },
+            .flags2 = .{
                 .dynamic_linker = dynamic_linker != null,
+                .musl_version = musl_version != null,
             },
             .cpu_features_add = .{ .value = if (cpu_features_add_empty) null else t.cpu.features },
             .cpu_features_sub = .{ .value = null },
             .glibc_version = .{ .value = glibc_version },
+            .musl_version = .{ .value = musl_version },
             .android_api_level = .{ .value = android_api_level },
             .dynamic_linker = .{ .value = dynamic_linker },
             .cpu_name = .{ .value = cpu_name },
@@ -474,12 +509,19 @@ pub const AvailableOption = extern struct {
     };
 };
 
+pub const UnlazyDep = extern struct {
+    /// none indicates not associated with any particular step.
+    step: Step.OptionalIndex,
+    list: StringList,
+};
+
 pub const Step = extern struct {
     name: String,
     owner: Package.Index,
     deps: Deps.Index,
     max_rss: MaxRss,
     extended: Storage.Extended(Flags, union(Tag) {
+        archive: Archive,
         check_file: CheckFile,
         compile: Compile,
         config_header: ConfigHeader,
@@ -493,7 +535,6 @@ pub const Step = extern struct {
         options: Options,
         run: Run,
         top_level: TopLevel,
-        translate_c: TranslateC,
         update_source_files: UpdateSourceFiles,
         write_file: WriteFile,
     }),
@@ -507,13 +548,31 @@ pub const Step = extern struct {
         }
     };
 
+    pub const OptionalIndex = enum(u32) {
+        none = max_u32,
+        _,
+
+        pub fn unwrap(this: @This()) ?Index {
+            return switch (this) {
+                .none => null,
+                else => @fromBackingInt(@intCast(@backingInt(this))),
+            };
+        }
+
+        pub fn ptr(i: @This(), c: *const Configuration) ?*const Step {
+            if (i == .none) return null;
+            return &c.steps[@backingInt(i)];
+        }
+    };
+
     /// Shared by all steps.
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         tag: Tag,
         _: u27 = 0,
     };
 
     pub const Tag = enum(u5) {
+        archive,
         check_file,
         compile,
         config_header,
@@ -527,7 +586,6 @@ pub const Step = extern struct {
         options,
         run,
         top_level,
-        translate_c,
         update_source_files,
         write_file,
     };
@@ -536,9 +594,65 @@ pub const Step = extern struct {
         flags: @This().Flags = .{},
         description: String,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .top_level,
             _: u27 = 0,
+        };
+    };
+
+    pub const Archive = struct {
+        flags: @This().Flags,
+        generated_file: GeneratedFileIndex,
+        sub_path: String,
+        entries: Storage.LengthPrefixedList(Entry.Index),
+
+        pub const Flags = bitpack struct(u32) {
+            tag: Tag = .archive,
+            format: Format,
+            sort: bool,
+            _: u23 = 0,
+        };
+
+        pub const Format = enum(u3) {
+            /// Uncompressed tarball.
+            tar,
+            /// Tarball with gzip compression.
+            tar_gz,
+            /// Reserved, not yet implemented
+            tar_xz,
+            /// Reserved, not yet implemented
+            tar_zstd,
+            /// Reserved, not yet implemented
+            zip,
+        };
+
+        pub const Entry = struct {
+            flags: Entry.Flags,
+            /// If `dir` and `lazy_path` provided, this is the prefix prepended to each dir entry.
+            /// Otherwise, this is the entry name.
+            path: Storage.FlagOptional(.flags, .path, String),
+            lazy_path: Storage.FlagOptional(.flags, .lazy_path, LazyPath.Index),
+            /// * `link`: this is the link name
+            bytes: Storage.FlagOptional(.flags, .bytes, Bytes),
+            mtime: Storage.FlagOptional(.flags, .mtime, u64),
+
+            pub const Index = IndexType(@This());
+
+            pub const Flags = bitpack struct(u32) {
+                tag: Entry.Tag,
+                path: bool,
+                lazy_path: bool,
+                bytes: bool,
+                mtime: bool,
+                detect_executables: bool,
+                _: u25 = 0,
+            };
+
+            pub const Tag = enum(u2) {
+                file,
+                dir,
+                link,
+            };
         };
     };
 
@@ -552,7 +666,7 @@ pub const Step = extern struct {
         h_dir: Storage.FlagOptional(.flags, .h_dir, InstallDestDir),
         bin_sub_path: Storage.FlagOptional(.flags, .bin_sub_path, String),
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .install_artifact,
             dylib_symlinks: bool,
             bin_dir: bool,
@@ -573,6 +687,7 @@ pub const Step = extern struct {
         captured_stdout: Storage.FlagOptional(.flags, .captured_stdout, CapturedStream),
         captured_stderr: Storage.FlagOptional(.flags, .captured_stderr, CapturedStream),
         file_inputs: Storage.LengthPrefixedList(LazyPath.Index),
+        protocol_test_timeout_scale: Storage.FlagOptional(.flags, .protocol_test_timeout_scale, u32),
         stdio_limit: Storage.FlagOptional(.flags, .stdio_limit, u64),
         /// Always a compile step.
         producer: Storage.FlagOptional(.flags, .producer, Step.Index),
@@ -602,7 +717,7 @@ pub const Step = extern struct {
             producer: Storage.FlagOptional(.flags, .producer, Step.Index),
             generated: Storage.FlagOptional(.flags, .generated, GeneratedFileIndex),
 
-            pub const Flags = packed struct(u32) {
+            pub const Flags = bitpack struct(u32) {
                 tag: Arg.Tag,
                 prefix: bool,
                 suffix: bool,
@@ -669,7 +784,7 @@ pub const Step = extern struct {
 
         pub const ExpectTermStatus = enum(u2) { exited, signal, stopped, unknown };
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .run,
             disable_zig_progress: bool,
             skip_foreign_checks: bool,
@@ -680,6 +795,7 @@ pub const Step = extern struct {
             stdio: StdIo,
             stdout_trim_whitespace: TrimWhitespace,
             stderr_trim_whitespace: TrimWhitespace,
+            protocol_test_timeout_scale: bool,
             stdio_limit: bool,
             producer: bool,
             cwd: bool,
@@ -687,10 +803,10 @@ pub const Step = extern struct {
             captured_stderr: bool,
             environ_map: bool,
             preopens: bool,
-            _: u3 = 0,
+            _: u2 = 0,
         };
 
-        pub const Flags2 = packed struct(u32) {
+        pub const Flags2 = bitpack struct(u32) {
             expect_stderr_exact: bool,
             expect_stdout_exact: bool,
             expect_stderr_match: bool,
@@ -720,7 +836,6 @@ pub const Step = extern struct {
         version_script: Storage.FlagOptional(.flags4, .version_script, LazyPath.Index),
         zig_lib_dir: Storage.FlagOptional(.flags3, .zig_lib_dir, LazyPath.Index),
         libc_file: Storage.FlagOptional(.flags4, .libc_file, LazyPath.Index),
-        win32_manifest: Storage.FlagOptional(.flags3, .win32_manifest, LazyPath.Index),
         win32_module_definition: Storage.FlagOptional(.flags3, .win32_module_definition, LazyPath.Index),
         entitlements: Storage.FlagOptional(.flags4, .entitlements, LazyPath.Index),
         version: Storage.FlagOptional(.flags3, .version, String), // semantic version string
@@ -753,7 +868,7 @@ pub const Step = extern struct {
             file: File,
             directory: Directory,
 
-            pub const Flags = packed struct(u32) {
+            pub const Flags = bitpack struct(u32) {
                 tag: InstalledHeader.Tag,
                 _: u24 = 0,
             };
@@ -768,7 +883,7 @@ pub const Step = extern struct {
                 source: LazyPath.Index,
                 dest_sub_path: String,
 
-                pub const Flags = packed struct(u32) {
+                pub const Flags = bitpack struct(u32) {
                     tag: InstalledHeader.Tag = .file,
                     _: u24 = 0,
                 };
@@ -781,7 +896,7 @@ pub const Step = extern struct {
                 exclude_extensions: Storage.FlagLengthPrefixedList(.flags, .exclude_extensions, String),
                 include_extensions: Storage.FlagLengthPrefixedList(.flags, .include_extensions, String),
 
-                pub const Flags = packed struct(u32) {
+                pub const Flags = bitpack struct(u32) {
                     tag: InstalledHeader.Tag = .directory,
                     exclude_extensions: bool,
                     include_extensions: bool,
@@ -937,7 +1052,7 @@ pub const Step = extern struct {
             }
         };
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .compile,
 
             filters_len: bool,
@@ -956,8 +1071,6 @@ pub const Step = extern struct {
             shared_memory: bool,
             link_eh_frame_hdr: bool,
             link_emit_relocs: bool,
-            link_function_sections: bool,
-            link_data_sections: bool,
             linker_dynamicbase: bool,
             link_z_notext: bool,
             link_z_relro: bool,
@@ -968,9 +1081,10 @@ pub const Step = extern struct {
             force_load_objc: bool,
             discard_local_symbols: bool,
             mingw_unicode_entry_point: bool,
+            _: u2 = 0,
         };
 
-        pub const Flags2 = packed struct(u32) {
+        pub const Flags2 = bitpack struct(u32) {
             pie: DefaultingBool,
             formatted_panics: DefaultingBool,
             bundle_compiler_rt: DefaultingBool,
@@ -989,7 +1103,7 @@ pub const Step = extern struct {
             linkage: Linkage,
         };
 
-        pub const Flags3 = packed struct(u32) {
+        pub const Flags3 = bitpack struct(u32) {
             version: bool,
             initial_memory: bool,
             max_memory: bool,
@@ -998,19 +1112,18 @@ pub const Step = extern struct {
             global_base: bool,
             test_runner: TestRunner.Tag,
             wasi_exec_model: WasiExecModel,
-            win32_manifest: bool,
             win32_module_definition: bool,
             zig_lib_dir: bool,
-            rc_includes: std.zig.RcIncludes,
             image_base: bool,
             build_id: BuildId,
             entry: Entry,
             lto: Lto,
             subsystem: Subsystem,
-            _: u2 = 0,
+            legalize_all: bool,
+            _: u4 = 0,
         };
 
-        pub const Flags4 = packed struct(u32) {
+        pub const Flags4 = bitpack struct(u32) {
             libc_file: bool,
             link_z_common_page_size: bool,
             link_z_max_page_size: bool,
@@ -1033,7 +1146,11 @@ pub const Step = extern struct {
             generated_llvm_ir: bool,
             generated_h: bool,
             incremental: DefaultingBool,
-            _: u7 = 0,
+            function_sections: DefaultingBool,
+            data_sections: DefaultingBool,
+            link_z_nodelete: bool,
+            link_z_origin: bool,
+            link_z_nocopyreloc: bool,
         };
 
         pub fn isDynamicLibrary(compile: *const Compile) bool {
@@ -1064,7 +1181,7 @@ pub const Step = extern struct {
         expected_matches: Storage.FlagLengthPrefixedList(.flags, .expected_matches, Bytes),
         max_bytes: Storage.FlagOptional(.flags, .max_bytes, u32),
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .check_file,
             expected_exact: bool,
             expected_matches: bool,
@@ -1083,8 +1200,8 @@ pub const Step = extern struct {
         values: Storage.LengthPrefixedList(Value.Pair),
 
         pub const Style = enum(u3) {
-            autoconf_undef,
-            autoconf_at,
+            autoconf_header,
+            autoconf_file,
             cmake,
             meson,
             blank,
@@ -1092,8 +1209,8 @@ pub const Step = extern struct {
 
             pub fn init(s: std.Build.Step.ConfigHeader.Style) Style {
                 return switch (s) {
-                    .autoconf_undef => .autoconf_undef,
-                    .autoconf_at => .autoconf_at,
+                    .autoconf_header => .autoconf_header,
+                    .autoconf_file => .autoconf_file,
                     .cmake => .cmake,
                     .meson => .meson,
                     .blank => .blank,
@@ -1108,8 +1225,10 @@ pub const Step = extern struct {
             u64: Storage.EnumOptional(.flags, .tag, .u64, u64),
             ident: Storage.EnumOptional(.flags, .tag, .ident, String),
             string: Storage.EnumOptional(.flags, .tag, .string, String),
+            lazy_path: Storage.EnumOptional(.flags, .tag, .lazy_path, LazyPath.Index),
+            file_content: Storage.EnumOptional(.flags, .tag, .file_content, LazyPath.Index),
 
-            pub const Flags = packed struct(u32) {
+            pub const Flags = bitpack struct(u32) {
                 tag: Value.Tag,
                 small: u29,
             };
@@ -1121,6 +1240,8 @@ pub const Step = extern struct {
                 small_signed,
                 i64,
                 u64,
+                lazy_path,
+                file_content,
             };
 
             pub const Pair = extern struct {
@@ -1154,6 +1275,8 @@ pub const Step = extern struct {
                                 .small_signed => .{ .i64 = @as(i29, @bitCast(value.flags.small)) },
                                 .i64 => .{ .i64 = value.i64.value.? },
                                 .u64 => .{ .u64 = value.u64.value.? },
+                                .lazy_path => .{ .lazy_path = value.lazy_path.value.? },
+                                .file_content => .{ .file_content = value.file_content.value.? },
                             };
                         },
                     };
@@ -1168,6 +1291,8 @@ pub const Step = extern struct {
                 u64: u64,
                 ident: []const u8,
                 string: []const u8,
+                lazy_path: LazyPath.Index,
+                file_content: LazyPath.Index,
             };
 
             pub fn initSigned(x: i64) @This() {
@@ -1183,6 +1308,8 @@ pub const Step = extern struct {
                         .u64 = .{ .value = null },
                         .ident = .{ .value = null },
                         .string = .{ .value = null },
+                        .lazy_path = .{ .value = null },
+                        .file_content = .{ .value = null },
                     },
                     std.math.minInt(i29)...-1 => .{
                         .flags = .{
@@ -1193,6 +1320,8 @@ pub const Step = extern struct {
                         .u64 = .{ .value = null },
                         .ident = .{ .value = null },
                         .string = .{ .value = null },
+                        .lazy_path = .{ .value = null },
+                        .file_content = .{ .value = null },
                     },
                     else => .{
                         .flags = .{
@@ -1203,12 +1332,14 @@ pub const Step = extern struct {
                         .u64 = .{ .value = null },
                         .ident = .{ .value = null },
                         .string = .{ .value = null },
+                        .lazy_path = .{ .value = null },
+                        .file_content = .{ .value = null },
                     },
                 };
             }
         };
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .config_header,
             template_file: bool,
             style: Style,
@@ -1222,7 +1353,7 @@ pub const Step = extern struct {
         flags: @This().Flags = .{},
         msg: String,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .fail,
             _: u27 = 0,
         };
@@ -1233,7 +1364,7 @@ pub const Step = extern struct {
         paths: Storage.FlagLengthPrefixedList(.flags, .paths, LazyPath.Index),
         exclude_paths: Storage.FlagLengthPrefixedList(.flags, .exclude_paths, LazyPath.Index),
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .fmt,
             paths: bool,
             exclude_paths: bool,
@@ -1247,7 +1378,7 @@ pub const Step = extern struct {
         names: StringList,
         found_path: GeneratedFileIndex,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .find_program,
             _: u27 = 0,
         };
@@ -1262,7 +1393,7 @@ pub const Step = extern struct {
         include_extensions: Storage.FlagLengthPrefixedList(.flags, .include_extensions, String),
         blank_extensions: Storage.FlagLengthPrefixedList(.flags, .blank_extensions, String),
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .install_dir,
             dest_sub_path: bool,
             exclude_extensions: bool,
@@ -1279,7 +1410,7 @@ pub const Step = extern struct {
         dest_dir: InstallDestDir,
         dest_sub_path: String,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .install_file,
             _: u27 = 0,
         };
@@ -1327,19 +1458,19 @@ pub const Step = extern struct {
             section_name: String,
             flags: @This().Flags,
 
-            pub const Flags = packed struct(u32) {
+            pub const Flags = bitpack struct(u32) {
                 section_flags: SectionFlags,
                 alignment: Alignment,
                 _: u17 = 0,
             };
         };
 
-        pub const SectionFlags = packed struct(u9) {
+        pub const SectionFlags = bitpack struct(u9) {
             /// add SHF_ALLOC
             alloc: bool = false,
-            /// if section is SHT_NOBITS, set SHT_PROGBITS, otherwise do nothing
+            /// if section is SHT.NOBITS, set SHT.PROGBITS, otherwise do nothing
             contents: bool = false,
-            /// if section is SHT_NOBITS, set SHT_PROGBITS, otherwise do nothing (same as contents)
+            /// if section is SHT.NOBITS, set SHT.PROGBITS, otherwise do nothing (same as contents)
             load: bool = false,
             /// readonly: clear default SHF_WRITE flag
             readonly: bool = false,
@@ -1357,7 +1488,7 @@ pub const Step = extern struct {
             pub const default: @This() = .{};
         };
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .obj_copy,
             basename: bool,
             debug_file: bool,
@@ -1386,32 +1517,12 @@ pub const Step = extern struct {
             path: LazyPath.Index,
         };
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .options,
             files: bool,
             directories: bool,
             untracked_paths: bool,
             _: u24 = 0,
-        };
-    };
-
-    pub const TranslateC = struct {
-        flags: @This().Flags,
-        src_path: LazyPath.Index,
-        output_file: GeneratedFileIndex,
-        include_dirs: Storage.UnionList(.flags, .include_dirs, Module.IncludeDir),
-        system_libs: Storage.FlagLengthPrefixedList(.flags, .system_libs, SystemLib.Index),
-        cc_argv: Storage.FlagLengthPrefixedList(.flags, .cc_argv, String),
-        target: ResolvedTarget.OptionalIndex,
-
-        pub const Flags = packed struct(u32) {
-            tag: Tag = .translate_c,
-            include_dirs: bool,
-            system_libs: bool,
-            cc_argv: bool,
-            link_libc: bool,
-            optimize: Module.Optimize,
-            _: u20 = 0,
         };
     };
 
@@ -1423,7 +1534,7 @@ pub const Step = extern struct {
         pub const Embed = WriteFile.Embed;
         pub const Copy = WriteFile.Copy;
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .update_source_files,
             embeds: bool,
             copies: bool,
@@ -1462,7 +1573,7 @@ pub const Step = extern struct {
             mutate,
         };
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .write_file,
             embeds: bool,
             copies: bool,
@@ -1505,7 +1616,7 @@ pub const LazyPath = union(@This().Tag) {
         generated,
     };
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         tag: Tag,
         _: u24 = 0,
     };
@@ -1531,7 +1642,7 @@ pub const LazyPath = union(@This().Tag) {
         owner: Package.Index,
         sub_path: String,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .source_path,
             _: u24 = 0,
         };
@@ -1543,7 +1654,7 @@ pub const LazyPath = union(@This().Tag) {
         /// Applied after `up`.
         sub_path: String = .empty,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .generated,
             /// The number of parent directories to go up.
             /// 0 means the generated file itself.
@@ -1557,12 +1668,19 @@ pub const LazyPath = union(@This().Tag) {
         flags: @This().Flags,
         sub_path: String,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             tag: Tag = .relative,
             base: Base,
             _: u16 = 0,
         };
 
+        /// The deployed_prefix and related paths exist to support the use-case
+        /// of embedding absolute paths to other build artifacts in the build
+        /// artifacts themselves. For example pkg-config files are artifacts
+        /// which must contain absolute paths to the other library/header
+        /// artifacts they describe. Note that this feature is only supported to
+        /// faciliate interoperability with such legacy systems. In general,
+        /// embedding absolute paths in build artifacts should be avoided.
         pub const Base = enum(u8) {
             cwd,
             local_cache,
@@ -1571,10 +1689,33 @@ pub const LazyPath = union(@This().Tag) {
             build_root,
             zig_exe,
             zig_lib,
+
+            /// Path that artifacts will be written to by the build system.
+            /// Equivalent to $DESTDIR/deployed_prefix if $DESTDIR is set.
             install_prefix,
+            /// Path that artifacts will be written to by the build system.
+            /// Equivalent to $DESTDIR/deployed_lib if $DESTDIR is set.
             install_lib,
+            /// Path that artifacts will be written to by the build system.
+            /// Equivalent to $DESTDIR/deployed_bin if $DESTDIR is set.
             install_bin,
+            /// Path that artifacts will be written to by the build system.
+            /// Equivalent to $DESTDIR/deployed_include if $DESTDIR is set.
             install_include,
+
+            /// Path that artifacts will be deployed to on the target system.
+            /// Unaffected by $DESTDIR.
+            deployed_prefix,
+            /// Path that artifacts will be deployed to on the target system.
+            /// Unaffected by $DESTDIR.
+            deployed_lib,
+            /// Path that artifacts will be deployed to on the target system.
+            /// Unaffected by $DESTDIR.
+            deployed_bin,
+            /// Path that artifacts will be deployed to on the target system.
+            /// Unaffected by $DESTDIR.
+            deployed_include,
+
             libc_runtimes,
         };
     };
@@ -1718,7 +1859,7 @@ pub const Module = struct {
         }
     };
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         optimize: Optimize,
         strip: DefaultingBool,
         unwind_tables: UnwindTables,
@@ -1739,7 +1880,7 @@ pub const Module = struct {
         export_symbol_names: bool,
     };
 
-    pub const Flags2 = packed struct(u32) {
+    pub const Flags2 = bitpack struct(u32) {
         valgrind: DefaultingBool,
         pic: DefaultingBool,
         red_zone: DefaultingBool,
@@ -1748,7 +1889,8 @@ pub const Module = struct {
         link_libc: DefaultingBool,
         link_libcpp: DefaultingBool,
         no_builtin: DefaultingBool,
-        _: u16 = 0,
+        allow_deprecated: DefaultingBool,
+        _: u14 = 0,
     };
 
     pub const IncludeDir = union(enum(u3)) {
@@ -1775,14 +1917,13 @@ pub const Module = struct {
         assembly_file: LazyPath.Index,
         c_source_file: CSourceFile.Index,
         c_source_files: CSourceFiles.Index,
-        win32_resource_file: RcSourceFile.Index,
     };
 
     pub const Framework = extern struct {
         flags: @This().Flags,
         name: String,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             needed: bool,
             weak: bool,
             _: u30 = 0,
@@ -1876,7 +2017,7 @@ pub const PathDep = extern struct {
     sub: String,
     pkg: Package.OptionalIndex,
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         is_directory: bool,
         metadata_only: bool,
         base: LazyPath.Relative.Base,
@@ -2031,7 +2172,7 @@ pub const SystemLib = struct {
 
     pub const LinkMode = std.builtin.LinkMode;
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         needed: bool,
         weak: bool,
         use_pkg_config: UsePkgConfig,
@@ -2051,7 +2192,7 @@ pub const CSourceFiles = struct {
 
     pub const Index = IndexType(@This());
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         /// C compiler CLI flags.
         args_len: u29,
         lang: OptionalCSourceLanguage,
@@ -2065,25 +2206,10 @@ pub const CSourceFile = struct {
 
     pub const Index = IndexType(@This());
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         /// C compiler CLI flags.
         args_len: u29,
         lang: OptionalCSourceLanguage,
-    };
-};
-
-pub const RcSourceFile = struct {
-    flags: Flags,
-    file: LazyPath.Index,
-    args: Storage.FlagList(.flags, .args_len, String),
-    include_paths: Storage.FlagLengthPrefixedList(.flags, .include_paths, LazyPath.Index),
-
-    pub const Index = IndexType(@This());
-
-    pub const Flags = packed struct(u32) {
-        /// C compiler CLI flags.
-        args_len: u31,
-        include_paths: bool,
     };
 };
 
@@ -2161,6 +2287,10 @@ pub const ResolvedTarget = struct {
                 std.SemanticVersion.parse(s.slice(c)) catch unreachable
             else
                 null,
+            .musl_version = if (tq.musl_version.value) |s|
+                std.SemanticVersion.parse(s.slice(c)) catch unreachable
+            else
+                null,
             .android_api_level = tq.android_api_level.value,
             .abi = tq.flags.abi.unwrap(),
             .dynamic_linker = if (tq.dynamic_linker.value) |s| .init(s.slice(c)) else null,
@@ -2171,6 +2301,7 @@ pub const ResolvedTarget = struct {
 
 pub const TargetQuery = struct {
     flags: Flags,
+    flags2: Flags2,
 
     cpu_features_add: Storage.FlagOptional(.flags, .cpu_features_add, std.Target.Cpu.Feature.Set),
     cpu_features_sub: Storage.FlagOptional(.flags, .cpu_features_sub, std.Target.Cpu.Feature.Set),
@@ -2178,8 +2309,9 @@ pub const TargetQuery = struct {
     os_version_min: Storage.FlagUnion(.flags, .os_version_min, OsVersion),
     os_version_max: Storage.FlagUnion(.flags, .os_version_max, OsVersion),
     glibc_version: Storage.FlagOptional(.flags, .glibc_version, String),
+    musl_version: Storage.FlagOptional(.flags2, .musl_version, String),
     android_api_level: Storage.FlagOptional(.flags, .android_api_level, u32),
-    dynamic_linker: Storage.FlagOptional(.flags, .dynamic_linker, String),
+    dynamic_linker: Storage.FlagOptional(.flags2, .dynamic_linker, String),
 
     pub const Index = enum(u32) {
         _,
@@ -2251,35 +2383,36 @@ pub const TargetQuery = struct {
 
     pub const Abi = enum(u5) {
         none,
+        call0,
+        f32,
+        ilp32,
+        msvc,
+        n32,
+        n32f32,
+        n32sf,
+        sf,
+        simulator,
+        x32,
+        x32sf,
+
+        android,
+
         gnu,
-        gnuabin32,
-        gnuabi64,
-        gnueabi,
-        gnueabihf,
         gnuf32,
+        gnun32,
+        gnun32sf,
         gnusf,
         gnux32,
-        eabi,
-        eabihf,
-        abin32,
-        x32,
-        ilp32,
-        android,
-        androideabi,
+
         musl,
-        muslabin32,
-        muslabi64,
-        musleabi,
-        musleabihf,
         muslf32,
+        musln32,
+        musln32sf,
         muslsf,
         muslx32,
-        msvc,
-        itanium,
-        simulator,
+
         ohos,
-        ohoseabi,
-        call0,
+        ohossf,
 
         default,
 
@@ -2297,68 +2430,116 @@ pub const TargetQuery = struct {
         }
     };
 
-    pub const CpuArch = enum(u6) {
+    pub const CpuArch = enum(u7) {
         aarch64,
-        aarch64_be,
+        aarch64be,
+
         alpha,
+
         amdgcn,
+
         arc,
         arceb,
+
         arm,
         armeb,
+        thumb,
+        thumbeb,
+
         avr,
+
         bpfeb,
         bpfel,
+
         csky,
-        ez80,
+
         hexagon,
+
         hppa,
         hppa64,
-        kalimba,
+
         kvx,
+
         lanai,
+
         loongarch32,
         loongarch64,
+
         m68k,
+
         m88k,
+
         microblaze,
         microblazeel,
+
         mips,
         mipsel,
+        mipsf32,
+        mipsf32el,
+        mipsf64,
+        mipsf64el,
+        mipsf64n8,
+        mipsf64n8el,
+        mipsn8,
+        mipsn8el,
+        mipsr6,
+        mipsr6el,
         mips64,
         mips64el,
+        mips64n8,
+        mips64n8el,
+        mips64r6,
+        mips64r6el,
+
         msp430,
+
         nvptx,
         nvptx64,
+
         or1k,
+
         powerpc,
         powerpcle,
         powerpc64,
         powerpc64le,
+
         propeller,
+
         riscv32,
         riscv32be,
         riscv64,
         riscv64be,
+
         s390x,
+
         sh,
         sheb,
+
         sparc,
         sparc64,
+
         spork8,
+
         spirv32,
         spirv64,
-        thumb,
-        thumbeb,
+
         ve,
+
         wasm32,
         wasm64,
+
         x86_16,
         x86,
+        x86c16,
         x86_64,
+
         xcore,
+
         xtensa,
         xtensaeb,
+
+        z80,
+        ez80,
 
         default,
 
@@ -2379,7 +2560,6 @@ pub const TargetQuery = struct {
     pub const OsTag = enum(u6) {
         freestanding,
         other,
-        contiki,
         esp32,
         esp32s2,
         esp32s3,
@@ -2395,7 +2575,6 @@ pub const TargetQuery = struct {
         esp32p4,
         esp32s31,
         fuchsia,
-        hermit,
         managarm,
         haiku,
         hurd,
@@ -2430,9 +2609,7 @@ pub const TargetQuery = struct {
         emscripten,
         wasi,
         amdhsa,
-        amdpal,
         cuda,
-        mesa3d,
         nvcl,
         opencl,
         opengl,
@@ -2461,6 +2638,8 @@ pub const TargetQuery = struct {
         coff,
         elf,
         hex,
+        llvmbc,
+        llvmir,
         macho,
         plan9,
         raw,
@@ -2483,7 +2662,7 @@ pub const TargetQuery = struct {
         }
     };
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         cpu_arch: CpuArch,
         cpu_model: CpuModel,
         cpu_features_add: bool,
@@ -2495,7 +2674,12 @@ pub const TargetQuery = struct {
         os_version_max: OsVersion.Tag,
         glibc_version: bool,
         android_api_level: bool,
+    };
+
+    pub const Flags2 = bitpack struct(u32) {
         dynamic_linker: bool,
+        musl_version: bool,
+        _: u30 = 0,
     };
 
     pub fn unwrapTarget(tq: *const TargetQuery, c: *const Configuration) std.Target {
@@ -2505,7 +2689,7 @@ pub const TargetQuery = struct {
             .cpu = .{
                 .arch = cpu_arch,
                 .model = cpu_arch.parseCpuModel(tq.cpu_name.value.?.slice(c)).?,
-                .features = tq.cpu_features_add.value.?,
+                .features = tq.cpu_features_add.value orelse .empty,
             },
             .os = .{
                 .tag = os_tag,
@@ -2516,6 +2700,7 @@ pub const TargetQuery = struct {
                             .max = tq.os_version_max.u.unwrap(c).?.semver,
                         },
                         .glibc = std.SemanticVersion.parse(tq.glibc_version.value.?.slice(c)) catch unreachable,
+                        .musl = std.SemanticVersion.parse(tq.musl_version.value.?.slice(c)) catch unreachable,
                         .android = tq.android_api_level.value.?,
                     } },
                     .hurd => .{ .hurd = .{
@@ -2557,7 +2742,7 @@ pub const Storage = enum {
     multi_list,
     flag_list,
 
-    /// The presence of the field is determined by a boolean within a packed
+    /// The presence of the field is determined by a boolean within a bitpack
     /// struct.
     pub fn FlagOptional(
         comptime flags_arg: @EnumLiteral(),
@@ -2574,7 +2759,7 @@ pub const Storage = enum {
         };
     }
 
-    /// The type of the field is determined by an enum within a packed struct.
+    /// The type of the field is determined by an enum within a bitpack struct.
     pub fn FlagUnion(
         comptime flags_arg: @EnumLiteral(),
         comptime flag_arg: @EnumLiteral(),
@@ -2611,7 +2796,7 @@ pub const Storage = enum {
     }
 
     /// The field indexes into an auxilary buffer, with the first element being
-    /// a packed struct that contains the tag.
+    /// a bitpack struct that contains the tag.
     pub fn Extended(comptime BaseFlags: type, comptime U: type) type {
         return enum(u32) {
             _,
@@ -2720,7 +2905,7 @@ pub const Storage = enum {
     ///
     /// A field in flags determines whether the metadata is present.
     ///
-    /// The metadata is bit-packed consecutive packed struct which is the
+    /// The metadata is bit-packed consecutive bitpack struct which is the
     /// `UnionArg` enum tag combined with a "last" marker boolean field.
     /// When "last" is true, the element is the last one, providing
     /// the length of the list.
@@ -2744,7 +2929,7 @@ pub const Storage = enum {
 
             pub const Tag = @typeInfo(Union).@"union".tag_type.?;
             pub const MetaInt = @Int(.unsigned, @bitSizeOf(Tag) + 1);
-            pub const Meta = packed struct(MetaInt) {
+            pub const Meta = bitpack struct(MetaInt) {
                 tag: Tag,
                 last: bool,
             };
@@ -2828,7 +3013,7 @@ pub const Storage = enum {
                 return @fromBackingInt(@intCast(buffer[i.*]));
             },
             .@"struct" => |info| switch (info.layout) {
-                .@"packed" => switch (info.backing_integer.?) {
+                .@"bitpack" => switch (info.backing_integer.?) {
                     u32 => {
                         defer i.* += 1;
                         return @bitCast(buffer[i.*]);
@@ -2968,7 +3153,7 @@ pub const Storage = enum {
             },
             .@"enum" => 1,
             .@"struct" => |info| switch (info.layout) {
-                .@"packed" => switch (info.backing_integer.?) {
+                .@"bitpack" => switch (info.backing_integer.?) {
                     u32 => 1,
                     u64 => 2,
                     else => comptime unreachable,
@@ -3020,7 +3205,7 @@ pub const Storage = enum {
                 return 1;
             },
             .@"struct" => |info| switch (info.layout) {
-                .@"packed" => switch (info.backing_integer.?) {
+                .@"bitpack" => switch (info.backing_integer.?) {
                     u32 => {
                         buffer[i] = @bitCast(value);
                         return 1;
@@ -3150,7 +3335,7 @@ pub fn load(arena: Allocator, reader: *Io.Reader) LoadError!Configuration {
         .string_bytes = try arena.alloc(u8, header.string_bytes_len),
         .steps = try arena.alloc(Step, header.steps_len),
         .path_deps = try arena.alloc(PathDep, header.path_deps_len),
-        .unlazy_deps = try arena.alloc(String, header.unlazy_deps_len),
+        .unlazy_deps = try arena.alloc(UnlazyDep, header.unlazy_deps_len),
         .system_integrations = try arena.alloc(SystemIntegration, header.system_integrations_len),
         .available_options = try arena.alloc(AvailableOption, header.available_options_len),
         .search_prefixes = try arena.alloc(String, header.search_prefixes_len),

@@ -4,13 +4,13 @@ pub const Enum = enum { alfa, bravo, charlie };
 
 pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Test passing options to a dependency");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const none_specified = b.dependency("other", .{});
 
     const none_specified_mod = none_specified.module("dummy");
     if (!none_specified_mod.resolved_target.?.query.eql(b.graph.host.query)) return error.TestFailed;
-    const expected_optimize: std.builtin.Optimize = switch (b.graph.release_mode) {
+    const expected_optimize: std.lang.Optimize = switch (b.graph.release_mode) {
         .off => .debug,
         .any => unreachable,
         .fast => .fast,

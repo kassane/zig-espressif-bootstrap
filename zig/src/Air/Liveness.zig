@@ -5,14 +5,15 @@
 //! Some instructions are special, such as:
 //! * Conditional Branches
 //! * Switch Branches
+const Liveness = @This();
+
 const std = @import("std");
 const log = std.log.scoped(.liveness);
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Log2Int = std.math.Log2Int;
 const Writer = std.Io.Writer;
 
-const Liveness = @This();
 const traceNamed = @import("../tracy.zig").traceNamed;
 const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
@@ -577,6 +578,7 @@ fn analyzeInst(
         .cmp_lte_errors_len,
         .set_err_return_trace,
         .c_va_end,
+        .freeze,
         => {
             const operand = inst_datas[@backingInt(inst)].un_op;
             return analyzeOperands(a, pass, data, inst, .{ operand, .none, .none });
@@ -1352,7 +1354,7 @@ fn analyzeInstSwitchBr(
             var case_live_sets = try gpa.alloc(std.AutoHashMapUnmanaged(Air.Inst.Index, void), ncases + 1); // +1 for else
             defer gpa.free(case_live_sets);
 
-            @memset(case_live_sets, .{});
+            @memset(case_live_sets, .empty);
             defer for (case_live_sets) |*live_set| live_set.deinit(gpa);
 
             var case_it = switch_br.iterateCases();
@@ -1373,7 +1375,7 @@ fn analyzeInstSwitchBr(
             defer for (mirrored_deaths) |*md| md.deinit(gpa);
 
             {
-                var all_alive: DeathSet = .{};
+                var all_alive: DeathSet = .empty;
                 defer all_alive.deinit(gpa);
 
                 for (case_live_sets) |*live_set| {
@@ -1512,7 +1514,7 @@ fn AnalyzeBigOperands(comptime pass: LivenessPass) type {
         fn finish(big: *Self) !void {
             const gpa = big.a.gpa;
 
-            std.debug.assert(big.operands_remaining == 0);
+            assert(big.operands_remaining == 0);
 
             switch (pass) {
                 .loop_analysis => {},

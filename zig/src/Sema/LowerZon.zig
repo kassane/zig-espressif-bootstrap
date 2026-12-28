@@ -10,7 +10,7 @@ const AstGen = std.zig.AstGen;
 const CompileError = Zcu.CompileError;
 const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const File = Zcu.File;
 const LazySrcLoc = Zcu.LazySrcLoc;
 const Ref = std.zig.Zir.Inst.Ref;
@@ -141,7 +141,7 @@ fn lowerExprAnonResTy(self: *LowerZon, node: Zoir.Node.Index) CompileError!Inter
                 .any_comptime_fields = true,
                 .any_field_defaults = true,
                 .any_field_aligns = false,
-                .packed_backing_int_type = .none,
+                .bitpack_backing_int_type = .none,
             })) {
                 .existing => |ty| .fromInterned(ty),
                 .wip => |wip| ty: {
@@ -226,7 +226,6 @@ fn checkTypeInner(
         .int,
         .float,
         .null,
-        .@"enum",
         .comptime_float,
         .comptime_int,
         .enum_literal,
@@ -292,6 +291,11 @@ fn checkTypeInner(
             for (struct_info.field_types.get(ip)) |field_type| {
                 try self.checkTypeInner(.fromInterned(field_type), null, visited);
             }
+        },
+        .@"enum" => {
+            const gop = try visited.getOrPut(sema.arena, ty.toIntern());
+            if (gop.found_existing) return;
+            try sema.ensureLayoutResolved(ty, self.import_src, .init);
         },
         .@"union" => {
             const gop = try visited.getOrPut(sema.arena, ty.toIntern());
@@ -812,7 +816,7 @@ fn lowerStruct(self: *LowerZon, node: Zoir.Node.Index, res_ty: Type) !InternPool
 
     const result: Value = switch (struct_info.layout) {
         .auto, .@"extern" => try pt.aggregateValue(res_ty, field_values),
-        .@"packed" => result: {
+        .@"bitpack" => result: {
             const arena = self.sema.arena;
             const buf = try arena.alloc(u8, @intCast((res_ty.bitSize(zcu) + 7) / 8));
             @memset(buf, 0);
@@ -976,7 +980,7 @@ fn lowerUnion(self: *LowerZon, node: Zoir.Node.Index, res_ty: Type) !InternPool.
     };
     const result: Value = switch (union_info.layout) {
         .auto, .@"extern" => try pt.unionValue(res_ty, tag, val),
-        .@"packed" => try self.sema.bitCastVal(val, res_ty),
+        .@"bitpack" => try self.sema.bitCastVal(val, res_ty),
     };
     return result.toIntern();
 }

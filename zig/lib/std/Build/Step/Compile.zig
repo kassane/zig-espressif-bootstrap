@@ -6,7 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const fs = std.fs;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const panic = std.debug.panic;
 const StringHashMap = std.StringHashMap;
 const Allocator = std.mem.Allocator;
@@ -64,23 +64,6 @@ installed_headers: std.ArrayList(HeaderInstallation),
 /// created otherwise.
 installed_headers_include_tree: ?*Step.WriteFile = null,
 
-/// Deprecated. This functionality will be moved to an external package:
-/// https://codeberg.org/ziglang/rc
-///
-/// Behavior of automatic detection of include directories when compiling .rc files.
-///  any: Use MSVC if available, fall back to MinGW.
-///  msvc: Use MSVC include paths (must be present on the system).
-///  gnu: Use MinGW include paths (distributed with Zig).
-///  none: Do not use any autodetected include paths.
-rc_includes: std.zig.RcIncludes = .any,
-
-/// Deprecated. This functionality will be moved to an external package:
-/// https://codeberg.org/ziglang/rc
-///
-/// (Windows) .manifest file to embed in the compilation
-/// Set via options; intended to be read-only after that.
-win32_manifest: ?LazyPath = null,
-
 /// (Windows) .def file to embed in the compilation (dll)
 /// Set via options; intended to be read-only after that.
 win32_module_definition: ?LazyPath = null,
@@ -109,11 +92,11 @@ link_emit_relocs: bool = false,
 
 /// Place every function in its own section so that unused ones may be
 /// safely garbage-collected during the linking phase.
-link_function_sections: bool = false,
+function_sections: ?bool = null,
 
-/// Place every data in its own section so that unused ones may be
+/// Place every datum in its own section so that unused ones may be
 /// safely garbage-collected during the linking phase.
-link_data_sections: bool = false,
+data_sections: ?bool = null,
 
 /// Remove functions and data that are unreachable by the entry point or
 /// exported symbols.
@@ -127,7 +110,7 @@ linker_allow_shlib_undefined: ?bool = null,
 /// Allow version scripts to refer to undefined symbols.
 linker_allow_undefined_version: ?bool = null,
 
-// Enable (or disable) the new DT_RUNPATH tag in the dynamic section.
+// Enable (or disable) the new DT.RUNPATH tag in the dynamic section.
 linker_enable_new_dtags: ?bool = null,
 
 /// Permit read-only relocations in read-only segments. Disallowed by default.
@@ -147,6 +130,15 @@ link_z_max_page_size: ?u64 = null,
 
 /// Force a fatal error if any undefined symbols remain.
 link_z_defs: bool = false,
+
+/// Indicate that the object cannot be deleted from a process.
+link_z_nodelete: bool = false,
+
+/// Indicate that the object must have its origin processed.
+link_z_origin: bool = false,
+
+/// Disable the creation of copy relocations.
+link_z_nocopyreloc: bool = false,
 
 /// (Darwin) Install name for the dylib
 install_name: ?[]const u8 = null,
@@ -241,6 +233,11 @@ sanitize_coverage_trace_pc_guard: ?bool = null,
 /// incremental compilation is slower but preserves previous build artifacts.
 incremental: ?bool = null,
 
+/// Corresponds to the `-flegalize-all` CLI flag.
+///
+/// This is a debug feature intended solely for Zig compiler development.
+legalize_all: bool = false,
+
 emit_directory: Configuration.OptionalGeneratedFileIndex = .none,
 generated_docs: Configuration.OptionalGeneratedFileIndex = .none,
 generated_asm: Configuration.OptionalGeneratedFileIndex = .none,
@@ -282,15 +279,6 @@ pub const Options = struct {
     use_llvm: ?bool = null,
     use_lld: ?bool = null,
     zig_lib_dir: ?LazyPath = null,
-    /// Deprecated. This functionality will be moved to an external package:
-    /// https://codeberg.org/ziglang/rc
-    ///
-    /// Embed a `.manifest` file in the compilation if the object format supports it.
-    /// https://learn.microsoft.com/en-us/windows/win32/sbscs/manifest-files-reference
-    /// Manifest files must have the extension `.manifest`.
-    /// Can be set regardless of target. The `.manifest` file will be ignored
-    /// if the target object format does not support embedded manifests.
-    win32_manifest: ?LazyPath = null,
     /// Win32 module definition file.
     win32_module_definition: ?LazyPath = null,
     /// (Darwin) Path to entitlements file
@@ -309,7 +297,7 @@ pub const HeaderInstallation = union(enum) {
 
         pub fn dupe(file: File, graph: *const std.Build.Graph) File {
             return .{
-                .source = file.source.dupe(graph),
+                .source = file.source.dupe(graph.arena),
                 .dest_rel_path = graph.dupePath(file.dest_rel_path),
             };
         }
@@ -338,7 +326,7 @@ pub const HeaderInstallation = union(enum) {
 
         pub fn dupe(dir: Directory, graph: *const std.Build.Graph) Directory {
             return .{
-                .source = dir.source.dupe(graph),
+                .source = dir.source.dupe(graph.arena),
                 .dest_rel_path = graph.dupePath(dir.dest_rel_path),
                 .options = dir.options.dupe(graph),
             };
@@ -434,13 +422,13 @@ pub fn create(owner: *std.Build, options: Options) *Compile {
     };
 
     if (options.zig_lib_dir) |lp| {
-        compile.zig_lib_dir = lp.dupe(graph);
+        compile.zig_lib_dir = lp.dupe(arena);
         lp.addStepDependencies(&compile.step);
     }
 
     if (options.test_runner) |runner| {
         compile.test_runner = .{
-            .path = runner.path.dupe(graph),
+            .path = runner.path.dupe(arena),
             .mode = runner.mode,
         };
         runner.path.addStepDependencies(&compile.step);
@@ -449,21 +437,17 @@ pub fn create(owner: *std.Build, options: Options) *Compile {
     // Only the PE/COFF format has a Resource Table which is where the manifest
     // gets embedded, so for any other target the manifest file is just ignored.
     if (target.ofmt == .coff) {
-        if (options.win32_manifest) |lp| {
-            compile.win32_manifest = lp.dupe(graph);
-            lp.addStepDependencies(&compile.step);
-        }
         if (compile.kind == .lib and compile.linkage != null and compile.linkage.? == .dynamic) {
             // Building a Win32 DLL, check for win32 .def file.
             if (options.win32_module_definition) |lp| {
-                compile.win32_module_definition = lp.dupe(graph);
+                compile.win32_module_definition = lp.dupe(arena);
                 lp.addStepDependencies(&compile.step);
             }
         }
     }
 
     if (options.entitlements) |lp| {
-        compile.entitlements = lp.dupe(graph);
+        compile.entitlements = lp.dupe(arena);
         lp.addStepDependencies(&compile.step);
     }
 
@@ -477,7 +461,7 @@ pub fn installHeader(cs: *Compile, source: LazyPath, dest_rel_path: []const u8) 
     const graph = cs.step.owner.graph;
     const arena = graph.arena;
     const installation: HeaderInstallation = .{ .file = .{
-        .source = source.dupe(graph),
+        .source = source.dupe(arena),
         .dest_rel_path = graph.dupePath(dest_rel_path),
     } };
     cs.installed_headers.append(arena, installation) catch @panic("OOM");
@@ -497,7 +481,7 @@ pub fn installHeadersDirectory(
     const graph = cs.step.owner.graph;
     const arena = graph.arena;
     const installation: HeaderInstallation = .{ .directory = .{
-        .source = source.dupe(graph),
+        .source = source.dupe(arena),
         .dest_rel_path = graph.dupePath(dest_rel_path),
         .options = options.dupe(graph),
     } };
@@ -570,13 +554,13 @@ pub fn addObjCopy(cs: *Compile, options: Step.ObjCopy.Options) *Step.ObjCopy {
 
 pub fn setLinkerScript(compile: *Compile, source: LazyPath) void {
     const graph = compile.step.owner.graph;
-    compile.linker_script = source.dupe(graph);
+    compile.linker_script = source.dupe(graph.arena);
     source.addStepDependencies(&compile.step);
 }
 
 pub fn setVersionScript(compile: *Compile, source: LazyPath) void {
-    const graph = compile.step.owner.graph;
-    compile.version_script = source.dupe(graph);
+    const arena = compile.step.owner.graph.arena;
+    compile.version_script = source.dupe(arena);
     source.addStepDependencies(&compile.step);
 }
 
@@ -668,9 +652,9 @@ pub fn setVerboseCC(compile: *Compile, value: bool) void {
 }
 
 pub fn setLibCFile(compile: *Compile, libc_file: ?LazyPath) void {
-    const graph = compile.step.owner.graph;
+    const arena = compile.step.owner.graph.arena;
     if (libc_file) |f| {
-        compile.libc_file = f.dupe(graph);
+        compile.libc_file = f.dupe(arena);
         f.addStepDependencies(&compile.step);
     } else {
         compile.libc_file = null;

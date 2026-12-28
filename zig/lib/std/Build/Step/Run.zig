@@ -9,7 +9,7 @@ const Dir = std.Io.Dir;
 const mem = std.mem;
 const process = std.process;
 const EnvMap = std.process.Environ.Map;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Path = std.Build.Cache.Path;
 const Configuration = std.Build.Configuration;
 
@@ -83,6 +83,8 @@ skip_foreign_checks: bool,
 /// This allows for a Run step to attempt to execute a foreign binary using an
 /// external executor (such as qemu) but not fail if the executor is unavailable.
 failing_to_execute_foreign_is_an_error: bool,
+
+protocol_test_timeout_scale: u32,
 
 /// If stderr or stdout exceeds this amount, the child process is killed and
 /// the step fails.
@@ -231,6 +233,7 @@ pub fn create(owner: *std.Build, name: []const u8) *Run {
         .rename_step_with_output_arg = true,
         .skip_foreign_checks = false,
         .failing_to_execute_foreign_is_an_error = true,
+        .protocol_test_timeout_scale = 1,
         .stdio_limit = .unlimited,
         .captured_stdout = null,
         .captured_stderr = null,
@@ -250,8 +253,12 @@ pub fn enableTestRunnerMode(run: *Run) void {
     run.stdio = .zig_test;
 }
 
-pub fn enableProtocolMode(run: *Run) void {
+pub fn enableProtocolMode(run: *Run, opts: struct {
+    /// The `--test-timeout` provided by the user is scaled by this amount for these tests.
+    test_timeout_scale: u32 = 1,
+}) void {
     run.stdio = .protocol;
+    run.protocol_test_timeout_scale = opts.test_timeout_scale;
 }
 
 pub const ArgOptions = struct {
@@ -378,7 +385,7 @@ pub fn addFileArg2(run: *Run, lp: std.Build.LazyPath, options: PathArgOptions) v
 
     const prefixed_file_source: DecoratedLazyPath = .{
         .prefix = graph.dupeString(options.prefix),
-        .lazy_path = lp.dupe(graph),
+        .lazy_path = lp.dupe(arena),
         .suffix = graph.dupeString(options.suffix),
         .make_absolute = options.make_absolute,
     };
@@ -422,12 +429,12 @@ pub fn addFileContentArg2(run: *Run, lp: std.Build.LazyPath, options: ArgOptions
     // transparent/readable, but the content of the file specified by `lp` remains completely
     // opaque until its path can be resolved during the make phase.
     if (run.argv.items.len == 0) {
-        @panic("'addFileContentArg'/'addPrefixedFileContentArg' cannot be first argument");
+        @panic("addFileContentArg and addPrefixedFileContentArg not eligible as first argument");
     }
 
     const file_content: DecoratedFileContent = .{
         .prefix = graph.dupeString(options.prefix),
-        .lazy_path = lp.dupe(graph),
+        .lazy_path = lp.dupe(arena),
         .suffix = graph.dupeString(options.suffix),
     };
     run.argv.append(arena, .{ .file_content = file_content }) catch @panic("OOM");
@@ -482,7 +489,7 @@ pub fn addOutputDirectoryArg2(
     run.argv.append(arena, .{ .output_directory = output }) catch @panic("OOM");
 
     if (run.rename_step_with_output_arg) {
-        run.setName(std.fmt.allocPrint(arena, "{s} ({s})", .{ run.step.name, basename }) catch @panic("OOM"));
+        run.setName(arena.print("{s} ({s})", .{ run.step.name, basename }) catch @panic("OOM"));
     }
 
     return .{ .generated = .{ .index = output.generated_file } };
@@ -517,7 +524,7 @@ pub fn addDirectoryArg2(
     const arena = graph.arena;
     run.argv.append(arena, .{ .decorated_directory = .{
         .prefix = graph.dupeString(options.prefix),
-        .lazy_path = lazy_directory.dupe(graph),
+        .lazy_path = lazy_directory.dupe(arena),
         .suffix = graph.dupeString(options.suffix),
         .make_absolute = options.make_absolute,
     } }) catch @panic("OOM");
@@ -647,7 +654,7 @@ pub fn setStdIn(run: *Run, stdin: StdIn) void {
 pub fn setCwd(run: *Run, cwd: Build.LazyPath) void {
     const graph = run.step.owner.graph;
     cwd.addStepDependencies(&run.step);
-    run.cwd = cwd.dupe(graph);
+    run.cwd = cwd.dupe(graph.arena);
 }
 
 pub fn clearEnvironment(run: *Run) void {
@@ -687,11 +694,7 @@ pub fn setPreopen(run: *Run, name: []const u8, resource: Build.LazyPath) void {
     const wc = &graph.wip_configuration;
     const arena = graph.arena;
     resource.addStepDependencies(&run.step);
-    run.preopens.put(
-        arena,
-        wc.addString(name) catch @panic("OOM"),
-        resource.dupe(graph),
-    ) catch @panic("OOM");
+    run.preopens.put(arena, wc.addString(name) catch @panic("OOM"), resource.dupe(arena)) catch @panic("OOM");
 }
 
 /// Adds a check for exact stderr match. Does not add any other checks.
@@ -809,5 +812,5 @@ pub fn addFileInput(run: *Run, file_input: std.Build.LazyPath) void {
     const graph = run.step.owner.graph;
     const arena = graph.arena;
     file_input.addStepDependencies(&run.step);
-    run.file_inputs.append(arena, file_input.dupe(graph)) catch @panic("OOM");
+    run.file_inputs.append(arena, file_input.dupe(arena)) catch @panic("OOM");
 }

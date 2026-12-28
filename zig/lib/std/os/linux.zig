@@ -5,7 +5,7 @@
 //!   provide `rename` when only the `renameat` syscall exists.
 const std = @import("../std.zig");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const maxInt = std.math.maxInt;
 const elf = std.elf;
 const vdso = @import("linux/vdso.zig");
@@ -13,16 +13,12 @@ const dl = @import("../dynamic_library.zig");
 const native_arch = builtin.cpu.arch;
 const native_abi = builtin.abi;
 const native_endian = native_arch.endian();
-const is_loongarch = native_arch.isLoongArch();
-const is_mips = native_arch.isMIPS();
-const is_ppc = native_arch.isPowerPC();
-const is_riscv = native_arch.isRISCV();
-const is_sparc = native_arch.isSPARC();
+const is_loongarch = native_arch.isLoongarch();
+const is_mips = native_arch.isMips();
+const is_ppc = native_arch.isPowerpc();
+const is_riscv = native_arch.isRiscv();
+const is_sparc = native_arch.isSparc();
 const is_hppa = native_arch.isHppa();
-const iovec = std.posix.iovec;
-const iovec_const = std.posix.iovec_const;
-const winsize = std.posix.winsize;
-const ACCMODE = std.posix.ACCMODE;
 
 test {
     if (builtin.os.tag == .linux) {
@@ -31,7 +27,7 @@ test {
 }
 
 const arch_bits = switch (native_arch) {
-    .aarch64, .aarch64_be => @import("linux/aarch64.zig"),
+    .aarch64, .aarch64be => @import("linux/aarch64.zig"),
     .alpha => @import("linux/alpha.zig"),
     .arc, .arceb => @import("linux/arc.zig"),
     .arm, .armeb, .thumb, .thumbeb => @import("linux/arm.zig"),
@@ -41,11 +37,29 @@ const arch_bits = switch (native_arch) {
     .loongarch64 => @import("linux/loongarch64.zig"),
     .m68k => @import("linux/m68k.zig"),
     .microblaze, .microblazeel => @import("linux/microblaze.zig"),
-    .mips, .mipsel => @import("linux/mips.zig"),
-    .mips64, .mips64el => switch (builtin.abi) {
-        .gnuabin32, .muslabin32, .abin32 => @import("linux/mipsn32.zig"),
-        else => @import("linux/mips64.zig"),
-    },
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    => @import("linux/mips.zig"),
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => if (native_abi.isN32())
+        @import("linux/mipsn32.zig")
+    else
+        @import("linux/mips64.zig"),
     .or1k => @import("linux/or1k.zig"),
     .powerpc, .powerpcle => @import("linux/powerpc.zig"),
     .powerpc64, .powerpc64le => @import("linux/powerpc64.zig"),
@@ -56,10 +70,10 @@ const arch_bits = switch (native_arch) {
     .sparc => @import("linux/sparc.zig"),
     .sparc64 => @import("linux/sparc64.zig"),
     .x86 => @import("linux/x86.zig"),
-    .x86_64 => switch (builtin.abi) {
-        .gnux32, .muslx32, .x32 => @import("linux/x32.zig"),
-        else => @import("linux/x86_64.zig"),
-    },
+    .x86_64 => if (native_abi.isX32())
+        @import("linux/x32.zig")
+    else
+        @import("linux/x86_64.zig"),
     .xtensa, .xtensaeb => @import("linux/xtensa.zig"),
     else => struct {},
 };
@@ -123,7 +137,6 @@ pub const gid_t = u32;
 pub const clock_t = isize;
 pub const time_t = arch_bits.time_t;
 
-pub const tls = @import("linux/tls.zig");
 pub const BPF = @import("linux/bpf.zig");
 pub const IOCTL = @import("linux/ioctl.zig");
 pub const SECCOMP = @import("linux/seccomp.zig");
@@ -131,7 +144,7 @@ pub const SECCOMP = @import("linux/seccomp.zig");
 pub const syscalls = @import("linux/syscalls.zig");
 pub const SYS = switch (native_arch) {
     .arc, .arceb => syscalls.Arc,
-    .aarch64, .aarch64_be => syscalls.Arm64,
+    .aarch64, .aarch64be => syscalls.Arm64,
     .alpha => syscalls.Alpha,
     .arm, .armeb, .thumb, .thumbeb => syscalls.Arm,
     .csky => syscalls.CSky,
@@ -142,11 +155,29 @@ pub const SYS = switch (native_arch) {
     .loongarch64 => syscalls.LoongArch64,
     .m68k => syscalls.M68k,
     .microblaze, .microblazeel => syscalls.Microblaze,
-    .mips, .mipsel => syscalls.MipsO32,
-    .mips64, .mips64el => switch (builtin.abi) {
-        .gnuabin32, .muslabin32, .abin32 => syscalls.MipsN32,
-        else => syscalls.MipsN64,
-    },
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    => syscalls.MipsO32,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => if (native_abi.isN32())
+        syscalls.MipsN32
+    else
+        syscalls.MipsN64,
     .or1k => syscalls.OpenRisc,
     .powerpc, .powerpcle => syscalls.PowerPC,
     .powerpc64, .powerpc64le => syscalls.PowerPC64,
@@ -157,12 +188,12 @@ pub const SYS = switch (native_arch) {
     .sparc => syscalls.Sparc,
     .sparc64 => syscalls.Sparc64,
     .x86 => syscalls.X86,
-    .x86_64 => switch (builtin.abi) {
-        .gnux32, .muslx32, .x32 => syscalls.X32,
-        else => syscalls.X64,
-    },
+    .x86_64 => if (native_abi.isX32())
+        syscalls.X32
+    else
+        syscalls.X64,
     .xtensa, .xtensaeb => syscalls.Xtensa,
-    else => @compileError("The Zig Standard Library is missing syscall definitions for the target CPU architecture"),
+    else => @compileError("The Zig Standard Module is missing syscall definitions for the target CPU architecture"),
 };
 
 pub const MAP_TYPE = enum(u4) {
@@ -173,7 +204,7 @@ pub const MAP_TYPE = enum(u4) {
 };
 
 pub const MAP = switch (native_arch) {
-    .x86_64, .x86 => packed struct(u32) {
+    .x86_64, .x86 => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         ANONYMOUS: bool = false,
@@ -195,7 +226,7 @@ pub const MAP = switch (native_arch) {
         UNINITIALIZED: bool = false,
         _: u5 = 0,
     },
-    .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb => packed struct(u32) {
+    .aarch64, .aarch64be, .arm, .armeb, .thumb, .thumbeb => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         ANONYMOUS: bool = false,
@@ -216,7 +247,7 @@ pub const MAP = switch (native_arch) {
         UNINITIALIZED: bool = false,
         _: u5 = 0,
     },
-    .riscv32, .riscv64, .loongarch32, .loongarch64 => packed struct(u32) {
+    .riscv32, .riscv64, .loongarch32, .loongarch64 => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         ANONYMOUS: bool = false,
@@ -231,7 +262,7 @@ pub const MAP = switch (native_arch) {
         UNINITIALIZED: bool = false,
         _: u5 = 0,
     },
-    .sparc, .sparc64 => packed struct(u32) {
+    .sparc, .sparc64 => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         ANONYMOUS: bool = false,
@@ -253,7 +284,25 @@ pub const MAP = switch (native_arch) {
         UNINITIALIZED: bool = false,
         _: u5 = 0,
     },
-    .mips, .mipsel, .mips64, .mips64el => packed struct(u32) {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         _5: u1 = 0,
@@ -274,7 +323,7 @@ pub const MAP = switch (native_arch) {
         UNINITIALIZED: bool = false,
         _: u5 = 0,
     },
-    .powerpc, .powerpcle, .powerpc64, .powerpc64le => packed struct(u32) {
+    .powerpc, .powerpcle, .powerpc64, .powerpc64le => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         ANONYMOUS: bool = false,
@@ -306,7 +355,7 @@ pub const MAP = switch (native_arch) {
     .s390x,
     .sh,
     .sheb,
-    => packed struct(u32) {
+    => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         ANONYMOUS: bool = false,
@@ -329,7 +378,7 @@ pub const MAP = switch (native_arch) {
         UNINITIALIZED: bool = false,
         _: u5 = 0,
     },
-    .alpha => packed struct(u32) {
+    .alpha => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         ANONYMOUS: bool = false,
         _3: u1 = 0,
@@ -353,7 +402,7 @@ pub const MAP = switch (native_arch) {
         _20: u1 = 0,
         _: u5 = 0,
     },
-    .xtensa, .xtensaeb => packed struct(u32) {
+    .xtensa, .xtensaeb => bitpack struct(u32) {
         TYPE: MAP_TYPE,
         FIXED: bool = false,
         _RENAME: bool = false,
@@ -379,7 +428,7 @@ pub const MAP = switch (native_arch) {
     else => @compileError("missing std.os.linux.MAP constants for this architecture"),
 };
 
-pub const MREMAP = packed struct(u32) {
+pub const MREMAP = bitpack struct(u32) {
     MAYMOVE: bool = false,
     FIXED: bool = false,
     DONTUNMAP: bool = false,
@@ -387,7 +436,7 @@ pub const MREMAP = packed struct(u32) {
 };
 
 pub const O = switch (native_arch) {
-    .x86_64 => packed struct(u32) {
+    .x86_64 => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u4 = 0,
         CREAT: bool = false,
@@ -410,7 +459,7 @@ pub const O = switch (native_arch) {
         TMPFILE: bool = false,
         _23: u9 = 0,
     },
-    .x86, .riscv32, .riscv64, .loongarch32, .loongarch64 => packed struct(u32) {
+    .x86, .riscv32, .riscv64, .loongarch32, .loongarch64 => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u4 = 0,
         CREAT: bool = false,
@@ -433,7 +482,7 @@ pub const O = switch (native_arch) {
         TMPFILE: bool = false,
         _23: u9 = 0,
     },
-    .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb => packed struct(u32) {
+    .aarch64, .aarch64be, .arm, .armeb, .thumb, .thumbeb => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u4 = 0,
         CREAT: bool = false,
@@ -456,7 +505,7 @@ pub const O = switch (native_arch) {
         TMPFILE: bool = false,
         _23: u9 = 0,
     },
-    .sparc, .sparc64 => packed struct(u32) {
+    .sparc, .sparc64 => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u1 = 0,
         APPEND: bool = false,
@@ -482,7 +531,25 @@ pub const O = switch (native_arch) {
         TMPFILE: bool = false,
         _27: u6 = 0,
     },
-    .mips, .mipsel, .mips64, .mips64el => packed struct(u32) {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u1 = 0,
         APPEND: bool = false,
@@ -507,7 +574,7 @@ pub const O = switch (native_arch) {
         TMPFILE: bool = false,
         _23: u9 = 0,
     },
-    .powerpc, .powerpcle, .powerpc64, .powerpc64le => packed struct(u32) {
+    .powerpc, .powerpcle, .powerpc64, .powerpc64le => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u4 = 0,
         CREAT: bool = false,
@@ -542,7 +609,7 @@ pub const O = switch (native_arch) {
     .sheb,
     .xtensa,
     .xtensaeb,
-    => packed struct(u32) {
+    => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u4 = 0,
         CREAT: bool = false,
@@ -571,7 +638,7 @@ pub const O = switch (native_arch) {
         // #define O_SYNC     04010000
         // #define O_NDELAY O_NONBLOCK
     },
-    .m68k => packed struct(u32) {
+    .m68k => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         _2: u4 = 0,
         CREAT: bool = false,
@@ -592,7 +659,7 @@ pub const O = switch (native_arch) {
         PATH: bool = false,
         _22: u10 = 0,
     },
-    .alpha => packed struct(u32) {
+    .alpha => bitpack struct(u32) {
         ACCMODE: ACCMODE = .RDONLY,
         NONBLOCK: bool = false,
         APPEND: bool = false,
@@ -619,7 +686,7 @@ pub const O = switch (native_arch) {
 };
 
 pub const HWCAP = switch (native_arch) {
-    .aarch64, .aarch64_be => struct {
+    .aarch64, .aarch64be => struct {
         pub const FP = 1 << 0;
         pub const ASIMD = 1 << 1;
         pub const EVTSTRM = 1 << 2;
@@ -811,7 +878,25 @@ pub const HWCAP = switch (native_arch) {
         pub const SCQ = 1 << 15;
         pub const LAM_BH = 1 << 16;
     },
-    .mips, .mipsel, .mips64, .mips64el => struct {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => struct {
         pub const R6 = 1 << 0;
         pub const MSA = 1 << 1;
         pub const CRC32 = 1 << 2;
@@ -951,7 +1036,7 @@ pub const HWCAP = switch (native_arch) {
     else => struct {},
 };
 
-pub const RENAME = packed struct(u32) {
+pub const RENAME = bitpack struct(u32) {
     /// Cannot be set together with `EXCHANGE`.
     NOREPLACE: bool = false,
     /// Cannot be set together with `NOREPLACE`.
@@ -960,43 +1045,22 @@ pub const RENAME = packed struct(u32) {
     _: u29 = 0,
 };
 
-/// Set by startup code, used by `getauxval`.
-pub var elf_aux_maybe: ?[*]std.elf.Auxv = null;
+/// Available only when libc is *not* linked; use `std.c.getauxval` if libc is linked.
+pub const getauxval = if (builtin.link_libc) {} else struct {
+    /// Provided by compiler-rt and set by `std.start`.
+    extern var __zig_elf_auxv: [*]std.elf.Auxv;
 
-/// Whether an external or internal getauxval implementation is used.
-const extern_getauxval = switch (builtin.zig_backend) {
-    // Calling extern functions is not yet supported with these backends
-    .stage2_arm,
-    .stage2_loongarch,
-    .stage2_powerpc,
-    .stage2_riscv64,
-    .stage2_sparc64,
-    => false,
-    else => !builtin.link_libc,
-};
+    pub fn getauxval(index: usize) usize {
+        @disableInstrumentation();
 
-pub const getauxval = if (extern_getauxval) struct {
-    comptime {
-        const root = @import("root");
-        // Export this only when building an executable, otherwise it is overriding
-        // the libc implementation
-        if (builtin.output_mode == .Exe or @hasDecl(root, "main")) {
-            @export(&getauxvalImpl, .{ .name = "getauxval", .linkage = .weak });
+        var i: usize = 0;
+        while (__zig_elf_auxv[i].a_type != std.elf.AT.NULL) : (i += 1) {
+            if (__zig_elf_auxv[i].a_type == index) return __zig_elf_auxv[i].a_un.a_val;
         }
-    }
-    extern fn getauxval(index: usize) usize;
-}.getauxval else getauxvalImpl;
 
-fn getauxvalImpl(index: usize) callconv(.c) usize {
-    @disableInstrumentation();
-    const auxv = elf_aux_maybe orelse return 0;
-    var i: usize = 0;
-    while (auxv[i].a_type != std.elf.AT.NULL) : (i += 1) {
-        if (auxv[i].a_type == index)
-            return auxv[i].a_un.a_val;
+        return 0;
     }
-    return 0;
-}
+}.getauxval;
 
 // Some architectures (and some syscalls) require 64bit parameters to be passed
 // in a even-aligned register pair.
@@ -1004,8 +1068,8 @@ const require_aligned_register_pair =
     builtin.cpu.arch.isArm() or
     builtin.cpu.arch == .csky or
     builtin.cpu.arch == .hexagon or
-    builtin.cpu.arch.isMIPS32() or
-    builtin.cpu.arch.isPowerPC32() or
+    builtin.cpu.arch.isMips32() or
+    builtin.cpu.arch.isPowerpc32() or
     builtin.cpu.arch.isXtensa();
 
 // Split a 64bit value into a {LSB,MSB} pair.
@@ -1088,7 +1152,7 @@ pub fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:
     return syscall3(.execve, @intFromPtr(path), @intFromPtr(argv), @intFromPtr(envp));
 }
 
-pub const EXECVEAT = packed struct(u32) {
+pub const EXECVEAT = bitpack struct(u32) {
     _1: u8 = 0, // 0x00000001
     /// Do not follow symbolic links.
     SYMLINK_NOFOLLOW: bool, // 0x00000100
@@ -1103,7 +1167,7 @@ pub fn execveat(dirfd: fd_t, path: [*:0]const u8, argv: [*:null]const ?[*:0]cons
 }
 
 pub fn fork() usize {
-    if (comptime native_arch.isSPARC()) {
+    if (comptime native_arch.isSparc()) {
         return syscall_fork();
     } else if (@hasField(SYS, "fork")) {
         return syscall0(.fork);
@@ -1443,7 +1507,7 @@ pub fn umount2(special: [*:0]const u8, flags: u32) usize {
     return syscall2(.umount2, @intFromPtr(special), flags);
 }
 
-pub const MOVE_MOUNT = packed struct(u32) {
+pub const MOVE_MOUNT = bitpack struct(u32) {
     /// Follow symlinks on from path.
     F_SYMLINKS: bool, // 0x00000001
     /// Follow automounts on from path.
@@ -1474,7 +1538,7 @@ pub fn move_mount(from_dirfd: fd_t, from_path: [*:0]const u8, to_dirfd: fd_t, to
     );
 }
 
-pub const MOUNT_ATTR = packed struct(u32) {
+pub const MOUNT_ATTR = bitpack struct(u32) {
     /// Update atime relative to mtime/ctime.
     RELATIME: u0, // This is the default ATIME, it's true unless a different ATIME is set.
     /// Mount read-only.
@@ -1506,7 +1570,7 @@ pub fn mount_setattr(dirfd: fd_t, path: [*:0]const u8, flags: MOUNT_ATTR) usize 
     return syscall3(.mount_setattr, @as(u32, @bitCast(dirfd)), @intFromPtr(path), @as(u32, @bitCast(flags)));
 }
 
-pub const FSOPEN = packed struct(u32) {
+pub const FSOPEN = bitpack struct(u32) {
     /// Set CLOEXEC on the new fd.
     CLOEXEC: bool, // 0x00000001
     _: u31 = 0,
@@ -1539,7 +1603,7 @@ pub fn fsconfig(fd: fd_t, cmd: FSCONFIG_CMD, key: ?[*:0]const u8, value: ?[*:0]c
     return syscall5(.fsconfig, @as(u32, @bitCast(fd)), @backingInt(cmd), @intFromPtr(key), @intFromPtr(value), aux);
 }
 
-pub const FSMOUNT = packed struct(u32) {
+pub const FSMOUNT = bitpack struct(u32) {
     /// Set CLOEXEC on the fd.
     CLOEXEC: bool, // 0x00000001
     _31: u31 = 0,
@@ -1549,7 +1613,7 @@ pub fn fsmount(fsfd: fd_t, flags: FSMOUNT, attr_flags: MOUNT_ATTR) usize {
     return syscall3(.fsmount, @as(u32, @bitCast(fsfd)), @as(u32, @bitCast(flags)), @as(u32, @bitCast(attr_flags)));
 }
 
-pub const FSPICK = packed struct(u32) {
+pub const FSPICK = bitpack struct(u32) {
     /// Set CLOEXEC on the new fd.
     CLOEXEC: bool, // 0x00000001
     SYMLINK_NOFOLLOW: bool, // 0x00000002
@@ -1652,7 +1716,7 @@ pub fn munlock(address: [*]const u8, length: usize) usize {
     return syscall2(.munlock, @intFromPtr(address), length);
 }
 
-pub const MLOCK = packed struct(u32) {
+pub const MLOCK = bitpack struct(u32) {
     ONFAULT: bool = false,
     _1: u31 = 0,
 };
@@ -1661,13 +1725,13 @@ pub fn mlock2(address: [*]const u8, length: usize, flags: MLOCK) usize {
     return syscall3(.mlock2, @intFromPtr(address), length, @as(u32, @bitCast(flags)));
 }
 
-pub const MCL = if (native_arch.isSPARC() or native_arch.isPowerPC()) packed struct(u32) {
+pub const MCL = if (native_arch.isSparc() or native_arch.isPowerpc()) bitpack struct(u32) {
     _0: u13 = 0,
     CURRENT: bool = false,
     FUTURE: bool = false,
     ONFAULT: bool = false,
     _4: u16 = 0,
-} else packed struct(u32) {
+} else bitpack struct(u32) {
     CURRENT: bool = false,
     FUTURE: bool = false,
     ONFAULT: bool = false,
@@ -1757,6 +1821,15 @@ pub fn readv(fd: fd_t, iov: [*]const iovec, count: usize) usize {
 
 pub fn preadv(fd: fd_t, iov: [*]const iovec, count: usize, offset: off_t) usize {
     const offset_u: u64 = @bitCast(offset);
+    if (native_abi.isX32()) {
+        return syscall4(
+            .preadv,
+            @as(u32, @bitCast(fd)),
+            @intFromPtr(iov),
+            count,
+            offset_u,
+        );
+    }
     return syscall5(
         .preadv,
         @as(u32, @bitCast(fd)),
@@ -1765,21 +1838,31 @@ pub fn preadv(fd: fd_t, iov: [*]const iovec, count: usize, offset: off_t) usize 
         // Kernel expects the offset is split into largest natural word-size.
         // See following link for detail:
         // https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=601cc11d054ae4b5e9b5babec3d8e4667a2cb9b5
-        @truncate(offset_u),
-        if (@sizeOf(syscall_arg_t) < @sizeOf(u64)) @truncate(offset_u >> 32) else 0,
+        @as(usize, @truncate(offset_u)),
+        if (@sizeOf(usize) < @sizeOf(u64)) @as(usize, @truncate(offset_u >> 32)) else 0,
     );
 }
 
 pub fn preadv2(fd: fd_t, iov: [*]const iovec, count: usize, offset: off_t, flags: kernel_rwf) usize {
     const offset_u: u64 = @bitCast(offset);
+    if (native_abi.isX32()) {
+        return syscall5(
+            .preadv2,
+            @as(u32, @bitCast(fd)),
+            @intFromPtr(iov),
+            count,
+            offset_u,
+            flags,
+        );
+    }
     return syscall6(
         .preadv2,
         @as(u32, @bitCast(fd)),
         @intFromPtr(iov),
         count,
         // See comments in preadv
-        @truncate(offset_u),
-        if (@sizeOf(syscall_arg_t) < @sizeOf(u64)) @truncate(offset_u >> 32) else 0,
+        @as(usize, @truncate(offset_u)),
+        if (@sizeOf(usize) < @sizeOf(u64)) @as(usize, @truncate(offset_u >> 32)) else 0,
         flags,
     );
 }
@@ -1828,27 +1911,46 @@ pub fn writev(fd: fd_t, iov: [*]const iovec_const, count: usize) usize {
 
 pub fn pwritev(fd: fd_t, iov: [*]const iovec_const, count: usize, offset: off_t) usize {
     const offset_u: u64 = @bitCast(offset);
+    if (native_abi.isX32()) {
+        return syscall4(
+            .pwritev,
+            @as(u32, @bitCast(fd)),
+            @intFromPtr(iov),
+            count,
+            offset_u,
+        );
+    }
     return syscall5(
         .pwritev,
         @as(u32, @bitCast(fd)),
         @intFromPtr(iov),
         count,
         // See comments in preadv
-        @truncate(offset_u),
-        if (@sizeOf(syscall_arg_t) < @sizeOf(u64)) @truncate(offset_u >> 32) else 0,
+        @as(usize, @truncate(offset_u)),
+        if (@sizeOf(usize) < @sizeOf(u64)) @as(usize, @truncate(offset_u >> 32)) else 0,
     );
 }
 
 pub fn pwritev2(fd: fd_t, iov: [*]const iovec_const, count: usize, offset: off_t, flags: kernel_rwf) usize {
     const offset_u: u64 = @bitCast(offset);
+    if (native_abi.isX32()) {
+        return syscall5(
+            .pwritev2,
+            @as(u32, @bitCast(fd)),
+            @intFromPtr(iov),
+            count,
+            offset_u,
+            flags,
+        );
+    }
     return syscall6(
         .pwritev2,
         @as(u32, @bitCast(fd)),
         @intFromPtr(iov),
         count,
         // See comments in preadv
-        @truncate(offset_u),
-        if (@sizeOf(syscall_arg_t) < @sizeOf(u64)) @truncate(offset_u >> 32) else 0,
+        @as(usize, @truncate(offset_u)),
+        if (@sizeOf(usize) < @sizeOf(u64)) @as(usize, @truncate(offset_u >> 32)) else 0,
         flags,
     );
 }
@@ -1893,7 +1995,7 @@ pub fn acct(path: [*:0]const u8) usize {
 }
 
 pub fn pipe(fd: *[2]fd_t) usize {
-    if (native_arch.isMIPS() or native_arch.isSPARC()) {
+    if (native_arch.isMips() or native_arch.isSparc()) {
         return syscall_pipe(fd);
     } else if (@hasField(SYS, "pipe")) {
         return syscall1(.pipe, @intFromPtr(fd));
@@ -2031,7 +2133,7 @@ pub fn close(fd: fd_t) usize {
     return syscall1(.close, @as(u32, @bitCast(fd)));
 }
 
-pub const CLOSE_RANGE = packed struct(u32) {
+pub const CLOSE_RANGE = bitpack struct(u32) {
     _0: u1 = 0,
     /// Unshare the file descriptor table before closing file descriptors.
     UNSHARE: bool, // 0x00000001
@@ -2112,16 +2214,10 @@ pub fn llseek(fd: fd_t, offset: off_t, result: ?*off_t, whence: u32) u32 {
 
 /// Can only be called on 64 bit systems. For 32 bit see `llseek`.
 pub fn lseek(fd: fd_t, offset: off_t, whence: u32) u64 {
-    return switch (builtin.abi) {
-        .gnuabin32,
-        .muslabin32,
-        .abin32,
-        .gnux32,
-        .muslx32,
-        .x32,
-        => syscall_lseek(fd, offset, whence),
-        else => syscall3(.lseek, @as(u32, @bitCast(fd)), @as(u64, @bitCast(offset)), whence),
-    };
+    return if (native_abi.isIlp32())
+        syscall_lseek(fd, offset, whence)
+    else
+        syscall3(.lseek, @as(u32, @bitCast(fd)), @as(u64, @bitCast(offset)), whence);
 }
 
 pub fn exit(status: i32) noreturn {
@@ -2289,23 +2385,41 @@ pub const F = struct {
     pub const GETOWN = GET_SET_OWN.GETOWN;
 
     const GET_SET_LK = switch (native_arch) {
-        .mips, .mipsel => struct {
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        => struct {
             const GETLK = 33;
             const SETLK = 34;
             const SETLKW = 35;
         },
-        .mips64, .mips64el => switch (native_abi) {
-            .gnuabin32, .muslabin32, .abin32 => struct {
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => if (native_abi.isN32())
+            struct {
                 const GETLK = 33;
                 const SETLK = 34;
                 const SETLKW = 35;
-            },
-            else => struct {
+            }
+        else
+            struct {
                 const GETLK = 14;
                 const SETLK = 6;
                 const SETLKW = 7;
             },
-        },
         .alpha, .sparc, .sparc64 => struct {
             const GETLK = 7;
             const SETLK = 8;
@@ -2327,11 +2441,33 @@ pub const F = struct {
         },
     };
     const GET_SET_OWN = switch (native_arch) {
-        .mips, .mipsel, .mips64, .mips64el => struct {
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => struct {
             const GETOWN = 23;
             const SETOWN = 24;
         },
-        .alpha, .sparc, .sparc64 => struct {
+        .alpha => struct {
+            const SETOWN = 5;
+            const GETOWN = 6;
+        },
+        .sparc, .sparc64 => struct {
             const GETOWN = 5;
             const SETOWN = 6;
         },
@@ -2340,8 +2476,8 @@ pub const F = struct {
             const SETOWN = 12;
         },
         else => struct {
-            const GETOWN = 8;
-            const SETOWN = 9;
+            const SETOWN = 8;
+            const GETOWN = 9;
         },
     };
 
@@ -2684,7 +2820,7 @@ pub fn sigaction(sig: SIG, noalias act: ?*const Sigaction, noalias oact: ?*Sigac
     const mask_size = @sizeOf(@TypeOf(ksa.mask));
 
     if (act) |new| {
-        if (native_arch == .hexagon or is_loongarch or is_mips or native_arch == .or1k or is_riscv) {
+        if (native_arch == .csky or native_arch == .hexagon or is_loongarch or is_mips or native_arch == .or1k or is_riscv) {
             ksa = .{
                 .handler = new.handler.handler,
                 .flags = new.flags,
@@ -2774,7 +2910,7 @@ pub fn sigaddset(set: *sigset_t, sig: SIG) void {
 
 pub fn sigdelset(set: *sigset_t, sig: SIG) void {
     const index = sigset_bit_index(sig);
-    (set.*)[index.word] ^= index.mask;
+    (set.*)[index.word] &= ~index.mask;
 }
 
 pub fn sigismember(set: *const sigset_t, sig: SIG) bool {
@@ -2993,7 +3129,7 @@ pub const sched_param = extern struct {
     priority: i32,
 };
 
-pub const SCHED = packed struct(i32) {
+pub const SCHED = bitpack struct(i32) {
     pub const Mode = enum(u3) {
         /// normal multi-user scheduling
         NORMAL = 0,
@@ -3350,7 +3486,7 @@ pub fn process_vm_writev(pid: pid_t, local: []const iovec_const, remote: []const
 }
 
 pub fn fadvise(fd: fd_t, offset: i64, len: i64, advice: usize) usize {
-    if (native_arch.isMIPS32()) {
+    if (native_arch.isMips32()) {
         // MIPS O32 weirdly differs from the other architectures that require
         // aligned register pairs for this specific syscall.
 
@@ -3478,8 +3614,37 @@ pub fn tee(src: fd_t, dest: fd_t, len: usize, flags: u32) usize {
     );
 }
 
-pub const Sysinfo = switch (native_abi) {
-    .gnux32, .muslx32, .x32 => extern struct {
+pub const iovec = extern struct {
+    base: [*]u8,
+    len: usize,
+};
+pub const iovec_const = extern struct {
+    base: [*]const u8,
+    len: usize,
+};
+
+pub const winsize = extern struct {
+    row: u16,
+    col: u16,
+    xpixel: u16,
+    ypixel: u16,
+};
+
+pub const ACCMODE = enum(u2) {
+    RDONLY = 0,
+    WRONLY = 1,
+    RDWR = 2,
+};
+
+pub const LOCK = struct {
+    pub const SH = 1;
+    pub const EX = 2;
+    pub const NB = 4;
+    pub const UN = 8;
+};
+
+pub const Sysinfo = if (native_abi.isX32())
+    extern struct {
         /// Seconds since boot
         uptime: i64,
         /// 1, 5, and 15 minute load averages
@@ -3506,8 +3671,9 @@ pub const Sysinfo = switch (native_abi) {
         freehigh: u64,
         /// Memory unit size in bytes
         mem_unit: u32,
-    },
-    else => extern struct {
+    }
+else
+    extern struct {
         /// Seconds since boot
         uptime: isize,
         /// 1, 5, and 15 minute load averages
@@ -3536,8 +3702,7 @@ pub const Sysinfo = switch (native_abi) {
         mem_unit: u32,
         /// Pad
         _f: [20 - 2 * @sizeOf(usize) - @sizeOf(u32)]u8,
-    },
-};
+    };
 
 pub fn sysinfo(info: *Sysinfo) usize {
     return syscall1(.sysinfo, @intFromPtr(info));
@@ -3582,7 +3747,25 @@ pub fn sys_riscv_hwprobe(
 }
 
 pub const E = switch (native_arch) {
-    .mips, .mipsel, .mips64, .mips64el => enum(u16) {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => enum(u16) {
         /// No error occurred.
         SUCCESS = 0,
 
@@ -4483,6 +4666,9 @@ pub const AT = struct {
     /// Do not follow symbolic links
     pub const SYMLINK_NOFOLLOW = 0x100;
 
+    /// Check access using effective user and group IDs
+    pub const EACCESS = 0x200;
+
     /// Remove directory instead of unlinking file
     pub const REMOVEDIR = 0x200;
 
@@ -4555,7 +4741,7 @@ pub const FUTEX_COMMAND = enum(u7) {
 };
 
 /// Futex v1 API command and flags for the `futex_op` parameter
-pub const FUTEX_OP = packed struct(u32) {
+pub const FUTEX_OP = bitpack struct(u32) {
     cmd: FUTEX_COMMAND,
     private: bool,
     realtime: bool = false, // realtime clock vs. monotonic clock
@@ -4563,7 +4749,7 @@ pub const FUTEX_OP = packed struct(u32) {
 };
 
 /// Futex v1 FUTEX_WAKE_OP `val3` operation:
-pub const FUTEX_WAKE_OP = packed struct(u32) {
+pub const FUTEX_WAKE_OP = bitpack struct(u32) {
     cmd: FUTEX_WAKE_OP_CMD,
     /// From C API `FUTEX_OP_ARG_SHIFT`:  Use (1 << oparg) as operand
     arg_shift: bool = false,
@@ -4610,18 +4796,18 @@ pub const FUTEX2_SIZE = enum(u2) {
 };
 
 /// As of kernel 6.14 there are no defined flags to futex2_waitv.
-pub const FUTEX2_FLAGS_WAITV = packed struct(u32) {
+pub const FUTEX2_FLAGS_WAITV = bitpack struct(u32) {
     _reserved: u32 = 0,
 };
 
 /// As of kernel 6.14 there are no defined flags to futex2_requeue.
-pub const FUTEX2_FLAGS_REQUEUE = packed struct(u32) {
+pub const FUTEX2_FLAGS_REQUEUE = bitpack struct(u32) {
     _reserved: u32 = 0,
 };
 
 /// Flags for futex v2 APIs (futex2_wait, futex2_wake, futex2_requeue, but
 /// not the futex2_waitv syscall, but also used in the futex2_waitone struct).
-pub const FUTEX2_FLAGS = packed struct(u32) {
+pub const FUTEX2_FLAGS = bitpack struct(u32) {
     size: FUTEX2_SIZE,
     numa: bool = false,
     _reserved: u4 = 0,
@@ -4630,7 +4816,27 @@ pub const FUTEX2_FLAGS = packed struct(u32) {
 };
 
 pub const PROT = switch (native_arch) {
-    .mips, .mipsel, .mips64, .mips64el, .xtensa, .xtensaeb => packed struct(u32) {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    .xtensa,
+    .xtensaeb,
+    => bitpack struct(u32) {
         READ: bool = false,
         WRITE: bool = false,
         EXEC: bool = false,
@@ -4642,7 +4848,7 @@ pub const PROT = switch (native_arch) {
         GROWSUP: bool = false,
         ___: u6 = 0,
     },
-    else => packed struct(u32) {
+    else => bitpack struct(u32) {
         READ: bool = false,
         WRITE: bool = false,
         EXEC: bool = false,
@@ -4683,10 +4889,13 @@ pub const W = struct {
         return (s & 0x7f) == 0;
     }
     pub fn IFSTOPPED(s: u32) bool {
-        return @as(u16, @truncate(((s & 0xffff) *% 0x10001) >> 8)) > 0x7f00;
+        return ((s & 0xff) == 0x7f);
     }
     pub fn IFSIGNALED(s: u32) bool {
-        return (s & 0xffff) -% 1 < 0xff;
+        return (@as(i8, @bitCast(@as(u8, @intCast((s & 0x7f) + 1)))) >> 1) > 0;
+    }
+    pub fn IFCONTINUED(s: u32) bool {
+        return s == 0xffff;
     }
 };
 
@@ -6594,7 +6803,7 @@ pub const timerfd_clockid_t = enum(u32) {
     _,
 };
 
-pub const TIMER = packed struct(u32) {
+pub const TIMER = bitpack struct(u32) {
     ABSTIME: bool,
     _: u31 = 0,
 };
@@ -6726,7 +6935,7 @@ pub const IN = struct {
 };
 
 pub const fanotify = struct {
-    pub const InitFlags = packed struct(u32) {
+    pub const InitFlags = bitpack struct(u32) {
         CLOEXEC: bool = false,
         NONBLOCK: bool = false,
         CLASS: enum(u2) {
@@ -6746,7 +6955,7 @@ pub const fanotify = struct {
         _: u19 = 0,
     };
 
-    pub const MarkFlags = packed struct(u32) {
+    pub const MarkFlags = bitpack struct(u32) {
         ADD: bool = false,
         REMOVE: bool = false,
         DONT_FOLLOW: bool = false,
@@ -6763,7 +6972,7 @@ pub const fanotify = struct {
         _: u21 = 0,
     };
 
-    pub const MarkMask = packed struct(u64) {
+    pub const MarkMask = bitpack struct(u64) {
         /// File was accessed
         ACCESS: bool = false,
         /// File was modified
@@ -6931,14 +7140,14 @@ pub const S = struct {
     }
 };
 
-const TFD_TIMER = packed struct(u32) {
+const TFD_TIMER = bitpack struct(u32) {
     ABSTIME: bool = false,
     CANCEL_ON_SET: bool = false,
     _: u30 = 0,
 };
 
 pub const TFD = switch (native_arch) {
-    .sparc, .sparc64 => packed struct(u32) {
+    .sparc, .sparc64 => bitpack struct(u32) {
         _0: u14 = 0,
         NONBLOCK: bool = false,
         _15: u7 = 0,
@@ -6947,7 +7156,25 @@ pub const TFD = switch (native_arch) {
 
         pub const TIMER = TFD_TIMER;
     },
-    .mips, .mipsel, .mips64, .mips64el => packed struct(u32) {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => bitpack struct(u32) {
         _0: u7 = 0,
         NONBLOCK: bool = false,
         _8: u11 = 0,
@@ -6956,7 +7183,7 @@ pub const TFD = switch (native_arch) {
 
         pub const TIMER = TFD_TIMER;
     },
-    .alpha => packed struct(u32) {
+    .alpha => bitpack struct(u32) {
         _0: u2 = 0,
         NONBLOCK: bool = false,
         _3: u18 = 0,
@@ -6965,7 +7192,7 @@ pub const TFD = switch (native_arch) {
 
         pub const TIMER = TFD_TIMER;
     },
-    else => packed struct(u32) {
+    else => bitpack struct(u32) {
         _0: u11 = 0,
         NONBLOCK: bool = false,
         _12: u7 = 0,
@@ -6984,7 +7211,25 @@ const k_sigaction_funcs = struct {
 /// Kernel sigaction struct, as expected by the `rt_sigaction` syscall.  Includes `restorer` on
 /// targets where userspace is responsible for hooking up `rt_sigreturn`.
 pub const k_sigaction = switch (native_arch) {
-    .mips, .mipsel, .mips64, .mips64el => extern struct {
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => extern struct {
         flags: c_uint,
         handler: k_sigaction_funcs.handler,
         mask: sigset_t,
@@ -7028,7 +7273,25 @@ pub const Sigaction = struct {
     },
     mask: sigset_t,
     flags: switch (native_arch) {
-        .mips, .mipsel, .mips64, .mips64el => c_uint,
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => c_uint,
         .alpha => c_int,
         else => c_ulong,
     },
@@ -7148,7 +7411,7 @@ pub const sockaddr = extern struct {
         /// The total size of this structure should be exactly the same as that of struct sockaddr.
         zero: [3]u8 = @splat(0),
         comptime {
-            std.debug.assert(@sizeOf(vm) == @sizeOf(sockaddr));
+            assert(@sizeOf(vm) == @sizeOf(sockaddr));
         }
     };
 };
@@ -7266,7 +7529,7 @@ pub const cap_t = extern struct {
 
 pub const cap_user_header_t = extern struct {
     version: u32,
-    pid: usize,
+    pid: pid_t,
 };
 
 pub const cap_user_data_t = extern struct {
@@ -7328,8 +7591,22 @@ pub const MINSIGSTKSZ = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .microblaze,
     .microblazeel,
     .or1k,
@@ -7353,7 +7630,7 @@ pub const MINSIGSTKSZ = switch (native_arch) {
     .sparc64,
     => 4096,
     .aarch64,
-    .aarch64_be,
+    .aarch64be,
     => 5120,
     .powerpc64,
     .powerpc64le,
@@ -7370,8 +7647,22 @@ pub const SIGSTKSZ = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .microblaze,
     .microblazeel,
     .or1k,
@@ -7390,7 +7681,7 @@ pub const SIGSTKSZ = switch (native_arch) {
     .xtensaeb,
     => 8192,
     .aarch64,
-    .aarch64_be,
+    .aarch64be,
     .loongarch32,
     .loongarch64,
     .sparc,
@@ -7558,6 +7849,26 @@ pub const IORING_SETUP_REGISTERED_FD_ONLY = 1 << 15;
 /// Removes indirection through the SQ index array.
 pub const IORING_SETUP_NO_SQARRAY = 1 << 16;
 
+/// Use hybrid poll in iopoll process.
+pub const IORING_SETUP_HYBRID_IOPOLL = 1 << 17;
+
+/// Allow both 16b and 32b CQEs. If a 32b CQE is posted, it will have
+/// IORING_CQE_F_32 set in cqe->flags.
+pub const IORING_SETUP_CQE_MIXED = 1 << 18;
+
+/// Allow both 64b and 128b SQEs. If a 128b SQE is posted, it will use a 128b opcode.
+pub const IORING_SETUP_SQE_MIXED = 1 << 19;
+
+/// When set, io_uring ignores SQ head and tail and fetches SQEs to submit
+/// starting from index 0 instead from the index stored in the head pointer.
+/// IOW, the user should place all SQE at the beginning of the SQ memory
+/// before issuing a submission syscall.
+///
+/// It requires IORING_SETUP_NO_SQARRAY and is incompatible with
+/// IORING_SETUP_SQPOLL. The user must also never change the SQ head and tail
+/// values and keep it set to 0. Any other value is undefined behaviour.
+pub const IORING_SETUP_SQ_REWIND = 1 << 20;
+
 /// IO submission data structure (Submission Queue Entry)
 pub const io_uring_sqe = @import("linux/io_uring_sqe.zig").io_uring_sqe;
 
@@ -7685,6 +7996,8 @@ pub const IORING_TIMEOUT_BOOTTIME = 1 << 2; // Available since Linux 5.15
 pub const IORING_TIMEOUT_REALTIME = 1 << 3; // Available since Linux 5.15
 pub const IORING_LINK_TIMEOUT_UPDATE = 1 << 4; // Available since Linux 5.15
 pub const IORING_TIMEOUT_ETIME_SUCCESS = 1 << 5; // Available since Linux 5.16
+pub const IORING_TIMEOUT_MULTISHOT = 1 << 6; // Available since Linux 6.4
+pub const IORING_TIMEOUT_IMMEDIATE_ARG = 1 << 7; // Available since Linux 7.1
 pub const IORING_TIMEOUT_CLOCK_MASK = IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_REALTIME;
 pub const IORING_TIMEOUT_UPDATE_MASK = IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE;
 
@@ -7712,6 +8025,10 @@ pub const IORING_ASYNC_CANCEL_FD = 1 << 1;
 pub const IORING_ASYNC_CANCEL_ANY = 1 << 2;
 /// 'fd' passed in is a fixed descriptor. Available since Linux 6.0
 pub const IORING_ASYNC_CANCEL_FD_FIXED = 1 << 3;
+/// Match on user_data, default for no other key.
+pub const IORING_ASYNC_CANCEL_USERDATA = 1 << 4;
+/// Match request based on opcode.
+pub const IORING_ASYNC_CANCEL_OP = 1 << 5;
 
 // send/sendmsg and recv/recvmsg flags (sqe->ioprio)
 
@@ -7729,11 +8046,16 @@ pub const IORING_SEND_ZC_REPORT_USAGE = 1 << 3;
 /// The buffers be contigious from the starting buffer ID.
 /// Used with IOSQE_BUFFER_SELECT.
 pub const IORING_RECVSEND_BUNDLE = 1 << 4;
+/// If set, SEND[_ZC] will take a pointer to a io_vec to allow vectorized send operations.
+pub const IORING_SEND_VECTORIZED = 1 << 5;
+
 /// CQE.RES FOR IORING_CQE_F_NOTIF if IORING_SEND_ZC_REPORT_USAGE was requested
 pub const IORING_NOTIF_USAGE_ZC_COPIED = 1 << 31;
 
 /// accept flags stored in sqe->iopri
 pub const IORING_ACCEPT_MULTISHOT = 1 << 0;
+pub const IORING_ACCEPT_DONTWAIT = 1 << 1;
+pub const IORING_ACCEPT_POLL_FIRST = 1 << 2;
 
 /// IORING_OP_MSG_RING command types, stored in sqe->addr
 pub const IORING_MSG_RING_COMMAND = enum(u8) {
@@ -7751,6 +8073,18 @@ pub const IORING_MSG_RING_CQE_SKIP = 1 << 0;
 
 /// Pass through the flags from sqe->file_index (splice_fd_in in the zig struct) to cqe->flags */
 pub const IORING_MSG_RING_FLAGS_PASS = 1 << 1;
+
+// IORING_OP_FIXED_FD_INSTALL flags (rw_flags in the Zig struct)
+
+/// Don't mark the fd as O_CLOEXEC.
+pub const IORING_FIXED_FD_NO_CLOEXEC = 1 << 0;
+
+// IORING_OP_NOP flags (rw_flags in the Zig struct)
+
+/// Inject result from sqe->len into cqe->res on completion.
+pub const IORING_NOP_INJECT_RESULT = 1 << 0;
+
+pub const IORING_NOP_CQE32 = 1 << 5;
 
 // IO completion data structure (Completion Queue Entry)
 pub const io_uring_cqe = extern struct {
@@ -7803,6 +8137,9 @@ pub const IORING_CQE_BUFFER_SHIFT = 16;
 pub const IORING_OFF_SQ_RING = 0;
 pub const IORING_OFF_CQ_RING = 0x8000000;
 pub const IORING_OFF_SQES = 0x10000000;
+pub const IORING_OFF_PBUF_RING = 0x80000000;
+pub const IORING_OFF_PBUF_SHIFT = 16;
+pub const IORING_OFF_MMAP_MASK = 0xf8000000;
 
 /// Filled with the offset for mmap(2)
 pub const io_sqring_offsets = extern struct {
@@ -7863,6 +8200,11 @@ pub const IORING_ENTER_SQ_WAKEUP = 1 << 1;
 pub const IORING_ENTER_SQ_WAIT = 1 << 2;
 pub const IORING_ENTER_EXT_ARG = 1 << 3;
 pub const IORING_ENTER_REGISTERED_RING = 1 << 4;
+pub const IORING_ENTER_NO_IOWAIT = 1 << 7;
+
+pub const IORING_INT_FLAG_NO_IOWAIT = IORING_ENTER_NO_IOWAIT;
+
+pub const IORING_INT_FLAGS_MASK = IORING_ENTER_NO_IOWAIT;
 
 pub const io_uring_params = extern struct {
     sq_entries: u32,
@@ -7892,6 +8234,7 @@ pub const IORING_FEAT_NATIVE_WORKERS = 1 << 9;
 pub const IORING_FEAT_RSRC_TAGS = 1 << 10;
 pub const IORING_FEAT_CQE_SKIP = 1 << 11;
 pub const IORING_FEAT_LINKED_FILE = 1 << 12;
+pub const IORING_FEAT_NO_IOWAIT = 1 << 17;
 
 // io_uring_register opcodes and arguments
 pub const IORING_REGISTER = enum(u32) {
@@ -8121,7 +8464,7 @@ pub const io_uring_buf_reg = extern struct {
     flags: Flags,
     resv: [3]u64,
 
-    pub const Flags = packed struct(u16) {
+    pub const Flags = bitpack struct(u16) {
         _0: u1 = 0,
         /// Incremental buffer consumption.
         inc: bool,
@@ -8170,7 +8513,7 @@ pub const utsname = extern struct {
 };
 pub const HOST_NAME_MAX = 64;
 
-pub const STATX = packed struct(u32) {
+pub const STATX = bitpack struct(u32) {
     /// Want `mode & S.IFMT`.
     TYPE: bool = false,
     /// Want `mode & ~S.IFMT`.
@@ -8219,8 +8562,8 @@ pub const STATX = packed struct(u32) {
 /// Flags marked [I] correspond to the `FS_IOC_SETFLAGS` values semantically.
 /// See [FS_IOC_SETFLAGS(2const)](https://man7.org/linux/man-pages/man2/FS_IOC_GETFLAGS.2const.html)
 /// for more.
-pub const STATX_ATTR = packed struct(u64) {
-    __pad1: u3 = 0,
+pub const STATX_ATTR = bitpack struct(u64) {
+    __pad1: u2 = 0,
     /// [I] File is compressed by the fs.
     COMPRESSED: bool = false,
     __pad2: u1 = 0,
@@ -8230,12 +8573,14 @@ pub const STATX_ATTR = packed struct(u64) {
     APPEND: bool = false,
     /// [I] File is not to be dumped.
     NODUMP: bool = false,
+    __pad3: u4 = 0,
     /// [I] File requires a key to decrypt in the filesystem.
     ENCRYPTED: bool = false,
     /// File names a directory that triggers an automount.
     AUTOMOUNT: bool = false,
     /// File names the root of a mount.
     MOUNT_ROOT: bool = false,
+    __pad4: u6 = 0,
     /// [I] File is protected by the `dm-verity` device.
     VERITY: bool = false,
     /// File is currently in the CPU direct access state.
@@ -8243,7 +8588,7 @@ pub const STATX_ATTR = packed struct(u64) {
     DAX: bool = false,
     /// File supports atomic write operations.
     WRITE_ATOMIC: bool = false,
-    __pad3: u50 = 0,
+    __pad5: u41 = 0,
 };
 
 pub const statx_timestamp = extern struct {
@@ -8335,7 +8680,7 @@ pub const addrinfo = extern struct {
     next: ?*addrinfo,
 };
 
-pub const AI = packed struct(u32) {
+pub const AI = bitpack struct(u32) {
     PASSIVE: bool = false,
     CANONNAME: bool = false,
     NUMERICHOST: bool = false,
@@ -8627,7 +8972,7 @@ pub const speed_t = if (is_ppc) enum(c_uint) {
 
 pub const tcflag_t = if (native_arch == .sparc) c_ulong else c_uint;
 
-pub const tc_iflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag_t) {
+pub const tc_iflag_t = if (is_ppc or native_arch == .alpha) bitpack struct(tcflag_t) {
     IGNBRK: bool = false,
     BRKINT: bool = false,
     IGNPAR: bool = false,
@@ -8644,7 +8989,7 @@ pub const tc_iflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag
     IMAXBEL: bool = false,
     IUTF8: bool = false,
     _15: u17 = 0,
-} else packed struct(tcflag_t) {
+} else bitpack struct(tcflag_t) {
     IGNBRK: bool = false,
     BRKINT: bool = false,
     IGNPAR: bool = false,
@@ -8704,7 +9049,7 @@ pub const FFDLY = enum(u1) {
     FF1 = 1,
 };
 
-pub const tc_oflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag_t) {
+pub const tc_oflag_t = if (is_ppc or native_arch == .alpha) bitpack struct(tcflag_t) {
     OPOST: bool = false,
     ONLCR: bool = false,
     OLCUC: bool = false,
@@ -8720,7 +9065,7 @@ pub const tc_oflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag
     BSDLY: BSDLY = .BS0,
     VTDLY: VTDLY = .VT0,
     _17: u15 = 0,
-} else if (is_sparc) packed struct(tcflag_t) {
+} else if (is_sparc) bitpack struct(tcflag_t) {
     OPOST: bool = false,
     OLCUC: bool = false,
     ONLCR: bool = false,
@@ -8738,7 +9083,7 @@ pub const tc_oflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag
     PAGEOUT: bool = false,
     WRAP: bool = false,
     _18: u14 = 0,
-} else packed struct(tcflag_t) {
+} else bitpack struct(tcflag_t) {
     OPOST: bool = false,
     OLCUC: bool = false,
     ONLCR: bool = false,
@@ -8763,7 +9108,7 @@ pub const CSIZE = enum(u2) {
     CS8 = 3,
 };
 
-pub const tc_cflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag_t) {
+pub const tc_cflag_t = if (is_ppc or native_arch == .alpha) bitpack struct(tcflag_t) {
     _0: u8 = 0,
     CSIZE: CSIZE = .CS5,
     CSTOPB: bool = false,
@@ -8776,7 +9121,7 @@ pub const tc_cflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag
     ADDRB: bool = false,
     CMSPAR: bool = false,
     CRTSCTS: bool = false,
-} else packed struct(tcflag_t) {
+} else bitpack struct(tcflag_t) {
     _0: u4 = 0,
     CSIZE: CSIZE = .CS5,
     CSTOPB: bool = false,
@@ -8791,7 +9136,7 @@ pub const tc_cflag_t = if (is_ppc or native_arch == .alpha) packed struct(tcflag
     CRTSCTS: bool = false,
 };
 
-pub const tc_lflag_t = if (is_mips) packed struct(tcflag_t) {
+pub const tc_lflag_t = if (is_mips) bitpack struct(tcflag_t) {
     ISIG: bool = false,
     ICANON: bool = false,
     XCASE: bool = false,
@@ -8810,7 +9155,7 @@ pub const tc_lflag_t = if (is_mips) packed struct(tcflag_t) {
     TOSTOP: bool = false,
     EXTPROC: bool = false,
     _17: u15 = 0,
-} else if (is_ppc or native_arch == .alpha) packed struct(tcflag_t) {
+} else if (is_ppc or native_arch == .alpha) bitpack struct(tcflag_t) {
     ECHOKE: bool = false,
     ECHOE: bool = false,
     ECHOK: bool = false,
@@ -8832,7 +9177,7 @@ pub const tc_lflag_t = if (is_mips) packed struct(tcflag_t) {
     PENDIN: bool = false,
     _30: u1 = 0,
     NOFLSH: bool = false,
-} else if (is_sparc) packed struct(tcflag_t) {
+} else if (is_sparc) bitpack struct(tcflag_t) {
     ISIG: bool = false,
     ICANON: bool = false,
     XCASE: bool = false,
@@ -8851,7 +9196,7 @@ pub const tc_lflag_t = if (is_mips) packed struct(tcflag_t) {
     IEXTEN: bool = false,
     EXTPROC: bool = false,
     _17: u15 = 0,
-} else packed struct(tcflag_t) {
+} else bitpack struct(tcflag_t) {
     ISIG: bool = false,
     ICANON: bool = false,
     XCASE: bool = false,
@@ -8949,7 +9294,12 @@ pub const V = if (is_mips) enum(u32) {
     EOL2 = 16,
 };
 
-pub const TCSA = std.posix.TCSA;
+pub const TCSA = enum(c_uint) {
+    NOW,
+    DRAIN,
+    FLUSH,
+    _,
+};
 
 pub const sgttyb = if (is_mips or is_ppc or is_sparc) extern struct {
     ispeed: c_char,
@@ -9287,7 +9637,7 @@ pub const SIOCPROTOPRIVATE = 0x89E0;
 
 pub const IFNAMESIZE = 16;
 
-pub const IFF = packed struct(u16) {
+pub const IFF = bitpack struct(u16) {
     UP: bool = false,
     BROADCAST: bool = false,
     DEBUG: bool = false,
@@ -9402,7 +9752,7 @@ pub const tpacket_bd_ts = extern struct {
 };
 
 pub const TP_STATUS = extern union {
-    rx: packed struct(u32) {
+    rx: bitpack struct(u32) {
         USER: bool,
         COPY: bool,
         LOSING: bool,
@@ -9417,7 +9767,7 @@ pub const TP_STATUS = extern union {
         TS_SYS_HARDWARE: bool,
         TS_RAW_HARDWARE: bool,
     },
-    tx: packed struct(u32) {
+    tx: bitpack struct(u32) {
         SEND_REQUEST: bool,
         SENDING: bool,
         WRONG_FORMAT: bool,
@@ -9477,7 +9827,7 @@ pub const tpacket_stats_v3 = extern struct {
 };
 
 // doc comments copied from musl
-pub const rlimit_resource = if (native_arch.isMIPS()) enum(c_int) {
+pub const rlimit_resource = if (native_arch.isMips()) enum(c_int) {
     /// Per-process CPU limit, in seconds.
     CPU = 0,
 
@@ -9535,7 +9885,7 @@ pub const rlimit_resource = if (native_arch.isMIPS()) enum(c_int) {
     RTTIME = 15,
 
     _,
-} else if (native_arch.isSPARC()) enum(c_int) {
+} else if (native_arch.isSparc()) enum(c_int) {
     /// Per-process CPU limit, in seconds.
     CPU = 0,
 
@@ -9786,10 +10136,7 @@ pub const UTIME = struct {
 };
 
 // https://github.com/ziglang/zig/issues/4726#issuecomment-2190337877
-const use_kernel_timespec = native_arch == .hexagon or native_arch == .riscv32 or switch (native_abi) {
-    .gnux32, .muslx32, .x32 => true,
-    else => false,
-};
+const use_kernel_timespec = native_arch == .hexagon or native_arch == .riscv32 or native_abi.isX32();
 pub const timespec = if (use_kernel_timespec) kernel_timespec else extern struct {
     sec: isize,
     nsec: isize,
@@ -10590,7 +10937,7 @@ pub const perf_event_attr = extern struct {
     sample_type: u64 = 0,
     read_format: u64 = 0,
 
-    flags: packed struct(u64) {
+    flags: bitpack struct(u64) {
         /// off by default
         disabled: bool = false,
         /// children inherit it
@@ -10721,7 +11068,7 @@ pub const perf_event_attr = extern struct {
     __reserved_2: u16 = 0,
 
     aux_sample_size: u32 = 0,
-    aux_action: packed struct(u32) {
+    aux_action: bitpack struct(u32) {
         /// start AUX area tracing paused
         start_paused: bool = false,
         /// on overflow, pause AUX area tracing
@@ -10743,17 +11090,17 @@ pub const perf_event_header = extern struct {
     /// Event type: sample/mmap/fork/etc.
     type: PERF.RECORD,
     /// Additional informations on the event: kernel/user/hypervisor/etc.
-    misc: packed struct(u16) {
+    misc: bitpack struct(u16) {
         cpu_mode: PERF.RECORD.MISC.CPU_MODE,
         _: u9,
         PROC_MAP_PARSE_TIMEOUT: bool,
-        bit13: packed union {
+        bit13: bitpack union {
             MMAP_DATA: bool,
             COMM_EXEC: bool,
             FORK_EXEC: bool,
             SWITCH_OUT: bool,
         },
-        bit14: packed union {
+        bit14: bitpack union {
             EXACT_IP: bool,
             SWITCH_OUT_PREEMPT: bool,
             MMAP_BUILD_ID: bool,
@@ -10779,7 +11126,7 @@ pub const perf_event_mmap_page = extern struct {
     time_enabled: u64,
     /// Time the event was running
     time_running: u64,
-    capabilities: packed struct(u64) {
+    capabilities: bitpack struct(u64) {
         /// If kernel version < 3.12
         /// this rapresents both user_rdpmc and user_time (user_rdpmc | user_time)
         /// otherwise deprecated.
@@ -11082,16 +11429,34 @@ pub const AUDIT = struct {
             .loongarch64 => .LOONGARCH64,
             .m68k => .M68K,
             .microblaze, .microblazeel => .MICROBLAZE,
-            .mips => .MIPS,
-            .mipsel => .MIPSEL,
-            .mips64 => switch (native_abi) {
-                .gnuabin32, .muslabin32, .abin32 => .MIPS64N32,
-                else => .MIPS64,
-            },
-            .mips64el => switch (native_abi) {
-                .gnuabin32, .muslabin32, .abin32 => .MIPSEL64N32,
-                else => .MIPSEL64,
-            },
+            .mips,
+            .mipsf32,
+            .mipsf64,
+            .mipsf64n8,
+            .mipsn8,
+            .mipsr6,
+            => .MIPS,
+            .mipsel,
+            .mipsf32el,
+            .mipsf64el,
+            .mipsf64n8el,
+            .mipsn8el,
+            .mipsr6el,
+            => .MIPS,
+            .mips64,
+            .mips64n8,
+            .mips64r6,
+            => if (native_abi.isN32())
+                .MIPS64N32
+            else
+                .MIPS64,
+            .mips64el,
+            .mips64n8el,
+            .mips64r6el,
+            => if (native_abi.isN32())
+                .MIPSEL64N32
+            else
+                .MIPSEL64,
             .or1k => .OPENRISC,
             .powerpc => .PPC,
             .powerpc64 => .PPC64,

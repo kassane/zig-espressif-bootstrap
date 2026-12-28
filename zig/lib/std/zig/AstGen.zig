@@ -5,7 +5,7 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const ArrayList = std.ArrayList;
 const StringIndexAdapter = std.hash_map.StringIndexAdapter;
 const StringIndexContext = std.hash_map.StringIndexContext;
@@ -21,7 +21,7 @@ tree: *const Ast,
 /// The set of nodes which, given the choice, must expose a result pointer to
 /// sub-expressions. See `AstRlAnnotate` for details.
 nodes_need_rl: *const AstRlAnnotate.RlNeededSet,
-instructions: std.MultiArrayList(Zir.Inst) = .{},
+instructions: std.MultiArrayList(Zir.Inst) = .empty,
 extra: ArrayList(u32) = .empty,
 string_bytes: ArrayList(u8) = .empty,
 /// Tracks the current byte offset within the source file.
@@ -506,7 +506,7 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
         .greater_or_equal,
         .less_than,
         .less_or_equal,
-        .array_cat,
+        .cat,
         .bool_and,
         .bool_or,
         .@"asm",
@@ -774,7 +774,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .greater_or_equal => return simpleBinOp(gz, scope, ri, node, .cmp_gte),
         .less_than        => return simpleBinOp(gz, scope, ri, node, .cmp_lt),
         .less_or_equal    => return simpleBinOp(gz, scope, ri, node, .cmp_lte),
-        .array_cat        => return simpleBinOp(gz, scope, ri, node, .array_cat),
+        .cat              => return simpleBinOp(gz, scope, ri, node, .cat),
 
         .error_union, .merge_error_sets => |tag| {
             const inst_tag: Zir.Inst.Tag = switch (tag) {
@@ -880,7 +880,10 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
                 const start = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, lhs_extra.start);
                 const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
                 const len = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, full.ast.end.unwrap().?);
-                const sentinel = if (full.ast.sentinel.unwrap()) |sentinel| try expr(gz, scope, .{ .rl = .none }, sentinel) else .none;
+                const sentinel = if (full.ast.sentinel.unwrap()) |sentinel| s: {
+                    const sentinel_ty = try gz.addUnNode(.slice_sentinel_ty, lhs, node);
+                    break :s try expr(gz, scope, .{ .rl = .{ .coerced_ty = sentinel_ty } }, sentinel);
+                } else .none;
                 try emitDbgStmt(gz, cursor);
                 const result = try gz.addPlNode(.slice_length, node, Zir.Inst.SliceLength{
                     .lhs = lhs,
@@ -1460,6 +1463,7 @@ fn arrayInitExpr(
                 mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(array_type.ast.elem_count)), "_"))
             {
                 const len_inst = try gz.addInt(array_init.ast.elements.len);
+                const saved_cursor = astgen.saveSourceCursor();
                 const elem_type = try typeExpr(gz, scope, array_type.ast.elem_type);
                 if (array_type.ast.sentinel == .none) {
                     const array_type_inst = try gz.addPlNode(.array_type, type_expr, Zir.Inst.Bin{
@@ -1468,6 +1472,7 @@ fn arrayInitExpr(
                     });
                     break :inst .{ array_type_inst, elem_type };
                 } else {
+                    astgen.restoreSourceCursor(saved_cursor);
                     const sentinel_node = array_type.ast.sentinel.unwrap().?;
                     const sentinel = try comptimeExpr(gz, scope, .{ .rl = .{ .ty = elem_type } }, sentinel_node, .array_sentinel);
                     const array_type_inst = try gz.addPlNode(
@@ -1729,6 +1734,7 @@ fn structInitExpr(
             mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(array_type.ast.elem_count)), "_");
         if (struct_init.ast.fields.len == 0) {
             if (is_inferred_array_len) {
+                const saved_cursor = astgen.saveSourceCursor();
                 const elem_type = try typeExpr(gz, scope, array_type.ast.elem_type);
                 const array_type_inst = if (array_type.ast.sentinel == .none) blk: {
                     break :blk try gz.addPlNode(.array_type, type_expr, Zir.Inst.Bin{
@@ -1736,6 +1742,7 @@ fn structInitExpr(
                         .rhs = elem_type,
                     });
                 } else blk: {
+                    astgen.restoreSourceCursor(saved_cursor);
                     const sentinel_node = array_type.ast.sentinel.unwrap().?;
                     const sentinel = try comptimeExpr(gz, scope, .{ .rl = .{ .ty = elem_type } }, sentinel_node, .array_sentinel);
                     break :blk try gz.addPlNode(
@@ -1795,13 +1802,13 @@ fn structInitExpr(
             while (it.next()) |entry| {
                 const record = entry.value_ptr.*;
                 if (record.items.len > 1) {
-                    var error_notes = std.array_list.Managed(u32).init(astgen.arena);
+                    var error_notes: std.ArrayList(u32) = .empty;
 
                     for (record.items[1..]) |duplicate| {
-                        try error_notes.append(try astgen.errNoteTok(duplicate, "duplicate name here", .{}));
+                        try error_notes.append(astgen.arena, try astgen.errNoteTok(duplicate, "duplicate name here", .{}));
                     }
 
-                    try error_notes.append(try astgen.errNoteNode(node, "struct declared here", .{}));
+                    try error_notes.append(astgen.arena, try astgen.errNoteNode(node, "struct declared here", .{}));
 
                     try astgen.appendErrorTokNotes(
                         record.items[0],
@@ -2234,7 +2241,7 @@ fn breakExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) Inn
                 if (!gen_zir.is_comptime)
                     _ = try parent_gz.addRestoreErrRetIndex(.{ .block = gen_zir.break_target }, .always, node);
 
-                _ = try parent_gz.addBreak(break_tag, gen_zir.break_target, .void_value);
+                _ = try parent_gz.addBreakWithSrcNode(break_tag, gen_zir.break_target, .void_value, node);
                 return .unreachable_value;
             }
         },
@@ -2699,7 +2706,7 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
             .alloc_inferred_comptime,
             .alloc_inferred_comptime_mut,
             .make_ptr_const,
-            .array_cat,
+            .cat,
             .array_type,
             .array_type_sentinel,
             .elem_type,
@@ -2888,6 +2895,7 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
             .validate_array_init_ref_ty,
             .array_init_elem_type,
             .array_init_elem_ptr,
+            .freeze,
             => break :b false,
 
             .extended => switch (gz.astgen.instructions.items(.data)[@backingInt(inst)].extended.opcode) {
@@ -3135,6 +3143,11 @@ fn varDecl(
         return astgen.failTok(tree.nodeMainToken(section_node), "cannot set section of local variable '{s}'", .{ident_name_raw});
     }
 
+    const type_inst: Zir.Inst.Ref = if (var_decl.ast.type_node.unwrap()) |type_node|
+        try typeExpr(gz, scope, type_node)
+    else
+        .none;
+
     const align_inst: Zir.Inst.Ref = if (var_decl.ast.align_node.unwrap()) |align_node|
         try comptimeExpr(gz, scope, coerced_align_ri, align_node, .@"align")
     else
@@ -3155,8 +3168,8 @@ fn varDecl(
             if (align_inst == .none and
                 !astgen.nodes_need_rl.contains(node))
             {
-                const result_info: ResultInfo = if (var_decl.ast.type_node.unwrap()) |type_node| .{
-                    .rl = .{ .ty = try typeExpr(gz, scope, type_node) },
+                const result_info: ResultInfo = if (type_inst != .none) .{
+                    .rl = .{ .ty = type_inst },
                     .ctx = .const_init,
                 } else .{ .rl = .none, .ctx = .const_init };
                 const init_inst: Zir.Inst.Ref = try nameStratExpr(gz, scope, result_info, init_node, .dbg_var) orelse
@@ -3185,8 +3198,7 @@ fn varDecl(
             const is_comptime = gz.is_comptime or
                 tree.nodeTag(init_node) == .@"comptime";
 
-            const init_rl: ResultInfo.Loc = if (var_decl.ast.type_node.unwrap()) |type_node| init_rl: {
-                const type_inst = try typeExpr(gz, scope, type_node);
+            const init_rl: ResultInfo.Loc = if (type_inst != .none) init_rl: {
                 if (align_inst == .none) {
                     break :init_rl .{ .ptr = .{ .inst = try gz.addUnNode(.alloc, type_inst, node) } };
                 } else {
@@ -3254,8 +3266,7 @@ fn varDecl(
             if (var_decl.comptime_token != null and gz.is_comptime)
                 return astgen.failTok(var_decl.comptime_token.?, "'comptime var' is redundant in comptime scope", .{});
             const is_comptime = var_decl.comptime_token != null or gz.is_comptime;
-            const alloc: Zir.Inst.Ref, const resolve_inferred: bool, const result_info: ResultInfo = if (var_decl.ast.type_node.unwrap()) |type_node| a: {
-                const type_inst = try typeExpr(gz, scope, type_node);
+            const alloc: Zir.Inst.Ref, const resolve_inferred: bool, const result_info: ResultInfo = if (type_inst != .none) a: {
                 const alloc = alloc: {
                     if (align_inst == .none) {
                         const tag: Zir.Inst.Tag = if (is_comptime)
@@ -3433,6 +3444,7 @@ fn assignDestructureMaybeDecls(
     const is_comptime = full.comptime_token != null or gz.is_comptime;
     const value_is_comptime = tree.nodeTag(full.ast.value_expr) == .@"comptime";
 
+    const saved_cursor = astgen.saveSourceCursor();
     // When declaring consts via a destructure, we always use a result pointer.
     // This avoids the need to create tuple types, and is also likely easier to
     // optimize, since it's a bit tricky for the optimizer to "split up" the
@@ -3482,14 +3494,18 @@ fn assignDestructureMaybeDecls(
                 // We also mark `const`s as comptime if the RHS is definitely comptime-known.
                 const this_variable_comptime = is_comptime or (is_const and value_is_comptime);
 
+                const type_inst = if (full_var_decl.ast.type_node.unwrap()) |type_node|
+                    try typeExpr(gz, scope, type_node)
+                else
+                    .none;
+
                 const align_inst: Zir.Inst.Ref = if (full_var_decl.ast.align_node.unwrap()) |align_node|
                     try comptimeExpr(gz, scope, coerced_align_ri, align_node, .@"align")
                 else
                     .none;
 
-                if (full_var_decl.ast.type_node.unwrap()) |type_node| {
+                if (type_inst != .none) {
                     // Typed alloc
-                    const type_inst = try typeExpr(gz, scope, type_node);
                     const ptr = if (align_inst == .none) ptr: {
                         const tag: Zir.Inst.Tag = if (this_variable_comptime)
                             .alloc_comptime_mut
@@ -3497,9 +3513,9 @@ fn assignDestructureMaybeDecls(
                             .alloc
                         else
                             .alloc_mut;
-                        break :ptr try gz.addUnNode(tag, type_inst, node);
+                        break :ptr try gz.addUnNode(tag, type_inst, variable_node);
                     } else try gz.addAllocExtended(.{
-                        .node = node,
+                        .node = variable_node,
                         .type_inst = type_inst,
                         .align_inst = align_inst,
                         .is_const = is_const,
@@ -3514,9 +3530,9 @@ fn assignDestructureMaybeDecls(
                         } else tag: {
                             break :tag if (this_variable_comptime) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
                         };
-                        break :ptr try gz.addNode(tag, node);
+                        break :ptr try gz.addNode(tag, variable_node);
                     } else try gz.addAllocExtended(.{
-                        .node = node,
+                        .node = variable_node,
                         .type_inst = .none,
                         .align_inst = align_inst,
                         .is_const = is_const,
@@ -3556,6 +3572,7 @@ fn assignDestructureMaybeDecls(
     if (any_lvalue_expr) {
         // At least one variable was an lvalue expr. Iterate again in order to
         // evaluate the lvalues from within the possible block_comptime.
+        astgen.restoreSourceCursor(saved_cursor);
         for (rl_components, full.ast.variables) |*variable_rl, variable_node| {
             if (variable_rl.* != .typed_ptr) continue;
             switch (tree.nodeTag(variable_node)) {
@@ -3889,7 +3906,9 @@ fn arrayTypeSentinel(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.
         return astgen.failNode(len_node, "unable to infer array size", .{});
     }
     const len = try reachableExprComptime(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, len_node, node, .array_length);
+    const saved_cursor = astgen.saveSourceCursor();
     const elem_type = try typeExpr(gz, scope, extra.elem_type);
+    astgen.restoreSourceCursor(saved_cursor);
     const sentinel = try reachableExprComptime(gz, scope, .{ .rl = .{ .coerced_ty = elem_type } }, extra.sentinel, node, .array_sentinel);
 
     const result = try gz.addPlNode(.array_type_sentinel, node, Zir.Inst.ArrayTypeSentinel{
@@ -4061,43 +4080,41 @@ fn fnDecl(
         // We include a function *type*, not a value.
         const type_inst = try fnProtoExprInner(&type_gz, &type_gz.base, .{ .rl = .none }, decl_node, fn_proto, true);
         _ = try type_gz.addBreakWithSrcNode(.break_inline, decl_inst, type_inst, decl_node);
+        astgen.restoreSourceCursor(saved_cursor);
     }
 
     var align_gz = type_gz.makeSubBlock(scope);
     defer align_gz.unstack();
 
     if (fn_proto.ast.align_expr.unwrap()) |align_expr| {
-        astgen.restoreSourceCursor(saved_cursor);
         const inst = try expr(&align_gz, &align_gz.base, coerced_align_ri, align_expr);
         _ = try align_gz.addBreakWithSrcNode(.break_inline, decl_inst, inst, decl_node);
     }
 
-    var linksection_gz = align_gz.makeSubBlock(scope);
-    defer linksection_gz.unstack();
-
-    if (fn_proto.ast.section_expr.unwrap()) |section_expr| {
-        astgen.restoreSourceCursor(saved_cursor);
-        const inst = try expr(&linksection_gz, &linksection_gz.base, coerced_linksection_ri, section_expr);
-        _ = try linksection_gz.addBreakWithSrcNode(.break_inline, decl_inst, inst, decl_node);
-    }
-
-    var addrspace_gz = linksection_gz.makeSubBlock(scope);
+    var addrspace_gz = align_gz.makeSubBlock(scope);
     defer addrspace_gz.unstack();
 
     if (fn_proto.ast.addrspace_expr.unwrap()) |addrspace_expr| {
-        astgen.restoreSourceCursor(saved_cursor);
         const addrspace_ty = try addrspace_gz.addStdLangValue(addrspace_expr, .address_space);
         const inst = try expr(&addrspace_gz, &addrspace_gz.base, .{ .rl = .{ .coerced_ty = addrspace_ty } }, addrspace_expr);
         _ = try addrspace_gz.addBreakWithSrcNode(.break_inline, decl_inst, inst, decl_node);
     }
 
-    var value_gz = addrspace_gz.makeSubBlock(scope);
+    var linksection_gz = addrspace_gz.makeSubBlock(scope);
+    defer linksection_gz.unstack();
+
+    if (fn_proto.ast.section_expr.unwrap()) |section_expr| {
+        const inst = try expr(&linksection_gz, &linksection_gz.base, coerced_linksection_ri, section_expr);
+        _ = try linksection_gz.addBreakWithSrcNode(.break_inline, decl_inst, inst, decl_node);
+    }
+
+    var value_gz = linksection_gz.makeSubBlock(scope);
     defer value_gz.unstack();
 
     if (!is_extern) {
         // We include a function *value*, not a type.
         astgen.restoreSourceCursor(saved_cursor);
-        try astgen.fnDeclInner(&value_gz, &value_gz.base, saved_cursor, decl_inst, decl_node, body_node.unwrap().?, fn_proto);
+        try astgen.fnDeclInner(&value_gz, &value_gz.base, decl_inst, decl_node, body_node.unwrap().?, fn_proto);
     }
 
     // *Now* we can incorporate the full source code into the hasher.
@@ -4119,8 +4136,8 @@ fn fnDecl(
 
         .type_gz = &type_gz,
         .align_gz = &align_gz,
-        .linksection_gz = &linksection_gz,
         .addrspace_gz = &addrspace_gz,
+        .linksection_gz = &linksection_gz,
         .value_gz = &value_gz,
     });
 }
@@ -4129,7 +4146,6 @@ fn fnDeclInner(
     astgen: *AstGen,
     decl_gz: *GenZir,
     scope: *Scope,
-    saved_cursor: SourceCursor,
     decl_inst: Zir.Inst.Index,
     decl_node: Ast.Node.Index,
     body_node: Ast.Node.Index,
@@ -4266,27 +4282,6 @@ fn fnDeclInner(
     // instructions inside the expression blocks for cc and ret_ty to use the function
     // instruction as the body to break from.
 
-    var ret_gz = decl_gz.makeSubBlock(params_scope);
-    defer ret_gz.unstack();
-    any_param_used = false; // we will check this later
-    const ret_ref: Zir.Inst.Ref = inst: {
-        // Parameters are in scope for the return type, so we use `params_scope` here.
-        // The calling convention will not have parameters in scope, so we'll just use `scope`.
-        // See #22263 for a proposal to solve the inconsistency here.
-        const inst = try fullBodyExpr(&ret_gz, params_scope, coerced_type_ri, fn_proto.ast.return_type.unwrap().?, .normal);
-        if (ret_gz.instructionsSlice().len == 0) {
-            // In this case we will send a len=0 body which can be encoded more efficiently.
-            break :inst inst;
-        }
-        _ = try ret_gz.addBreak(.break_inline, @fromBackingInt(@intCast(0)), inst);
-        break :inst inst;
-    };
-    const ret_body_param_refs = try astgen.fetchRemoveRefEntries(param_insts.items);
-    const ret_ty_is_generic = any_param_used;
-
-    // We're jumping back in source, so restore the cursor.
-    astgen.restoreSourceCursor(saved_cursor);
-
     var cc_gz = decl_gz.makeSubBlock(scope);
     defer cc_gz.unstack();
     const cc_ref: Zir.Inst.Ref = blk: {
@@ -4311,6 +4306,24 @@ fn fnDeclInner(
             break :blk .none;
         }
     };
+
+    var ret_gz = decl_gz.makeSubBlock(params_scope);
+    defer ret_gz.unstack();
+    any_param_used = false; // we will check this later
+    const ret_ref: Zir.Inst.Ref = inst: {
+        // Parameters are in scope for the return type, so we use `params_scope` here.
+        // The calling convention will not have parameters in scope, so we'll just use `scope`.
+        // See #22263 for a proposal to solve the inconsistency here.
+        const inst = try fullBodyExpr(&ret_gz, params_scope, coerced_type_ri, fn_proto.ast.return_type.unwrap().?, .normal);
+        if (ret_gz.instructionsSlice().len == 0) {
+            // In this case we will send a len=0 body which can be encoded more efficiently.
+            break :inst inst;
+        }
+        _ = try ret_gz.addBreak(.break_inline, @fromBackingInt(@intCast(0)), inst);
+        break :inst inst;
+    };
+    const ret_body_param_refs = try astgen.fetchRemoveRefEntries(param_insts.items);
+    const ret_ty_is_generic = any_param_used;
 
     var body_gz: GenZir = .{
         .is_comptime = false,
@@ -4490,14 +4503,6 @@ fn globalVarDecl(
         _ = try align_gz.addBreakWithSrcNode(.break_inline, decl_inst, align_inst, node);
     }
 
-    var linksection_gz = type_gz.makeSubBlock(scope);
-    defer linksection_gz.unstack();
-
-    if (var_decl.ast.section_node.unwrap()) |section_node| {
-        const linksection_inst = try expr(&linksection_gz, &linksection_gz.base, coerced_linksection_ri, section_node);
-        _ = try linksection_gz.addBreakWithSrcNode(.break_inline, decl_inst, linksection_inst, node);
-    }
-
     var addrspace_gz = type_gz.makeSubBlock(scope);
     defer addrspace_gz.unstack();
 
@@ -4505,6 +4510,14 @@ fn globalVarDecl(
         const addrspace_ty = try addrspace_gz.addStdLangValue(addrspace_node, .address_space);
         const addrspace_inst = try expr(&addrspace_gz, &addrspace_gz.base, .{ .rl = .{ .coerced_ty = addrspace_ty } }, addrspace_node);
         _ = try addrspace_gz.addBreakWithSrcNode(.break_inline, decl_inst, addrspace_inst, node);
+    }
+
+    var linksection_gz = type_gz.makeSubBlock(scope);
+    defer linksection_gz.unstack();
+
+    if (var_decl.ast.section_node.unwrap()) |section_node| {
+        const linksection_inst = try expr(&linksection_gz, &linksection_gz.base, coerced_linksection_ri, section_node);
+        _ = try linksection_gz.addBreakWithSrcNode(.break_inline, decl_inst, linksection_inst, node);
     }
 
     var init_gz = type_gz.makeSubBlock(scope);
@@ -4536,8 +4549,8 @@ fn globalVarDecl(
 
         .type_gz = &type_gz,
         .align_gz = &align_gz,
-        .linksection_gz = &linksection_gz,
         .addrspace_gz = &addrspace_gz,
+        .linksection_gz = &linksection_gz,
         .value_gz = &init_gz,
     });
 }
@@ -4599,8 +4612,8 @@ fn comptimeDecl(
         .linkage = .normal,
         .type_gz = &dummy_gz,
         .align_gz = &dummy_gz,
-        .linksection_gz = &dummy_gz,
         .addrspace_gz = &dummy_gz,
+        .linksection_gz = &dummy_gz,
         .value_gz = &comptime_gz,
     });
 }
@@ -4879,7 +4892,7 @@ fn structDeclInner(
         .node = node,
         .inst = decl_inst,
         .declaring_gz = gz,
-        .maybe_generic = astgen.within_fn,
+        .maybe_generic = astgen.within_fn or scope.isPotentiallyGeneric(),
     };
     defer namespace.deinit(gpa);
 
@@ -4920,9 +4933,11 @@ fn structDeclInner(
 
     // Before any field bodies comes the backing int type, if specified.
     const backing_int_type_body_len: ?u32 = if (maybe_backing_int_node.unwrap()) |backing_int_node| len: {
-        if (layout != .@"packed") return astgen.failNode(
+        block_scope.src_baseline = backing_int_node;
+        defer block_scope.src_baseline = node;
+        if (layout != .@"bitpack") return astgen.failNode(
             backing_int_node,
-            "non-packed struct does not support backing integer type",
+            "non-bitpack struct does not support backing integer type",
             .{},
         );
         astgen.src_hasher.update(astgen.tree.getNodeSource(backing_int_node));
@@ -4973,8 +4988,8 @@ fn structDeclInner(
         }
 
         if (member.ast.align_expr.unwrap()) |align_node| {
-            if (layout == .@"packed") {
-                return astgen.failNode(align_node, "unable to override alignment of packed struct fields", .{});
+            if (layout == .@"bitpack") {
+                return astgen.failNode(align_node, "unable to override alignment of bitpack struct fields", .{});
             }
             const align_ref = try expr(&block_scope, &namespace.base, coerced_align_ri, align_node);
             if (!block_scope.endsWithNoReturn()) {
@@ -5002,7 +5017,7 @@ fn structDeclInner(
 
         if (member.comptime_token) |comptime_token| {
             switch (layout) {
-                .@"packed", .@"extern" => return astgen.failTok(comptime_token, "{s} struct fields cannot be marked comptime", .{@tagName(layout)}),
+                .@"bitpack", .@"extern" => return astgen.failTok(comptime_token, "{s} struct fields cannot be marked comptime", .{@tagName(layout)}),
                 .auto => {},
             }
             if (member.ast.value_expr == .none) {
@@ -5056,7 +5071,7 @@ fn tupleDecl(
 
     switch (layout) {
         .auto => {},
-        .@"extern", .@"packed" => return astgen.failNode(node, "{s} tuples are not supported", .{@tagName(layout)}),
+        .@"extern", .@"bitpack" => return astgen.failNode(node, "{s} tuples are not supported", .{@tagName(layout)}),
     }
 
     if (backing_int_node.unwrap()) |arg| {
@@ -5157,7 +5172,7 @@ fn unionDeclInner(
         .@"extern" => if (opt_arg_node.unwrap()) |arg_node| {
             return astgen.failNode(arg_node, "{s} union does not support enum tag type", .{@tagName(layout)});
         } else false,
-        .@"packed" => false,
+        .@"bitpack" => false,
     };
 
     if (auto_enum_tok) |t| {
@@ -5179,7 +5194,7 @@ fn unionDeclInner(
         .node = node,
         .inst = decl_inst,
         .declaring_gz = gz,
-        .maybe_generic = astgen.within_fn,
+        .maybe_generic = astgen.within_fn or scope.isPotentiallyGeneric(),
     };
     defer namespace.deinit(gpa);
 
@@ -5215,6 +5230,8 @@ fn unionDeclInner(
 
     // Before any field bodies comes the tag/backing type, if specified.
     const arg_type_body_len: ?u32 = if (opt_arg_node.unwrap()) |arg_node| len: {
+        block_scope.src_baseline = arg_node;
+        defer block_scope.src_baseline = node;
         astgen.src_hasher.update(astgen.tree.getNodeSource(arg_node));
         const type_ref = try typeExpr(&block_scope, &namespace.base, arg_node);
         if (!block_scope.endsWithNoReturn()) {
@@ -5268,8 +5285,8 @@ fn unionDeclInner(
         }
 
         if (member.ast.align_expr.unwrap()) |align_node| {
-            if (layout == .@"packed") {
-                return astgen.failNode(align_node, "unable to override alignment of packed union fields", .{});
+            if (layout == .@"bitpack") {
+                return astgen.failNode(align_node, "unable to override alignment of bitpack union fields", .{});
             }
             const align_ref = try expr(&block_scope, &namespace.base, coerced_align_ri, align_node);
             if (!block_scope.endsWithNoReturn()) {
@@ -5327,7 +5344,7 @@ fn unionDeclInner(
                 break :l if (opt_arg_node == .none) .tagged_enum else .tagged_enum_explicit;
             },
             .@"extern" => .@"extern",
-            .@"packed" => if (opt_arg_node != .none) .packed_explicit else .@"packed",
+            .@"bitpack" => if (opt_arg_node != .none) .bitpack_explicit else .@"bitpack",
         },
         .arg_type_body_len = arg_type_body_len,
         .decls_len = scan_result.decls_len,
@@ -5366,7 +5383,8 @@ fn containerDecl(
     switch (tree.tokenTag(container_decl.ast.main_token)) {
         .keyword_struct => {
             const layout: std.lang.Type.ContainerLayout = if (container_decl.layout_token) |t| switch (tree.tokenTag(t)) {
-                .keyword_packed => .@"packed",
+                .keyword_bitpack => .@"bitpack",
+                .keyword_packed => .@"bitpack",
                 .keyword_extern => .@"extern",
                 else => unreachable,
             } else .auto;
@@ -5376,7 +5394,8 @@ fn containerDecl(
         },
         .keyword_union => {
             const layout: std.lang.Type.ContainerLayout = if (container_decl.layout_token) |t| switch (tree.tokenTag(t)) {
-                .keyword_packed => .@"packed",
+                .keyword_bitpack => .@"bitpack",
+                .keyword_packed => .@"bitpack",
                 .keyword_extern => .@"extern",
                 else => unreachable,
             } else .auto;
@@ -5386,7 +5405,7 @@ fn containerDecl(
         },
         .keyword_enum => {
             if (container_decl.layout_token) |t| {
-                return astgen.failTok(t, "enums do not support 'packed' or 'extern'; instead provide an explicit integer tag type", .{});
+                return astgen.failTok(t, "enums do not support 'bitpack' or 'extern'; instead provide an explicit integer tag type", .{});
             }
 
             astgen.advanceSourceCursorToNode(node);
@@ -5400,7 +5419,7 @@ fn containerDecl(
                 .node = node,
                 .inst = decl_inst,
                 .declaring_gz = gz,
-                .maybe_generic = astgen.within_fn,
+                .maybe_generic = astgen.within_fn or scope.isPotentiallyGeneric(),
             };
             defer namespace.deinit(gpa);
 
@@ -5435,6 +5454,8 @@ fn containerDecl(
 
             // Before any field bodies comes the tag type, if specified.
             const tag_type_body_len: ?u32 = if (container_decl.ast.arg.unwrap()) |tag_type_node| len: {
+                block_scope.src_baseline = tag_type_node;
+                defer block_scope.src_baseline = node;
                 astgen.src_hasher.update(astgen.tree.getNodeSource(tag_type_node));
                 const type_ref = try typeExpr(&block_scope, &namespace.base, tag_type_node);
                 if (!block_scope.endsWithNoReturn()) {
@@ -5560,7 +5581,7 @@ fn containerDecl(
                 .node = node,
                 .inst = decl_inst,
                 .declaring_gz = gz,
-                .maybe_generic = astgen.within_fn,
+                .maybe_generic = astgen.within_fn or scope.isPotentiallyGeneric(),
             };
             defer namespace.deinit(gpa);
 
@@ -5582,7 +5603,7 @@ fn containerDecl(
             var wip_decls: WipDecls = try .init(&scratch, scan_result.decls_len);
 
             if (container_decl.layout_token) |layout_token| {
-                return astgen.failTok(layout_token, "opaque types do not support 'packed' or 'extern'", .{});
+                return astgen.failTok(layout_token, "opaque types do not support 'bitpack' or 'extern'", .{});
             }
 
             for (container_decl.ast.members) |member_node| {
@@ -6199,6 +6220,11 @@ fn ifExpr(
         if (if_full.error_token) |_| {
             const cond_ri: ResultInfo = .{ .rl = if (payload_is_ref) .ref else .none, .ctx = .error_handling_expr };
             const err_union = try expr(&block_scope, &block_scope.base, cond_ri, if_full.ast.cond_expr);
+
+            if (if_full.payload_token == null) {
+                _ = try block_scope.addUnNode(.ensure_err_union_payload_void, err_union, node);
+            }
+
             const tag: Zir.Inst.Tag = if (payload_is_ref) .is_non_err_ptr else .is_non_err;
             break :c .{
                 .inst = err_union,
@@ -6261,7 +6287,6 @@ fn ifExpr(
                 try then_scope.addDbgVar(.dbg_var_val, ident_name, payload_inst);
                 break :s &payload_val_scope.base;
             } else {
-                _ = try then_scope.addUnNode(.ensure_err_union_payload_void, cond.inst, node);
                 break :s &then_scope.base;
             }
         } else if (if_full.payload_token) |payload_token| {
@@ -6461,6 +6486,11 @@ fn whileExpr(
         if (while_full.error_token) |_| {
             const cond_ri: ResultInfo = .{ .rl = if (payload_is_ref) .ref else .none };
             const err_union = try fullBodyExpr(&cond_scope, &cond_scope.base, cond_ri, while_full.ast.cond_expr, .normal);
+
+            if (while_full.payload_token == null) {
+                _ = try cond_scope.addUnNode(.ensure_err_union_payload_void, err_union, node);
+            }
+
             const tag: Zir.Inst.Tag = if (payload_is_ref) .is_non_err_ptr else .is_non_err;
             break :c .{
                 .inst = err_union,
@@ -6531,7 +6561,6 @@ fn whileExpr(
                 dbg_var_inst = payload_inst.toRef();
                 break :s &payload_val_scope.base;
             } else {
-                _ = try then_scope.addUnNode(.ensure_err_union_payload_void, cond.inst, node);
                 break :s &then_scope.base;
             }
         } else if (while_full.payload_token) |payload_token| {
@@ -6776,7 +6805,10 @@ fn forExpr(
                 return astgen.failTok(capture_token, "pointer modifier invalid on discard", .{});
             }
             // Skip over the comma, and on to the next capture (or the ending pipe character).
-            capture_token = ident_tok + 2;
+            capture_token = ident_tok + 1;
+            if (tree.tokenTag(capture_token) == .comma) {
+                capture_token += 1;
+            }
 
             try emitDbgNode(parent_gz, input);
             if (tree.nodeTag(input) == .for_range) {
@@ -6886,7 +6918,10 @@ fn forExpr(
             const ident_tok = capture_token + @intFromBool(capture_is_ref);
             const capture_name = tree.tokenSlice(ident_tok);
             // Skip over the comma, and on to the next capture (or the ending pipe character).
-            capture_token = ident_tok + 2;
+            capture_token = ident_tok + 1;
+            if (tree.tokenTag(capture_token) == .comma) {
+                capture_token += 1;
+            }
 
             if (mem.eql(u8, capture_name, "_")) continue;
 
@@ -7713,6 +7748,12 @@ fn switchExpr(
             const tag_name = try astgen.identAsString(tag_token);
             try astgen.detectLocalShadowing(payload_sub_scope, tag_name, tag_token, tag_slice, .@"switch tag capture");
 
+            if (case_node.toOptional() == else_case_node and case.inline_token == null) {
+                return astgen.failTokNotes(tag_token, "cannot capture tag of 'else' prong", .{}, &.{
+                    try astgen.errNoteTok(ident, "first capture in 'else' prong always captures 'switch' operand", .{}),
+                });
+            }
+
             assert(any_has_tag_capture);
             has_tag_capture = true;
 
@@ -7734,10 +7775,6 @@ fn switchExpr(
         };
 
         if (capture != .none) assert(any_has_payload_capture);
-        if (is_err_switch) {
-            assert(!any_payload_is_ref); // should have failed by now
-            assert(!any_has_tag_capture); // should have failed by now
-        }
 
         prong_body: {
             scratch_scope.instructions_top = parent_gz.instructions.items.len;
@@ -7843,6 +7880,10 @@ fn switchExpr(
                 scalar_case_index += 1;
             }
         }
+    }
+    if (is_err_switch) {
+        assert(!any_payload_is_ref); // should have failed by now
+        assert(!any_has_tag_capture); // should have failed by now
     }
     assert(scalar_case_index + multi_case_index + @intFromBool(has_else) == case_nodes.len);
     assert(multi_items_infos_start + multi_item_offset == bodies_start);
@@ -8122,6 +8163,22 @@ fn identifier(
     // if not @"" syntax, just use raw token slice
     if (ident_name_raw[0] != '@') {
         if (primitive_instrs.get(ident_name_raw)) |zir_const_ref| {
+            const maybe_c_type: ?std.Target.CType = switch (zir_const_ref) {
+                else => null,
+                .c_char_type => .char,
+                .c_short_type => .short,
+                .c_ushort_type => .ushort,
+                .c_int_type => .int,
+                .c_uint_type => .uint,
+                .c_long_type => .long,
+                .c_ulong_type => .ulong,
+                .c_longlong_type => .longlong,
+                .c_ulonglong_type => .ulonglong,
+                .c_longdouble_type => .longdouble,
+            };
+            if (maybe_c_type) |c_type| {
+                _ = try gz.addExtendedNodeSmall(.validate_c_type, ident, @backingInt(c_type));
+            }
             return rvalue(gz, ri, zir_const_ref, ident);
         }
 
@@ -8826,7 +8883,7 @@ fn ptrCast(
 
         var buf: [2]Ast.Node.Index = undefined;
         const args = tree.builtinCallParams(&buf, node).?;
-        std.debug.assert(args.len <= 2);
+        assert(args.len <= 2);
 
         if (args.len == 0) break; // 0 args
 
@@ -8853,7 +8910,7 @@ fn ptrCast(
 
             node = args[0];
         } else {
-            std.debug.assert(args.len == 2);
+            assert(args.len == 2);
             if (info.param_count != 2) break;
 
             switch (info.tag) {
@@ -9207,6 +9264,8 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
 
+        .compile_error => return compileError(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[0]),
+
         // zig fmt: off
         .This                    => return rvalue(gz, ri, try gz.addNodeExtended(.this,                    node), node),
         .return_address          => return rvalue(gz, ri, try gz.addNodeExtended(.ret_addr,                node), node),
@@ -9222,19 +9281,19 @@ fn builtinCall(
         .bit_size_of => return simpleUnOpType(gz, scope, ri, node, params[0], .bit_size_of),
         .align_of    => return simpleUnOpType(gz, scope, ri, node, params[0], .align_of),
 
-        .int_from_ptr          => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .int_from_ptr),
-        .compile_error         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } },   params[0], .compile_error),
-        .set_eval_branch_quota => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .u32_type } },              params[0], .set_eval_branch_quota),
-        .int_from_enum         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .int_from_enum),
-        .int_from_bool         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .int_from_bool),
-        .backing_int           => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .backing_int),
-        .embed_file            => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } },   params[0], .embed_file),
-        .error_name            => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .anyerror_type } },         params[0], .error_name),
-        .set_runtime_safety    => return simpleUnOp(gz, scope, ri, node, coerced_bool_ri,                                      params[0], .set_runtime_safety),
-        .abs                   => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .abs),
-        .tag_name              => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .tag_name),
-        .type_name             => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .type_name),
-        .Frame                 => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .frame_type),
+        .tag_name     => return unOpDebug(gz, scope, ri, node, .{ .rl = .none },                             params[0], .tag_name),
+        .error_name   => return unOpDebug(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .anyerror_type } }, params[0], .error_name),
+        .int_from_ptr => return unOpDebug(gz, scope, ri, node, .{ .rl = .none },                             params[0], .int_from_ptr),
+
+        .set_eval_branch_quota => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .u32_type } },            params[0], .set_eval_branch_quota),
+        .int_from_enum         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .int_from_enum),
+        .int_from_bool         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .int_from_bool),
+        .backing_int           => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .backing_int),
+        .embed_file            => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[0], .embed_file),
+        .set_runtime_safety    => return simpleUnOp(gz, scope, ri, node, coerced_bool_ri,                                    params[0], .set_runtime_safety),
+        .abs                   => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .abs),
+        .type_name             => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .type_name),
+        .Frame                 => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .frame_type),
 
         .sqrt  => return floatUnOp(gz, scope, ri, node, params[0], .sqrt),
         .sin   => return floatUnOp(gz, scope, ri, node, params[0], .sin),
@@ -9468,6 +9527,22 @@ fn builtinCall(
         .const_cast,
         .volatile_cast,
         => return ptrCast(gz, scope, ri, node),
+
+        .deprecated => {
+            _ = try gz.addExtendedNodeSmall(.deprecated, node, 0);
+            return expr(gz, scope, ri, params[0]);
+        },
+        .freeze => {
+            const result_loc: ResultInfo.Loc = if (try ri.rl.resultType(gz, node)) |dest_ty| .{
+                .ty = dest_ty,
+            } else .none;
+            const operand = try expr(gz, scope, .{ .rl = result_loc }, params[0]);
+            const result = try gz.addUnNode(.freeze, operand, node);
+            return switch (ri.rl) {
+                .ty => result, // rvalue would add instructions for a redundant coercion.
+                else => try rvalue(gz, ri, result, node),
+            };
+        },
 
         // zig fmt: off
         .has_decl  => return hasDeclOrField(gz, scope, ri, node, params[0], params[1], .has_decl),
@@ -9800,16 +9875,37 @@ fn simpleUnOp(
     operand_node: Ast.Node.Index,
     tag: Zir.Inst.Tag,
 ) InnerError!Zir.Inst.Ref {
-    const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
-    const operand = if (tag == .compile_error)
-        try comptimeExpr(gz, scope, operand_ri, operand_node, .compile_error_string)
-    else
-        try expr(gz, scope, operand_ri, operand_node);
-    switch (tag) {
-        .tag_name, .error_name, .int_from_ptr => try emitDbgStmt(gz, cursor),
-        else => {},
-    }
+    const operand = try expr(gz, scope, operand_ri, operand_node);
     const result = try gz.addUnNode(tag, operand, node);
+    return rvalue(gz, ri, result, node);
+}
+
+fn unOpDebug(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    operand_ri: ResultInfo,
+    operand_node: Ast.Node.Index,
+    tag: Zir.Inst.Tag,
+) InnerError!Zir.Inst.Ref {
+    const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
+    const operand = try expr(gz, scope, operand_ri, operand_node);
+    try emitDbgStmt(gz, cursor);
+    const result = try gz.addUnNode(tag, operand, node);
+    return rvalue(gz, ri, result, node);
+}
+
+fn compileError(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    operand_ri: ResultInfo,
+    operand_node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const operand = try comptimeExpr(gz, scope, operand_ri, operand_node, .compile_error_string);
+    const result = try gz.addUnNode(.compile_error, operand, node);
     return rvalue(gz, ri, result, node);
 }
 
@@ -9922,9 +10018,7 @@ fn bitBuiltin(
     operand_node: Ast.Node.Index,
     tag: Zir.Inst.Tag,
 ) InnerError!Zir.Inst.Ref {
-    const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
-    const result = try gz.addUnNode(tag, operand, node);
-    return rvalue(gz, ri, result, node);
+    return simpleUnOp(gz, scope, ri, node, .{ .rl = .none }, operand_node, tag);
 }
 
 fn divBuiltin(
@@ -10391,7 +10485,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .add,
             .add_wrap,
             .add_sat,
-            .array_cat,
+            .cat,
             .assign,
             .assign_destructure,
             .assign_bit_and,
@@ -11133,6 +11227,21 @@ const Scope = struct {
         };
     }
 
+    /// Whether a container declared in this scope may depend on a local value.
+    fn isPotentiallyGeneric(base: *Scope) bool {
+        var scope = base;
+        while (true) switch (scope.unwrap()) {
+            .local_val, .local_ptr => return true,
+            .gen_zir => |gz| scope = gz.parent,
+            .defer_normal, .defer_error => |defer_scope| scope = defer_scope.parent,
+            .namespace => |namespace| {
+                if (namespace.maybe_generic) return true;
+                scope = namespace.parent;
+            },
+            .top => return false,
+        };
+    }
+
     fn unwrap(base: *Scope) Unwrapped {
         return switch (base.tag) {
             inline else => |tag| @unionInit(
@@ -11527,8 +11636,8 @@ const GenZir = struct {
 
     /// Must be called with the following stack set up:
     ///  * gz (bottom)
-    ///  * ret_gz
     ///  * cc_gz
+    ///  * ret_gz
     ///  * body_gz (top)
     /// Unstacks all of those except for `gz`.
     fn addFunc(
@@ -11575,15 +11684,15 @@ const GenZir = struct {
                 stacked_gz = body_gz;
                 break :body body;
             } else &.{};
-            const cc_body: []const Zir.Inst.Index = if (args.cc_gz) |cc_gz| body: {
-                const cc_body = cc_gz.instructionsSliceUptoOpt(stacked_gz);
-                stacked_gz = cc_gz;
-                break :body cc_body;
-            } else &.{};
             const ret_body: []const Zir.Inst.Index = if (args.ret_gz) |ret_gz| body: {
                 const ret_body = ret_gz.instructionsSliceUptoOpt(stacked_gz);
                 stacked_gz = ret_gz;
                 break :body ret_body;
+            } else &.{};
+            const cc_body: []const Zir.Inst.Index = if (args.cc_gz) |cc_gz| body: {
+                const cc_body = cc_gz.instructionsSliceUptoOpt(stacked_gz);
+                stacked_gz = cc_gz;
+                break :body cc_body;
             } else &.{};
             break :bodies .{ body, cc_body, ret_body };
         };
@@ -11725,8 +11834,8 @@ const GenZir = struct {
 
         // Order is important when unstacking.
         if (args.body_gz) |body_gz| body_gz.unstack();
-        if (args.cc_gz) |cc_gz| cc_gz.unstack();
         if (args.ret_gz) |ret_gz| ret_gz.unstack();
+        if (args.cc_gz) |cc_gz| cc_gz.unstack();
 
         astgen.instructions.appendAssumeCapacity(.{
             .tag = tag,
@@ -13502,10 +13611,10 @@ fn setDeclaration(
         /// Must be stacked on `type_gz`.
         align_gz: *GenZir,
         /// Must be stacked on `align_gz`.
-        linksection_gz: *GenZir,
-        /// Must be stacked on `linksection_gz`.
         addrspace_gz: *GenZir,
-        /// Must be stacked on `addrspace_gz` and have nothing stacked on top of it.
+        /// Must be stacked on `addrspace_gz`.
+        linksection_gz: *GenZir,
+        /// Must be stacked on `linksection_gz` and have nothing stacked on top of it.
         value_gz: *GenZir,
     },
 ) !void {
@@ -13513,9 +13622,9 @@ fn setDeclaration(
     const gpa = astgen.gpa;
 
     const type_body = args.type_gz.instructionsSliceUpto(args.align_gz);
-    const align_body = args.align_gz.instructionsSliceUpto(args.linksection_gz);
-    const linksection_body = args.linksection_gz.instructionsSliceUpto(args.addrspace_gz);
-    const addrspace_body = args.addrspace_gz.instructionsSliceUpto(args.value_gz);
+    const align_body = args.align_gz.instructionsSliceUpto(args.addrspace_gz);
+    const addrspace_body = args.addrspace_gz.instructionsSliceUpto(args.linksection_gz);
+    const linksection_body = args.linksection_gz.instructionsSliceUpto(args.value_gz);
     const value_body = args.value_gz.instructionsSlice();
 
     const has_name = args.name != .empty;

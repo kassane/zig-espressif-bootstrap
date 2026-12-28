@@ -1,8 +1,7 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const math = std.math;
 const Log2Int = std.math.Log2Int;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const expect = std.testing.expect;
 
 /// Returns x * 2^n.
@@ -42,7 +41,8 @@ pub fn ldexp(x: anytype, n: i32) @TypeOf(x) {
         }
 
         // Result needs no shifting
-        return @as(T, @bitCast(repr + (@as(TBits, @intCast(n)) << mantissa_bits)));
+        const pseudo_subnormal_bias = @intFromBool(T == f80 and @clz(repr << 1) == exponent_bits);
+        return @as(T, @bitCast(repr + (@as(TBits, @intCast(n + pseudo_subnormal_bias)) << mantissa_bits)));
     } else {
         if (n <= -exponent) {
             if (n < -(mantissa_bits + exponent))
@@ -68,15 +68,15 @@ pub fn ldexp(x: anytype, n: i32) @TypeOf(x) {
 }
 
 test ldexp {
-    if (builtin.zig_backend == .stage2_c and builtin.cpu.arch.isAarch64() and builtin.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/36765
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isAarch64() and builtin.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/36765
-
     // subnormals
     try expect(ldexp(@as(f16, 0x1.1FFp14), -14 - 9 - 15) == math.floatTrueMin(f16));
     try expect(ldexp(@as(f32, 0x1.3FFFFFp-1), -126 - 22) == math.floatTrueMin(f32));
     try expect(ldexp(@as(f64, 0x1.7FFFFFFFFFFFFp-1), -1022 - 51) == math.floatTrueMin(f64));
     try expect(ldexp(@as(f80, 0x1.7FFFFFFFFFFFFFFEp-1), -16382 - 62) == math.floatTrueMin(f80));
     try expect(ldexp(@as(f128, 0x1.7FFFFFFFFFFFFFFFFFFFFFFFFFFFp-1), -16382 - 111) == math.floatTrueMin(f128));
+
+    // pseudo-subnormals
+    try expect(ldexp(@as(f80, @bitCast(@as(u80, 0x0000_8000000000000000))), 16382) == 1.0);
 
     try expect(ldexp(math.floatMax(f32), -128 - 149) > 0.0);
     try expect(ldexp(math.floatMax(f32), -128 - 149 - 1) == 0.0);

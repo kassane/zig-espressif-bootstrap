@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const touch_src = b.path("touch.zig");
 
@@ -15,8 +15,9 @@ pub fn build(b: *std.Build) void {
             .optimize = .debug,
             .target = target,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
-    const generated = b.addRunArtifact(touch).addOutputFileArg("subdir" ++ std.fs.path.sep_str ++ "generated.txt");
+    const generated = b.addRunArtifact(touch).addOutputFileArg2("subdir" ++ std.fs.path.sep_str ++ "generated.txt", .{});
 
     const exists_in = b.addExecutable(.{
         .name = "exists_in",
@@ -25,6 +26,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .debug,
             .target = target,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     addTestRun(test_step, exists_in, "run exists_in (known path)", touch_src.dirname(), &.{"touch.zig"});
@@ -50,7 +52,7 @@ fn addTestRun(
 ) void {
     const run = test_step.owner.addRunArtifact(exe);
     run.setName(step_name);
-    run.addDirectoryArg(dirname);
+    run.addDirectoryArg2(dirname, .{});
     run.addArgs(args);
     run.expectExitCode(0);
     test_step.dependOn(&run.step);

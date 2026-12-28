@@ -4,18 +4,18 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Configuration = std.Build.Configuration;
 const Step = std.Build.Step;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const log = std.log;
 
 arena: Allocator,
 wc: *Configuration.Wip,
 module_map: std.array_hash_map.Auto(*std.Build.Module, Configuration.Module.Index) = .empty,
-package_map: std.array_hash_map.Auto(*std.Build, Configuration.Package.Index) = .empty,
+package_map: std.array_hash_map.Auto(*const std.Build.Package, Configuration.Package.Index) = .empty,
 /// Index corresponds to `Configuration.steps` index.
 step_map: std.array_hash_map.Auto(*Step, void) = .empty,
 
-pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !void {
-    const graph = b.graph;
+pub fn write(root_package: *std.Build.Package, wc: *Configuration.Wip, writer: *std.Io.Writer) !void {
+    const graph = root_package.install_tls.step.owner.graph;
     const arena = graph.arena;
     const gpa = wc.gpa;
 
@@ -48,14 +48,14 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                 .src_path => |sp| .init(try s.builderToPackage(sp.owner)),
                 .generated => unreachable,
                 .cwd_relative, .relative => .none,
-                .dependency => |d| .init(try s.builderToPackage(d.dependency.builder)),
+                .dependency => |d| .init(try s.packageToPackage(d.dependency.package)),
             },
         };
     }
 
     // Starting from all top-level steps in `b`, traverse the entire step graph
     // and add all step dependencies implied by module graphs.
-    const top_level_steps = b.top_level_steps.values();
+    const top_level_steps = root_package.top_level_steps.values();
     try s.step_map.ensureUnusedCapacity(arena, top_level_steps.len);
     for (top_level_steps) |tls| {
         s.step_map.putAssumeCapacityNoClobber(&tls.step, {});
@@ -83,14 +83,36 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
             });
 
             const extended: u32 = switch (step.tag) {
+                .archive => e: {
+                    const sa: *const Step.Archive = @fieldParentPtr("step", step);
+                    const entries = try arena.alloc(Configuration.Step.Archive.Entry.Index, sa.entries.items.len);
+                    for (entries, sa.entries.items) |*dst, src| {
+                        dst.* = try wc.addExtra(Configuration.Step.Archive.Entry, .{
+                            .flags = src.flags,
+                            .path = .{ .value = src.path.unwrap() },
+                            .lazy_path = .{ .value = try s.addOptionalLazyPath(src.lazy_path) },
+                            .bytes = .{ .value = src.bytes },
+                            .mtime = .{ .value = src.mtime },
+                        });
+                    }
+                    break :e try wc.addExtraErased(Configuration.Step.Archive, .{
+                        .flags = .{
+                            .format = sa.format,
+                            .sort = sa.sort,
+                        },
+                        .generated_file = sa.generated_file,
+                        .sub_path = sa.sub_path,
+                        .entries = .{ .slice = entries },
+                    });
+                },
                 .top_level => e: {
-                    const top_level: *Step.TopLevel = @fieldParentPtr("step", step);
+                    const top_level: *const Step.TopLevel = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.TopLevel, .{
                         .description = try wc.addString(top_level.description),
                     });
                 },
                 .compile => e: {
-                    const c: *Step.Compile = @fieldParentPtr("step", step);
+                    const c: *const Step.Compile = @fieldParentPtr("step", step);
                     const installed_headers: []u32 = try arena.alloc(u32, c.installed_headers.items.len);
                     for (installed_headers, c.installed_headers.items) |*dst, src| switch (src) {
                         .file => |file| {
@@ -132,8 +154,6 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             .shared_memory = c.shared_memory,
                             .link_eh_frame_hdr = c.link_eh_frame_hdr,
                             .link_emit_relocs = c.link_emit_relocs,
-                            .link_function_sections = c.link_function_sections,
-                            .link_data_sections = c.link_data_sections,
                             .linker_dynamicbase = c.linker_dynamicbase,
                             .link_z_notext = c.link_z_notext,
                             .link_z_relro = c.link_z_relro,
@@ -175,10 +195,8 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                                 .server => .server,
                             } else .default,
                             .wasi_exec_model = .init(c.wasi_exec_model),
-                            .win32_manifest = c.win32_manifest != null,
                             .win32_module_definition = c.win32_module_definition != null,
                             .zig_lib_dir = c.zig_lib_dir != null,
-                            .rc_includes = c.rc_includes,
                             .image_base = c.image_base != null,
                             .build_id = .init(c.build_id),
                             .entry = switch (c.entry) {
@@ -189,6 +207,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             },
                             .lto = .init(c.lto),
                             .subsystem = .init(c.subsystem),
+                            .legalize_all = c.legalize_all,
                         },
                         .flags4 = .{
                             .libc_file = c.libc_file != null,
@@ -218,6 +237,11 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             .generated_llvm_ir = c.generated_llvm_ir != .none,
                             .generated_h = c.generated_h != .none,
                             .incremental = .init(c.incremental),
+                            .function_sections = .init(c.function_sections),
+                            .data_sections = .init(c.data_sections),
+                            .link_z_nodelete = c.link_z_nodelete,
+                            .link_z_origin = c.link_z_origin,
+                            .link_z_nocopyreloc = c.link_z_nocopyreloc,
                         },
                         .root_module = try s.addModule(c.root_module),
                         .root_name = try wc.addString(c.name),
@@ -225,7 +249,6 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                         .version_script = .{ .value = try s.addOptionalLazyPath(c.version_script) },
                         .zig_lib_dir = .{ .value = try s.addOptionalLazyPath(c.zig_lib_dir) },
                         .libc_file = .{ .value = try s.addOptionalLazyPath(c.libc_file) },
-                        .win32_manifest = .{ .value = try s.addOptionalLazyPath(c.win32_manifest) },
                         .win32_module_definition = .{ .value = try s.addOptionalLazyPath(c.win32_module_definition) },
                         .entitlements = .{ .value = try s.addOptionalLazyPath(c.entitlements) },
                         .version = .{ .value = try s.addOptionalSemVer(c.version) },
@@ -274,7 +297,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .install_artifact => e: {
-                    const ia: *Step.InstallArtifact = @fieldParentPtr("step", step);
+                    const ia: *const Step.InstallArtifact = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.InstallArtifact, .{
                         .flags = .{
                             .dylib_symlinks = ia.dylib_symlinks,
@@ -292,7 +315,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .install_file => e: {
-                    const sif: *Step.InstallFile = @fieldParentPtr("step", step);
+                    const sif: *const Step.InstallFile = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.InstallFile, .{
                         .source = try s.addLazyPath(sif.source),
                         .dest_dir = try addInstallDir(wc, sif.dir),
@@ -300,7 +323,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .install_dir => e: {
-                    const sid: *Step.InstallDir = @fieldParentPtr("step", step);
+                    const sid: *const Step.InstallDir = @fieldParentPtr("step", step);
                     const dest_sub_path: ?[]const u8 = if (sid.options.install_subdir.len != 0)
                         sid.options.install_subdir
                     else
@@ -323,20 +346,20 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .fail => e: {
-                    const sf: *Step.Fail = @fieldParentPtr("step", step);
+                    const sf: *const Step.Fail = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.Fail, .{
                         .msg = sf.error_msg,
                     });
                 },
                 .find_program => e: {
-                    const fp: *Step.FindProgram = @fieldParentPtr("step", step);
+                    const fp: *const Step.FindProgram = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.FindProgram, .{
                         .names = fp.names,
                         .found_path = fp.found_path,
                     });
                 },
                 .fmt => e: {
-                    const sf: *Step.Fmt = @fieldParentPtr("step", step);
+                    const sf: *const Step.Fmt = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.Fmt, .{
                         .flags = .{
                             .paths = sf.paths.len != 0,
@@ -347,30 +370,8 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                         .exclude_paths = .{ .slice = try s.initLazyPathList(sf.exclude_paths) },
                     });
                 },
-                .translate_c => e: {
-                    const tc: *Step.TranslateC = @fieldParentPtr("step", step);
-
-                    const system_libs = try arena.alloc(Configuration.SystemLib.Index, tc.system_libs.items.len);
-                    for (system_libs, tc.system_libs.items) |*dest, *src| dest.* = try s.addSystemLib(src);
-
-                    break :e try wc.addExtraErased(Configuration.Step.TranslateC, .{
-                        .flags = .{
-                            .include_dirs = tc.include_dirs.items.len != 0,
-                            .system_libs = system_libs.len != 0,
-                            .cc_argv = tc.cc_argv.items.len != 0,
-                            .link_libc = tc.link_libc,
-                            .optimize = .init(tc.optimize),
-                        },
-                        .src_path = try s.addLazyPath(tc.source),
-                        .output_file = tc.output_file,
-                        .include_dirs = .init(try s.initIncludeDirList(tc.include_dirs.items)),
-                        .system_libs = .{ .slice = system_libs },
-                        .cc_argv = .{ .slice = tc.cc_argv.items },
-                        .target = try addOptionalResolvedTarget(wc, tc.target),
-                    });
-                },
                 .write_file => e: {
-                    const wf: *Step.WriteFile = @fieldParentPtr("step", step);
+                    const wf: *const Step.WriteFile = @fieldParentPtr("step", step);
 
                     const directories = try arena.alloc(
                         Configuration.Step.WriteFile.Directory,
@@ -405,7 +406,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .update_source_files => e: {
-                    const usf: *Step.UpdateSourceFiles = @fieldParentPtr("step", step);
+                    const usf: *const Step.UpdateSourceFiles = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.UpdateSourceFiles, .{
                         .flags = .{
                             .embeds = usf.embeds.items.len != 0,
@@ -416,7 +417,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .run => e: {
-                    const run: *Step.Run = @fieldParentPtr("step", step);
+                    const run: *const Step.Run = @fieldParentPtr("step", step);
                     var expect_stderr_exact: ?Configuration.Bytes = null;
                     var expect_stdout_exact: ?Configuration.Bytes = null;
                     var expect_stderr_match: std.ArrayList(Configuration.Bytes) = .empty;
@@ -477,6 +478,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             },
                             .stdout_trim_whitespace = if (run.captured_stdout) |cs| cs.trim_whitespace else .none,
                             .stderr_trim_whitespace = if (run.captured_stderr) |cs| cs.trim_whitespace else .none,
+                            .protocol_test_timeout_scale = run.protocol_test_timeout_scale > 1,
                             .stdio_limit = run.stdio_limit != .unlimited,
                             .producer = run.producer != null,
                             .cwd = run.cwd != null,
@@ -509,6 +511,10 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                         } else null },
                         .environ_map = .{ .value = try s.addEnvironMap(run.environ_map) },
                         .expect_term_value = .{ .value = if (expect_term) |t| t.value else null },
+                        .protocol_test_timeout_scale = .{ .value = switch (run.protocol_test_timeout_scale) {
+                            0...1 => null,
+                            else => |protocol_test_timeout_scale| protocol_test_timeout_scale,
+                        } },
                         .stdio_limit = .{ .value = run.stdio_limit.toInt64() },
                         .producer = .{ .value = if (run.producer) |cs| s.stepIndex(&cs.step) else null },
                         .expect_stderr_exact = .{ .value = if (expect_stderr_exact) |bytes| bytes else null },
@@ -525,7 +531,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .check_file => e: {
-                    const cf: *Step.CheckFile = @fieldParentPtr("step", step);
+                    const cf: *const Step.CheckFile = @fieldParentPtr("step", step);
                     break :e try wc.addExtraErased(Configuration.Step.CheckFile, .{
                         .flags = .{
                             .expected_exact = cf.expected_exact != null,
@@ -539,7 +545,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .config_header => e: {
-                    const ch: *Step.ConfigHeader = @fieldParentPtr("step", step);
+                    const ch: *const Step.ConfigHeader = @fieldParentPtr("step", step);
                     const lazy_path: ?std.Build.LazyPath = ch.style.getPath();
                     const pairs = try arena.alloc(Configuration.Step.ConfigHeader.Value.Pair, ch.values.count());
                     for (pairs, ch.values.keys(), ch.values.values()) |*pair, key, value| pair.* = .{
@@ -565,6 +571,8 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                                 .u64 = .{ .value = null },
                                 .ident = .{ .value = try wc.addString(x) },
                                 .string = .{ .value = null },
+                                .lazy_path = .{ .value = null },
+                                .file_content = .{ .value = null },
                             }),
                             .string => |x| try wc.addExtra(Configuration.Step.ConfigHeader.Value, .{
                                 .flags = .{
@@ -575,6 +583,32 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                                 .u64 = .{ .value = null },
                                 .ident = .{ .value = null },
                                 .string = .{ .value = try wc.addString(x) },
+                                .lazy_path = .{ .value = null },
+                                .file_content = .{ .value = null },
+                            }),
+                            .lazy_path => |x| try wc.addExtra(Configuration.Step.ConfigHeader.Value, .{
+                                .flags = .{
+                                    .tag = .lazy_path,
+                                    .small = 0,
+                                },
+                                .i64 = .{ .value = null },
+                                .u64 = .{ .value = null },
+                                .ident = .{ .value = null },
+                                .string = .{ .value = null },
+                                .lazy_path = .{ .value = try s.addLazyPath(x) },
+                                .file_content = .{ .value = null },
+                            }),
+                            .file_content => |x| try wc.addExtra(Configuration.Step.ConfigHeader.Value, .{
+                                .flags = .{
+                                    .tag = .file_content,
+                                    .small = 0,
+                                },
+                                .i64 = .{ .value = null },
+                                .u64 = .{ .value = null },
+                                .ident = .{ .value = null },
+                                .string = .{ .value = null },
+                                .lazy_path = .{ .value = null },
+                                .file_content = .{ .value = try s.addLazyPath(x) },
                             }),
                         },
                     };
@@ -594,7 +628,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .obj_copy => e: {
-                    const oc: *Step.ObjCopy = @fieldParentPtr("step", step);
+                    const oc: *const Step.ObjCopy = @fieldParentPtr("step", step);
 
                     const debug_basename: ?Configuration.String = if (oc.debug_file) |df|
                         df.basename.unwrap()
@@ -640,7 +674,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     });
                 },
                 .options => e: {
-                    const so: *Step.Options = @fieldParentPtr("step", step);
+                    const so: *const Step.Options = @fieldParentPtr("step", step);
 
                     const files = try arena.alloc(Configuration.Step.Options.NamedPath, so.files.items.len);
                     for (files, so.files.items) |*dest, src| dest.* = .{
@@ -683,16 +717,25 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                 .max_rss = .fromBytes(step.max_rss),
                 .extended = @fromBackingInt(extended),
             });
+
+            if (step.unlazy_deps.count() != 0) {
+                try wc.unlazy_deps.append(gpa, .{
+                    .step = @fromBackingInt(@intCast(wc.steps.items.len - 1)),
+                    .list = try wc.addStringListInterned(step.unlazy_deps.keys()),
+                });
+            }
         }
     }
 
-    try wc.unlazy_deps.ensureUnusedCapacity(gpa, graph.needed_lazy_dependencies.keys().len);
-    for (graph.needed_lazy_dependencies.keys()) |k| {
-        wc.unlazy_deps.appendAssumeCapacity(try wc.addString(k));
+    if (graph.unlazy_deps.count() != 0) {
+        try wc.unlazy_deps.append(gpa, .{
+            .step = .none,
+            .list = try wc.addStringListInterned(graph.unlazy_deps.keys()),
+        });
     }
 
     try wc.write(writer, .{
-        .default_step = s.stepIndex(b.default_step),
+        .default_step = s.stepIndex(root_package.default_step),
         .generated_files_len = @intCast(graph.generated_files.items.len),
         .poisoned = switch (graph.cache_poison) {
             .pure, .disallowed, .ignored => false,
@@ -728,11 +771,11 @@ pub fn systemIntegrationOptions(graph: *std.Build.Graph, wc: *Configuration.Wip)
     }
 }
 
-pub fn packageOptions(b: *std.Build, wc: *Configuration.Wip) Allocator.Error!void {
+pub fn packageOptions(p: *std.Build.Package, wc: *Configuration.Wip) Allocator.Error!void {
     const gpa = wc.gpa;
 
-    try wc.available_options.ensureTotalCapacityPrecise(gpa, b.available_options_map.count());
-    for (b.available_options_map.keys(), b.available_options_map.values()) |name, *opt| {
+    try wc.available_options.ensureTotalCapacityPrecise(gpa, p.available_options_map.count());
+    for (p.available_options_map.keys(), p.available_options_map.values()) |name, *opt| {
         wc.available_options.appendAssumeCapacity(.{
             .name = try wc.addString(name),
             .description = try wc.addString(opt.description),
@@ -743,15 +786,19 @@ pub fn packageOptions(b: *std.Build, wc: *Configuration.Wip) Allocator.Error!voi
 }
 
 fn builderToPackage(s: *Serialize, b: *std.Build) !Configuration.Package.Index {
-    if (b.pkg_hash.len == 0) return .root;
+    return packageToPackage(s, b.package);
+}
+
+fn packageToPackage(s: *Serialize, p: *const std.Build.Package) !Configuration.Package.Index {
+    if (p.pkg_hash.len == 0) return .root;
     const arena = s.arena;
     const wc = s.wc;
-    const gop = try s.package_map.getOrPut(arena, b);
+    const gop = try s.package_map.getOrPut(arena, p);
     if (!gop.found_existing) {
         gop.value_ptr.* = try wc.addExtra(Configuration.Package, .{
-            .hash = try wc.addString(b.pkg_hash),
-            .dep_prefix = try wc.addString(b.dep_prefix),
-            .root_path = try wc.addString(try b.root.toString(arena)),
+            .hash = try wc.addString(p.pkg_hash),
+            .dep_prefix = try wc.addString(p.dep_prefix),
+            .root_path = try wc.addString(try p.root.toString(arena)),
         });
     }
     return gop.value_ptr.*;
@@ -791,7 +838,7 @@ fn addOptionalLazyPathEnum(s: *Serialize, lp: ?std.Build.LazyPath) !Configuratio
         .dependency => |dependency| i: {
             const sub_path = try wc.addString(dependency.sub_path);
             break :i try wc.addExtraErased(Configuration.LazyPath.SourcePath, .{
-                .owner = try s.builderToPackage(dependency.dependency.builder),
+                .owner = try s.packageToPackage(dependency.dependency.package),
                 .sub_path = sub_path,
             });
         },
@@ -852,21 +899,6 @@ fn addCSourceFiles(s: *Serialize, csf: *const std.Build.Module.CSourceFiles) !Co
         },
         .root = try addLazyPath(s, csf.root),
         .sub_paths = .{ .slice = sub_paths },
-        .args = .{ .slice = args },
-    });
-}
-
-fn addRcSourceFile(s: *Serialize, rsf: *const std.Build.Module.RcSourceFile) !Configuration.RcSourceFile.Index {
-    const wc = s.wc;
-    const include_paths = try initLazyPathList(s, rsf.include_paths);
-    const args = try initStringList(s, rsf.flags);
-    return try wc.addExtra(Configuration.RcSourceFile, .{
-        .flags = .{
-            .args_len = @intCast(args.len),
-            .include_paths = include_paths.len != 0,
-        },
-        .file = try addLazyPath(s, rsf.file),
-        .include_paths = .{ .slice = include_paths },
         .args = .{ .slice = args },
     });
 }
@@ -1204,7 +1236,6 @@ fn addModule(s: *Serialize, m: *std.Build.Module) !Configuration.Module.Index {
         .assembly_file => |lp| .{ .assembly_file = try addLazyPath(s, lp) },
         .c_source_file => |csf| .{ .c_source_file = try addCSourceFile(s, csf) },
         .c_source_files => |csf| .{ .c_source_files = try addCSourceFiles(s, csf) },
-        .win32_resource_file => |wrf| .{ .win32_resource_file = try addRcSourceFile(s, wrf) },
     };
 
     const frameworks = try arena.alloc(Configuration.Module.Framework, m.frameworks.entries.len);
@@ -1250,6 +1281,7 @@ fn addModule(s: *Serialize, m: *std.Build.Module) !Configuration.Module.Index {
             .link_libc = .init(m.link_libc),
             .link_libcpp = .init(m.link_libcpp),
             .no_builtin = .init(m.no_builtin),
+            .allow_deprecated = .init(m.allow_deprecated),
         },
         .owner = try s.builderToPackage(m.owner),
         .root_source_file = try s.addOptionalLazyPathEnum(m.root_source_file),
@@ -1350,10 +1382,6 @@ fn createModuleDependenciesForStep(step: *Step) Allocator.Error!void {
             .system_lib => {},
             .c_source_file => |source| source.file.addStepDependencies(step),
             .c_source_files => |source_files| source_files.root.addStepDependencies(step),
-            .win32_resource_file => |rc_source| {
-                rc_source.file.addStepDependencies(step);
-                for (rc_source.include_paths) |lp| lp.addStepDependencies(step);
-            },
         };
     }
 }

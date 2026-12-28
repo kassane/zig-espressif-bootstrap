@@ -1,5 +1,5 @@
 const std = @import("../std.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 /// A protocol is an interface identified by a GUID.
 pub const protocol = @import("uefi/protocol.zig");
@@ -32,7 +32,7 @@ pub const Event = *opaque {};
 
 pub const EventRegistration = *const opaque {};
 
-pub const EventType = packed struct(u32) {
+pub const EventType = bitpack struct(u32) {
     lo_context: u8 = 0,
     /// If an event of this type is not already in the signaled state, then
     /// the event’s NotificationFunction will be queued at the event’s NotifyTpl
@@ -95,7 +95,7 @@ pub const IpAddress = extern union {
 /// GUIDs are align(8) unless otherwise specified.
 pub const Guid = extern struct {
     comptime {
-        std.debug.assert(std.mem.Alignment.of(Guid) == .@"8");
+        assert(std.mem.Alignment.of(Guid) == .@"8");
     }
 
     time_low: u32 align(8),
@@ -158,7 +158,7 @@ pub const Time = extern struct {
     /// The time's offset in minutes from UTC.
     /// Allowed values are -1440 to 1440 or unspecified_timezone
     timezone: i16,
-    daylight: packed struct(u8) {
+    daylight: bitpack struct(u8) {
         /// If true, the time has been adjusted for daylight savings time.
         in_daylight: bool,
 
@@ -171,7 +171,7 @@ pub const Time = extern struct {
     _pad2: u8,
 
     comptime {
-        std.debug.assert(@sizeOf(Time) == 16);
+        assert(@sizeOf(Time) == 16);
     }
 
     /// Time is to be interpreted as local time
@@ -221,7 +221,7 @@ test "GUID formatting" {
     const bytes: [16]u8 = .{ 137, 60, 203, 50, 128, 128, 124, 66, 186, 19, 80, 73, 135, 59, 194, 135 };
     const guid: Guid = @bitCast(bytes);
 
-    const str = try std.fmt.allocPrint(std.testing.allocator, "{f}", .{guid});
+    const str = try std.testing.allocator.print("{f}", .{guid});
     defer std.testing.allocator.free(str);
 
     try std.testing.expectEqualStrings(str, "32cb3c89-8080-427c-ba13-5049873bc287");

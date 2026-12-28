@@ -38,7 +38,7 @@ project(zig
 )
 
 set(ZIG_VERSION_MAJOR 0)
-set(ZIG_VERSION_MINOR 17)
+set(ZIG_VERSION_MINOR 18)
 set(ZIG_VERSION_PATCH 0)
 set(ZIG_VERSION "" CACHE STRING "Override Zig version string. Default is to find out with git.")
 
@@ -133,9 +133,9 @@ else()
     set(ZIG_SYSTEM_LIBCXX "stdc++" CACHE STRING "system libcxx name for build.zig")
 endif()
 
-find_package(llvm 22)
-find_package(clang 22)
-find_package(lld 22)
+find_package(llvm 23)
+find_package(clang 23)
+find_package(lld 23)
 
 if(ZIG_STATIC_ZLIB)
     if (MSVC)
@@ -257,7 +257,10 @@ set(ZIG_STAGE2_SOURCES
     lib/std/dwarf/TAG.zig
     lib/std/elf.zig
     lib/std/fmt.zig
-    lib/std/fmt/parse_float.zig
+    lib/std/fmt/fp.zig
+    lib/std/fmt/fp_bigint.zig
+    lib/std/fmt/pow10_f64.zig
+    lib/std/fmt/pow10_f128.zig
     lib/std/fs.zig
     lib/std/fs/path.zig
     lib/std/hash.zig
@@ -274,14 +277,6 @@ set(ZIG_STAGE2_SOURCES
     lib/std/math/big.zig
     lib/std/math/big/int.zig
     lib/std/math/float.zig
-    lib/std/math/frexp.zig
-    lib/std/math/isinf.zig
-    lib/std/math/isnan.zig
-    lib/std/math/log.zig
-    lib/std/math/log10.zig
-    lib/std/math/log2.zig
-    lib/std/math/signbit.zig
-    lib/std/math/sqrt.zig
     lib/std/mem.zig
     lib/std/mem/Allocator.zig
     lib/std/meta.zig
@@ -331,7 +326,7 @@ set(ZIG_STAGE2_SOURCES
     src/Air/Legalize.zig
     src/Air/Liveness.zig
     src/Air/Liveness/Verify.zig
-    src/Air/print.zig
+    src/Air/Print.zig
     src/Builtin.zig
     src/Compilation.zig
     src/Compilation/Config.zig
@@ -358,7 +353,8 @@ set(ZIG_STAGE2_SOURCES
     src/codegen/c/type.zig
     src/codegen/c/type/render_defs.zig
     src/codegen/llvm.zig
-    src/codegen/llvm/bindings.zig
+    src/codegen/llvm/lib.zig
+    src/codegen/llvm/lib/bindings.zig
     src/codegen/loongarch/abi.zig
     src/codegen/loongarch/encoding.zig
     src/codegen/loongarch/decode_tree.zon
@@ -440,7 +436,6 @@ set(ZIG_STAGE2_SOURCES
     src/link/Wasm/Object.zig
     src/link/aarch64.zig
     src/link/riscv.zig
-    src/link/table_section.zig
     src/link/tapi.zig
     src/link/tapi/Tokenizer.zig
     src/link/tapi/parse.zig
@@ -458,7 +453,6 @@ set(ZIG_STAGE2_SOURCES
     src/register_manager.zig
     src/target.zig
     src/tracy.zig
-    src/libs/wasi_libc.zig
 )
 
 if(MSVC)
@@ -598,10 +592,15 @@ if(MSVC)
 elseif(MINGW)
   set(ZIG_HOST_TARGET_ABI "-gnu")
 elseif(ZIG_HOST_TARGET_IS_ANDROID)
-  if(ZIG_HOST_TARGET_ARCH STREQUAL "arm")
-    set(ZIG_HOST_TARGET_ABI "-androideabi")
-  else()
-    set(ZIG_HOST_TARGET_ABI "-android")
+  set(ZIG_HOST_TARGET_ABI "-android")
+else()
+  check_symbol_exists(__GLIBC__ "features.h" ZIG_HOST_TARGET_IS_GLIBC)
+  if(ZIG_HOST_TARGET_IS_GLIBC)
+    if(ZIG_HOST_TARGET_ARCH MATCHES "^mips(el)?$")
+      set(ZIG_HOST_TARGET_ABI "-gnusf")
+    else()
+      set(ZIG_HOST_TARGET_ABI "-gnu")
+    endif()
   endif()
 endif()
 
@@ -616,13 +615,10 @@ else()
   set(ZIG_WASM2C_COMPILE_FLAGS "-std=c99")
   set(ZIG1_COMPILE_FLAGS "-std=c99 -Oz -fno-strict-aliasing")
   set(ZIG2_COMPILE_FLAGS "-std=c99 -Oz -fno-sanitize=undefined -fno-stack-protector -fno-strict-aliasing")
-  if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND ZIG_HOST_TARGET_ARCH STREQUAL "s390x")
-    string(REPLACE -Oz -O0 ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS}") # llvm 22 assertion failure
-  endif()
   # Must match the condition in build.zig.
   if(ZIG_HOST_TARGET_ARCH MATCHES "^(arm|thumb)(eb)?$" OR ZIG_HOST_TARGET_ARCH EQUAL "hexagon" OR ZIG_HOST_TARGET_ARCH MATCHES "^powerpc(64)?(le)?$")
-    set(ZIG1_COMPILE_FLAGS "${ZIG1_COMPILE_FLAGS} -ffunction-sections -fdata-sections")
-    set(ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS} -ffunction-sections -fdata-sections")
+    set(ZIG1_COMPILE_FLAGS "${ZIG1_COMPILE_FLAGS} -ffunction-sections")
+    set(ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS} -ffunction-sections")
   endif()
   if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
     # Prevent GCC from miscompiling 'zig2.c'. See also 'GCC_BUG_119085_PRESENT' workaround details in 'bootstrap.c'.
@@ -673,7 +669,7 @@ endif()
 
 set(BUILD_ZIG2_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-exe -ofmt=c -lc -OReleaseSmall
+  build-exe -ofmt=c -lc -Osmall
   --name zig2
   -femit-bin="${ZIG2_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"
@@ -692,7 +688,7 @@ add_custom_command(
 
 set(BUILD_COMPILER_RT_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-obj -ofmt=c -OReleaseSmall
+  build-obj -ofmt=c -lc -Osmall
   --name compiler_rt
   -femit-bin="${ZIG_COMPILER_RT_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"
@@ -750,19 +746,19 @@ if(ZIG_EXTRA_BUILD_ARGS)
   list(APPEND ZIG_BUILD_ARGS ${ZIG_EXTRA_BUILD_ARGS})
 endif()
 
-set(ZIG_RELEASE_SAFE OFF CACHE BOOL "Build Zig as ReleaseSafe (with debug assertions on)")
+set(ZIG_RELEASE_SAFE OFF CACHE BOOL "Build Zig as -Osafe (with debug assertions on)")
 
 if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
-  list(APPEND ZIG_BUILD_ARGS -Doptimize=Debug)
+  list(APPEND ZIG_BUILD_ARGS -Doptimize=debug)
 else()
   if("${CMAKE_BUILD_TYPE}" STREQUAL "MinSizeRel")
-    list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseSmall)
+    list(APPEND ZIG_BUILD_ARGS -Doptimize=small)
   else()
     # Release and RelWithDebInfo
     if(ZIG_RELEASE_SAFE)
-      list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseSafe)
+      list(APPEND ZIG_BUILD_ARGS -Doptimize=safe)
     else()
-      list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseFast)
+      list(APPEND ZIG_BUILD_ARGS -Doptimize=fast)
     endif()
     if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
       list(APPEND ZIG_BUILD_ARGS -Dstrip)

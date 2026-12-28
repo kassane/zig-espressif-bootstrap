@@ -14,7 +14,7 @@ pub fn size(thunk: Thunk, elf_file: *Elf) usize {
 
 pub fn address(thunk: Thunk, elf_file: *Elf) i64 {
     const shdr = elf_file.sections.items(.shdr)[thunk.output_section_index];
-    return @as(i64, @intCast(shdr.sh_addr)) + thunk.value;
+    return @as(i64, @intCast(shdr.addr)) + thunk.value;
 }
 
 pub fn targetAddress(thunk: Thunk, ref: Elf.Ref, elf_file: *Elf) i64 {
@@ -24,7 +24,7 @@ pub fn targetAddress(thunk: Thunk, ref: Elf.Ref, elf_file: *Elf) i64 {
 
 pub fn write(thunk: Thunk, elf_file: *Elf, writer: anytype) !void {
     switch (elf_file.getTarget().cpu.arch) {
-        .aarch64, .aarch64_be => try aarch64.write(thunk, elf_file, writer),
+        .aarch64, .aarch64be => try aarch64.write(thunk, elf_file, writer),
         .x86_64, .riscv64, .riscv64be => unreachable,
         else => @panic("unhandled arch"),
     }
@@ -47,19 +47,19 @@ pub fn writeSymtab(thunk: Thunk, elf_file: *Elf) void {
         elf_file.strtab.appendSliceAssumeCapacity("$thunk");
         elf_file.strtab.appendAssumeCapacity(0);
         elf_file.symtab.items[ilocal] = .{
-            .st_name = st_name,
-            .st_info = elf.STT_FUNC,
-            .st_other = 0,
-            .st_shndx = @intCast(thunk.output_section_index),
-            .st_value = @intCast(thunk.targetAddress(ref, elf_file)),
-            .st_size = trampolineSize(cpu_arch),
+            .name = st_name,
+            .info = .{ .type = .FUNC, .bind = .LOCAL },
+            .other = @fromBackingInt(0),
+            .shndx = @intCast(thunk.output_section_index),
+            .value = @intCast(thunk.targetAddress(ref, elf_file)),
+            .size = trampolineSize(cpu_arch),
         };
     }
 }
 
 fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) usize {
     return switch (cpu_arch) {
-        .aarch64, .aarch64_be => aarch64.trampoline_size,
+        .aarch64, .aarch64be => aarch64.trampoline_size,
         .x86_64, .riscv64, .riscv64be => unreachable,
         else => @panic("unhandled arch"),
     };
@@ -113,7 +113,7 @@ const aarch64 = struct {
     const util = @import("../aarch64.zig");
 };
 
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const dev = @import("../../dev.zig");
 const elf = std.elf;
 const log = std.log.scoped(.link);

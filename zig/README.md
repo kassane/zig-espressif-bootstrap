@@ -8,20 +8,23 @@ https://ziglang.org/
 ## Documentation
 
 If you are looking at this README file in a source tree, please refer to the
-**Release Notes**, **Language Reference**, or **Standard Library
-Documentation** corresponding to the version of Zig that you are using by
-following the appropriate link on the
-[download page](https://ziglang.org/download).
+**Release Notes**, **Language Reference**, **Build System Documentation**, and
+**Standard Module Documentation** corresponding to the version of Zig that you
+are using by following the appropriate link on the
+[download page](https://ziglang.org/download/).
 
-Otherwise, you're looking at a release of Zig, so you can find the language
-reference at `doc/langref.html`, and the standard library documentation by
-running `zig std`, which will open a browser tab.
+Otherwise, you're looking at a release of Zig, and you can access all the
+documentation by running `zig doc`, which will serve the documentation locally
+and open a browser tab for each one.
 
 ## Installation
 
- * [download a pre-built binary](https://ziglang.org/download/)
- * [install from a package manager](https://ziglang.org/learn/getting-started/#managers)
+ * [download a pre-built executable](https://ziglang.org/download/)
+   - Recommended unless you intend to contribute to the compiler, in which case
+     you need to build from source (see below).
  * [bootstrap zig for any target](https://codeberg.org/ziglang/zig-bootstrap)
+   - For advanced users who want to cross-compile Zig for obscure targets. This
+     is how the pre-built executables above are produced.
 
 A Zig installation is composed of two things:
 
@@ -47,7 +50,7 @@ Ensure you have the required dependencies:
 
  * CMake >= 3.15
  * System C/C++ Toolchain
- * LLVM, Clang, LLD development libraries, version 22.x, compiled with the
+ * LLVM, Clang, LLD development libraries, version 23.x, compiled with the
    same system C/C++ toolchain.
    - If the system package manager lacks these libraries, or has them misconfigured,
      see below for how to build them from source.
@@ -78,12 +81,13 @@ This produces a `zig2` executable in the current working directory. This is a
 "stage2" build of the compiler,
 [without LLVM extensions](https://github.com/ziglang/zig/issues/16270), and is
 therefore lacking these features:
-- Release mode optimizations
+- [Release mode optimizations](https://codeberg.org/ziglang/zig/issues/37853)
 - [Some ELF linking features](https://github.com/ziglang/zig/issues/17749)
 - [Some COFF/PE linking features](https://github.com/ziglang/zig/issues/17751)
 - [Some WebAssembly linking features](https://github.com/ziglang/zig/issues/17750)
-- [Ability to create static archives from object files](https://github.com/ziglang/zig/issues/9828)
+- [Ability to create static archives from object files](https://codeberg.org/ziglang/zig/issues/36880)
 - [Ability to compile assembly files](https://github.com/ziglang/zig/issues/21169)
+- [Ability to provide libc when cross-compiling](https://codeberg.org/ziglang/zig/issues/30936)
 - Ability to compile C, C++, Objective-C, and Objective-C++ files
 
 Even when built this way, Zig provides an LLVM backend that produces bitcode
@@ -100,17 +104,19 @@ the build system as usual:
 ```
 
 However, due to the above listed caveats, it is recommended to not proceed to
-this step until this issue is resolved:
+this step until these issues are resolved:
 
-[completely eliminate dependency on LLVM library API calls](https://github.com/ziglang/zig/issues/25492)
+* [completely eliminate dependency on LLVM library API calls](https://github.com/ziglang/zig/issues/25492)
+* [release mode optimizations](https://codeberg.org/ziglang/zig/issues/37853)
 
 ## Building from Source Using Prebuilt Zig
 
 Dependencies:
 
  * A recent prior build of Zig. The exact version required depends on how
-   recently breaking changes occurred. If the language or std lib changed too
-   much since this version, then this method of building from source will fail.
+   recently breaking changes occurred. If the language or standard module
+   changed too much since this version, then this method of building from
+   source will fail.
  * LLVM, Clang, and LLD libraries built using Zig.
 
 The easiest way to obtain both of these artifacts is to use
@@ -122,7 +128,6 @@ directory `out/zig-$target-$cpu` and `out/$target-$cpu`, to be used as
 "$ZIG_PREFIX/zig" build \
   -p stage3 \
   --search-prefix "$LLVM_PREFIX" \
-  --zig-lib-dir "lib" \
   -Dstatic-llvm
 ```
 
@@ -141,7 +146,7 @@ while your Zig build has the option to be a Debug build. It also works
 completely independently from MSVC so you don't need it to be installed.
 
 Determine the URL by
-[looking at the CI script](https://codeberg.org/ziglang/zig/src/branch/master/ci/x86_64-windows-debug.ps1#L1-L4).
+[looking at the CI script](ci/x86_64-windows-debug.ps1#L1-L4).
 It will look something like this (replace `$VERSION` with the one you see by
 following the above link):
 
@@ -193,13 +198,13 @@ You now have the `zig.exe` binary at `stage3\bin\zig.exe`.
 Unzip the dev kit and then in cmd.exe in your Zig source checkout:
 
 ```bat
-$DEVKIT\bin\zig.exe build -p stage3 --search-prefix $DEVKIT --zig-lib-dir lib -Dstatic-llvm -Duse-zig-libcxx -Dtarget=x86_64-windows-gnu
+$DEVKIT\bin\zig.exe build -p stage3 --search-prefix $DEVKIT -Dstatic-llvm -Duse-zig-libcxx -Dtarget=x86_64-windows-gnu
 ```
 
 Replace `$DEVKIT` with the path to the folder that you unzipped after
 downloading it from the link above.
 
-Append `-Doptimize=ReleaseSafe` for a Release build.
+Append `-Doptimize=safe` for a Release build.
 
 **If you get an error building at this step**, it is most likely that the Zig
 installation inside the dev kit is too old, and the dev kit needs to be
@@ -257,15 +262,15 @@ that you have **no** trailing slash (`/` or `\`) at the end of the
 
 Install [CMake](https://cmake.org/), version 3.20.0 or newer.
 
-[Download LLVM, Clang, and LLD sources](https://releases.llvm.org/download.html#22.0.0)
+[Download LLVM, Clang, and LLD sources](https://releases.llvm.org/download.html#23.0.0)
 The downloads from llvm lead to the github release pages, where the source's
-will be listed as : `llvm-22.X.X.src.tar.xz`, `clang-22.X.X.src.tar.xz`,
-`lld-22.X.X.src.tar.xz`. Unzip each to their own directory. Ensure no
+will be listed as : `llvm-23.X.X.src.tar.xz`, `clang-23.X.X.src.tar.xz`,
+`lld-23.X.X.src.tar.xz`. Unzip each to their own directory. Ensure no
 directories have spaces in them. For example:
 
- * `C:\Users\Andy\llvm-22.0.0.src`
- * `C:\Users\Andy\clang-22.0.0.src`
- * `C:\Users\Andy\lld-22.0.0.src`
+ * `C:\Users\Andy\llvm-23.0.0.src`
+ * `C:\Users\Andy\clang-23.0.0.src`
+ * `C:\Users\Andy\lld-23.0.0.src`
 
 Install [Build Tools for Visual Studio
 2019](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2019).
@@ -298,9 +303,9 @@ Using the start menu, run **x64 Native Tools Command Prompt for VS 2019** and ex
 ##### Release Mode
 
 ```bat
-mkdir C:\Users\Andy\llvm-22.0.0.src\build-release
-cd C:\Users\Andy\llvm-22.0.0.src\build-release
-"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\Andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-release-mt -DCMAKE_PREFIX_PATH=C:\Users\Andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-release-mt -
+mkdir C:\Users\Andy\llvm-23.0.0.src\build-release
+cd C:\Users\Andy\llvm-23.0.0.src\build-release
+"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\Andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-release-mt -DCMAKE_PREFIX_PATH=C:\Users\Andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-release-mt -
 DLLVM_ENABLE_ZLIB=OFF -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_USE_CRT_RELEASE=MT
 msbuild /m -p:Configuration=Release INSTALL.vcxproj
 ```
@@ -308,10 +313,10 @@ msbuild /m -p:Configuration=Release INSTALL.vcxproj
 ##### Debug Mode
 
 ```bat
-mkdir C:\Users\Andy\llvm-22.0.0.src\build-debug
-cd C:\Users\Andy\llvm-22.0.0.src\build-debug
-"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-debug -
-DLLVM_ENABLE_ZLIB=OFF -DCMAKE_PREFIX_PATH=C:\Users\andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-debug -DCMAKE_BUILD_TYPE=Debug -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="AVR" -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_USE_CRT_DEBUG=MTd
+mkdir C:\Users\Andy\llvm-23.0.0.src\build-debug
+cd C:\Users\Andy\llvm-23.0.0.src\build-debug
+"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-debug -
+DLLVM_ENABLE_ZLIB=OFF -DCMAKE_PREFIX_PATH=C:\Users\andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-debug -DCMAKE_BUILD_TYPE=Debug -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="AVR" -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_USE_CRT_DEBUG=MTd
 msbuild /m INSTALL.vcxproj
 ```
 
@@ -322,18 +327,18 @@ Using the start menu, run **x64 Native Tools Command Prompt for VS 2019** and ex
 ##### Release Mode
 
 ```bat
-mkdir C:\Users\Andy\lld-22.0.0.src\build-release
-cd C:\Users\Andy\lld-22.0.0.src\build-release
-"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\Andy\llvm+clang+lld-14.0.6-x86_64-windows-msvc-release-mt -DCMAKE_PREFIX_PATH=C:\Users\Andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-release-mt -DCMAKE_BUILD_TYPE=Release -DLLVM_USE_CRT_RELEASE=MT
+mkdir C:\Users\Andy\lld-23.0.0.src\build-release
+cd C:\Users\Andy\lld-23.0.0.src\build-release
+"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\Andy\llvm+clang+lld-14.0.6-x86_64-windows-msvc-release-mt -DCMAKE_PREFIX_PATH=C:\Users\Andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-release-mt -DCMAKE_BUILD_TYPE=Release -DLLVM_USE_CRT_RELEASE=MT
 msbuild /m -p:Configuration=Release INSTALL.vcxproj
 ```
 
 ##### Debug Mode
 
 ```bat
-mkdir C:\Users\Andy\lld-22.0.0.src\build-debug
-cd C:\Users\Andy\lld-22.0.0.src\build-debug
-"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-debug -DCMAKE_PREFIX_PATH=C:\Users\andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-debug -DCMAKE_BUILD_TYPE=Debug -DLLVM_USE_CRT_DEBUG=MTd
+mkdir C:\Users\Andy\lld-23.0.0.src\build-debug
+cd C:\Users\Andy\lld-23.0.0.src\build-debug
+"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-debug -DCMAKE_PREFIX_PATH=C:\Users\andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-debug -DCMAKE_BUILD_TYPE=Debug -DLLVM_USE_CRT_DEBUG=MTd
 msbuild /m INSTALL.vcxproj
 ```
 
@@ -344,18 +349,18 @@ Using the start menu, run **x64 Native Tools Command Prompt for VS 2019** and ex
 ##### Release Mode
 
 ```bat
-mkdir C:\Users\Andy\clang-22.0.0.src\build-release
-cd C:\Users\Andy\clang-22.0.0.src\build-release
-"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\Andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-release-mt -DCMAKE_PREFIX_PATH=C:\Users\Andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-release-mt -DCMAKE_BUILD_TYPE=Release -DLLVM_USE_CRT_RELEASE=MT
+mkdir C:\Users\Andy\clang-23.0.0.src\build-release
+cd C:\Users\Andy\clang-23.0.0.src\build-release
+"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\Andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-release-mt -DCMAKE_PREFIX_PATH=C:\Users\Andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-release-mt -DCMAKE_BUILD_TYPE=Release -DLLVM_USE_CRT_RELEASE=MT
 msbuild /m -p:Configuration=Release INSTALL.vcxproj
 ```
 
 ##### Debug Mode
 
 ```bat
-mkdir C:\Users\Andy\clang-22.0.0.src\build-debug
-cd C:\Users\Andy\clang-22.0.0.src\build-debug
-"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-debug -DCMAKE_PREFIX_PATH=C:\Users\andy\llvm+clang+lld-22.0.0-x86_64-windows-msvc-debug -DCMAKE_BUILD_TYPE=Debug -DLLVM_USE_CRT_DEBUG=MTd
+mkdir C:\Users\Andy\clang-23.0.0.src\build-debug
+cd C:\Users\Andy\clang-23.0.0.src\build-debug
+"c:\Program Files\CMake\bin\cmake.exe" .. -Thost=x64 -G "Visual Studio 16 2019" -A x64 -DCMAKE_INSTALL_PREFIX=C:\Users\andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-debug -DCMAKE_PREFIX_PATH=C:\Users\andy\llvm+clang+lld-23.0.0-x86_64-windows-msvc-debug -DCMAKE_BUILD_TYPE=Debug -DLLVM_USE_CRT_DEBUG=MTd
 msbuild /m INSTALL.vcxproj
 ```
 
@@ -371,14 +376,14 @@ This is the generally recommended approach.
 
 ```sh
 cd ~/Downloads
-git clone --depth 1 --branch release/22.x https://github.com/llvm/llvm-project llvm-project-22
-cd llvm-project-22
-git checkout release/22.x
+git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project llvm-project-23
+cd llvm-project-23
+git checkout release/23.x
 
 mkdir build-release
 cd build-release
 cmake ../llvm \
-  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm22-assert \
+  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm23-assert \
   -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_PROJECTS="lld;clang" \
   -DLLVM_ENABLE_LIBXML2=OFF \
@@ -399,16 +404,16 @@ others are in Release mode.
 
 ```sh
 cd ~/Downloads
-git clone --depth 1 --branch release/22.x https://github.com/llvm/llvm-project llvm-project-22
-cd llvm-project-22
-git checkout release/22.x
+git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project llvm-project-23
+cd llvm-project-23
+git checkout release/23.x
 
 # LLVM
 mkdir llvm/build-debug
 cd llvm/build-debug
 cmake .. \
-  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm22-debug \
-  -DCMAKE_PREFIX_PATH=$HOME/local/llvm22-debug \
+  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm23-debug \
+  -DCMAKE_PREFIX_PATH=$HOME/local/llvm23-debug \
   -DCMAKE_BUILD_TYPE=Debug \
   -DLLVM_ENABLE_LIBXML2=OFF \
   -DLLVM_ENABLE_TERMINFO=OFF \
@@ -422,8 +427,8 @@ cd ../..
 mkdir lld/build-debug
 cd lld/build-debug
 cmake .. \
-  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm22-debug \
-  -DCMAKE_PREFIX_PATH=$HOME/local/llvm22-debug \
+  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm23-debug \
+  -DCMAKE_PREFIX_PATH=$HOME/local/llvm23-debug \
   -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_PARALLEL_LINK_JOBS=1 \
   -DCMAKE_CXX_STANDARD=17 \
@@ -435,8 +440,8 @@ cd ../..
 mkdir clang/build-debug
 cd clang/build-debug
 cmake .. \
-  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm22-debug \
-  -DCMAKE_PREFIX_PATH=$HOME/local/llvm22-debug \
+  -DCMAKE_INSTALL_PREFIX=$HOME/local/llvm23-debug \
+  -DCMAKE_PREFIX_PATH=$HOME/local/llvm23-debug \
   -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_PARALLEL_LINK_JOBS=1 \
   -DLLVM_INCLUDE_TESTS=OFF \
@@ -446,8 +451,8 @@ cd ../..
 ```
 
 Then add to your Zig CMake line that you got from the README.md:
-`-DCMAKE_PREFIX_PATH=$HOME/local/llvm22-debug` or
-`-DCMAKE_PREFIX_PATH=$HOME/local/llvm22-assert` depending on whether you want
+`-DCMAKE_PREFIX_PATH=$HOME/local/llvm23-debug` or
+`-DCMAKE_PREFIX_PATH=$HOME/local/llvm23-assert` depending on whether you want
 Debug or Release LLVM.
 
 
@@ -457,10 +462,12 @@ Debug or Release LLVM.
 
 [Join a community](https://ziglang.org/community/).
 
+[Mind the Code of Conduct](https://ziglang.org/code-of-conduct/).
+
 Zig is Free and Open Source Software. We welcome bug reports and patches from
 everyone. However, keep in mind that Zig governance is BDFN (Benevolent
 Dictator For Now) which means that Andrew Kelley has final say on the design
-and implementation of everything.
+and implementation of everything... for now.
 
 ### Make Software With Zig
 
@@ -483,18 +490,6 @@ conference, or do either of those things for your project which uses Zig.
 Programming languages live and die based on the pulse of their ecosystems. The
 more people involved, the more we can build great things upon each other's
 abstractions.
-
-### Strict No LLM / No AI Policy
-
-No LLMs for issues.
-
-No LLMs for patches / pull requests.
-
-No LLMs for comments on the bug tracker, including translation.
-
-English is encouraged, but not required. You are welcome to post in your native
-language and rely on others to have their own translation tools of choice to
-interpret your words.
 
 ### Find a Contributor Friendly Issue
 
@@ -569,7 +564,7 @@ minutes, and this is a good enough amount of testing before making a pull
 request.
 
 Another example is choosing a different set of things to test. For example,
-`test-std` instead of `test` will only run the standard library tests, and
+`test-std` instead of `test` will only run the standard module tests, and
 not the other ones. Combining this suggestion with the previous one, you could
 do this:
 
@@ -577,16 +572,16 @@ do this:
 stage4/bin/zig build test-std -Dskip-release
 ```
 
-This will run only the standard library tests in debug mode for all targets.
+This will run only the standard module tests in debug mode for all targets.
 It will cross-compile the tests for non-native targets but not run them.
 
 When making changes to the compiler source code, the most helpful test step to
 run is `test-behavior`. When editing documentation it is `docs`. You can find
 this information and more in the `zig build --help` menu.
 
-#### Directly Testing the Standard Library with `zig test`
+#### Directly Testing the Standard Module with `zig test`
 
-This command will run the standard library tests with only the native target
+This command will run the standard module tests with only the native target
 configuration and is estimated to complete in 3 minutes:
 
 ```sh
@@ -622,7 +617,7 @@ stage3/bin/zig test ../lib/std/std.zig
 The Linux CI server additionally has qemu installed and sets `-fqemu`.
 This provides test coverage for, e.g. aarch64 even on x86_64 machines. It's
 recommended for Linux users to install qemu and enable this testing option
-when editing the standard library or anything related to a non-native
+when editing the standard module or anything related to a non-native
 architecture.
 
 QEMU packages provided by some system package managers (such as Debian) may be
@@ -645,16 +640,16 @@ CI machines provide coverage for these.
 #### Testing Windows from a Linux Machine with Wine
 
 When developing on Linux, another option is available to you: `-fwine`.
-This will enable running behavior tests and std lib tests with Wine. It's
-recommended for Linux users to install Wine and enable this testing option
-when editing the standard library or anything Windows-related.
+This will enable running behavior tests and standard module tests with Wine.
+It's recommended for Linux users to install Wine and enable this testing option
+when editing the standard module or anything Windows-related.
 
 #### Testing WebAssembly using wasmtime
 
 If you have [wasmtime](https://wasmtime.dev/) installed, take advantage of the
 `-fwasmtime` flag which will enable running WASI behavior tests and std
 lib tests. It's recommended for all users to install wasmtime and enable this
-testing option when editing the standard library and especially anything
+testing option when editing the standard module and especially anything
 WebAssembly-related.
 
 ### Improving Translate-C
@@ -708,15 +703,15 @@ These artifacts are produced by the compiler when `-femit-docs` is passed.
 
 #### Making Changes
 
-The command `zig std` spawns an HTTP server that provides all the assets
-mentioned above specifically for the standard library.
+The command `zig doc std` spawns an HTTP server that provides all the assets
+mentioned above specifically for the standard module.
 
 The server creates the requested files on the fly, including rebuilding
 `main.wasm` if any of its source files changed, and constructing `sources.tar`,
 meaning that any source changes to the documented files, or to the autodoc
 system itself are immediately reflected when viewing docs.
 
-This means you can test changes to Zig standard library documentation, as well
+This means you can test changes to Zig standard module documentation, as well
 as autodocs functionality, by pressing refresh in the browser.
 
 Prefixing the URL with `/debug` results in a debug build of `main.wasm`.
@@ -733,13 +728,13 @@ This makes debugging Zig WebAssembly code a breeze.
 #### The Sources Tarball
 
 The system expects the top level of `sources.tar` to be the set of modules
-documented. So for the Zig standard library you would do this:
+documented. So for the Zig standard module you would do this:
 `tar cf std.tar std/`. Don't compress it; the idea is to rely on HTTP
 compression.
 
 Any files that are not `.zig` source files will be ignored by `main.wasm`,
 however, those files will take up wasted space in the tar file. For the
-standard library, use the set of files that zig installs to when running `zig
+standard module, use the set of files that zig installs to when running `zig
 build`, which is the same as the set of files that are provided on
 ziglang.org/download.
 
@@ -747,7 +742,7 @@ If the system doesn't find a file named "foo/root.zig" or "foo/foo.zig", it
 will use the first file in the tar as the module root.
 
 You don't typically need to create `sources.tar` yourself, since it is lazily
-provided by the `zig std` HTTP server as well as produced by `-femit-docs`.
+provided by the `zig doc std` HTTP server as well as produced by `-femit-docs`.
 
 
 ## Testing Zig Code With LLDB
@@ -782,7 +777,7 @@ If you will be debugging the Zig compiler itself, or if you will be debugging
 any project compiled with Zig's LLVM backend (not recommended with the LLDB
 fork, prefer vanilla LLDB with a version that matches the version of LLVM that
 Zig is using), you can get a better debugging experience by using
-[`lldb/pretty_printers.py`](https://codeberg.org/ziglang/zig/src/branch/master/lib/lldb/pretty_printers.py)
+[`lldb/pretty_printers.py`](lib/lldb/pretty_printers.py)
 which is included in Zig's installed lib dir.
 
 Put this line in `~/.lldbinit`:

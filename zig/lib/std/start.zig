@@ -6,13 +6,13 @@ const native_os = builtin.os.tag;
 const is_wasm = native_arch.isWasm();
 
 const std = @import("std.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const uefi = std.os.uefi;
 const elf = std.elf;
 
 const root = @import("root");
 
-const start_sym_name = if (native_arch.isMIPS()) "__start" else "_start";
+const start_sym_name = if (native_arch.isMips()) "__start" else "_start";
 
 comptime {
     // No matter what, we import the root file, so that any export, test, comptime
@@ -29,49 +29,54 @@ comptime {
             }
         }
     } else if (builtin.output_mode == .Exe or @hasDecl(root, "main")) {
-        if (builtin.link_libc and @hasDecl(root, "main")) {
+        if (builtin.link_libc and (@hasDecl(root, "main") or std.os.requiresLibC())) {
             if (is_wasm) {
                 @export(&mainWithoutEnv, .{ .name = "__main_argc_argv" });
             } else if (!@typeInfo(@TypeOf(root.main)).@"fn".attrs.@"callconv".eql(.c)) {
                 @export(&main, .{ .name = "main" });
             }
-        } else if (native_os == .windows and builtin.link_libc and @hasDecl(root, "wWinMain")) {
-            if (!@typeInfo(@TypeOf(root.wWinMain)).@"fn".attrs.@"callconv".eql(.c)) {
-                @export(&wWinMain, .{ .name = "wWinMain" });
-            }
-        } else if (native_os == .windows) {
-            if (!@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
-                !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
-            {
-                @export(&WinStartup, .{ .name = "wWinMainCRTStartup" });
-            } else if (@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
-                !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
-            {
-                @compileError("WinMain not supported; declare wWinMain or main instead");
-            } else if (@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup") and
-                !@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup"))
-            {
-                @export(&wWinMainCRTStartup, .{ .name = "wWinMainCRTStartup" });
-            }
-        } else if (native_os == .uefi) {
-            if (!@hasDecl(root, "EfiMain")) @export(&EfiMain, .{ .name = "EfiMain" });
-        } else if (native_os == .wasi) {
-            const wasm_start_sym = switch (builtin.wasi_exec_model) {
-                .reactor => "_initialize",
-                .command => "_start",
-            };
-            if (!@hasDecl(root, wasm_start_sym) and @hasDecl(root, "main")) {
+        } else switch (native_os) {
+            .windows => {
+                if (builtin.link_libc and @hasDecl(root, "wWinMain")) {
+                    if (!@typeInfo(@TypeOf(root.wWinMain)).@"fn".attrs.@"callconv".eql(.c)) {
+                        @export(&wWinMain, .{ .name = "wWinMain" });
+                    }
+                } else if (!@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
+                    !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
+                {
+                    @export(&WinStartup, .{ .name = "wWinMainCRTStartup" });
+                } else if (@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
+                    !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
+                {
+                    @compileError("WinMain not supported; declare wWinMain or main instead");
+                } else if (@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup") and
+                    !@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup"))
+                {
+                    @export(&wWinMainCRTStartup, .{ .name = "wWinMainCRTStartup" });
+                }
+            },
+
+            .uefi => {
+                if (!@hasDecl(root, "EfiMain")) @export(&EfiMain, .{ .name = "EfiMain" });
+            },
+            .wasi => {
+                const wasm_start_sym = switch (builtin.wasi_exec_model) {
+                    .reactor => "_initialize",
+                    .command => "_start",
+                };
+                if (!@hasDecl(root, wasm_start_sym) and @hasDecl(root, "main")) {
+                    // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
+                    // case it's not required to provide an entrypoint such as main.
+                    @export(&startWasi, .{ .name = wasm_start_sym });
+                }
+            },
+            .freestanding => if (is_wasm) {
                 // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
                 // case it's not required to provide an entrypoint such as main.
-                @export(&startWasi, .{ .name = wasm_start_sym });
-            }
-        } else if (is_wasm and native_os == .freestanding) {
-            // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
-            // case it's not required to provide an entrypoint such as main.
-            if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main")) @export(&wasm_freestanding_start, .{ .name = start_sym_name });
-        } else switch (native_os) {
+                if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main"))
+                    @export(&wasm_freestanding_start, .{ .name = start_sym_name });
+            },
             .other,
-            .freestanding,
             .vulkan,
             .opengl,
             .opencl,
@@ -85,10 +90,10 @@ comptime {
             .psp,
             .vita,
             => {},
-            .esp32, .esp32s2, .esp32s3, .esp8266,
-            .esp32c2, .esp32c3, .esp32c5, .esp32c6, .esp32c61,
-            .esp32h2, .esp32h21, .esp32h4, .esp32p4, .esp32s31 => {},
-            else => if (!@hasDecl(root, start_sym_name)) @export(&_start, .{ .name = start_sym_name }),
+            .esp32, .esp32s2, .esp32s3, .esp8266, .esp32c2, .esp32c3, .esp32c5, .esp32c6, .esp32c61, .esp32h2, .esp32h21, .esp32h4, .esp32p4, .esp32s31 => {},
+
+            else => if (builtin.link_mode == .static and !@hasDecl(root, start_sym_name))
+                @export(&staticNoLibcEntry, .{ .name = start_sym_name }),
         }
     }
 }
@@ -165,7 +170,7 @@ fn EfiMain(handle: uefi.Handle, system_table: *uefi.tables.SystemTable) callconv
     }
 }
 
-fn _start() callconv(.naked) noreturn {
+fn staticNoLibcEntry() callconv(.naked) noreturn {
     // TODO set Top of Stack on non x86_64-plan9
     if (native_os == .plan9 and native_arch == .x86_64) {
         // from /sys/src/libc/amd64/main9.s
@@ -177,7 +182,7 @@ fn _start() callconv(.naked) noreturn {
     // This is the first userspace frame. Prevent DWARF-based unwinders from unwinding further. We
     // prevent FP-based unwinders from unwinding further by zeroing the register below.
     if (builtin.unwind_tables != .none or !builtin.strip_debug_info) asm volatile (switch (native_arch) {
-            .aarch64, .aarch64_be => ".cfi_undefined lr",
+            .aarch64, .aarch64be => ".cfi_undefined lr",
             .alpha => ".cfi_undefined $26",
             .arc, .arceb => ".cfi_undefined blink",
             .arm, .armeb, .thumb, .thumbeb => "", // https://github.com/llvm/llvm-project/issues/115891
@@ -191,7 +196,25 @@ fn _start() callconv(.naked) noreturn {
             .m68k => ".cfi_undefined %%pc",
             .m88k => ".cfi_undefined %%r1",
             .microblaze, .microblazeel => "", // No CFI support.
-            .mips, .mipsel, .mips64, .mips64el => ".cfi_undefined $ra",
+            .mips,
+            .mipsel,
+            .mipsf32,
+            .mipsf32el,
+            .mipsf64,
+            .mipsf64el,
+            .mipsf64n8,
+            .mipsf64n8el,
+            .mipsn8,
+            .mipsn8el,
+            .mipsr6,
+            .mipsr6el,
+            .mips64,
+            .mips64el,
+            .mips64n8,
+            .mips64n8el,
+            .mips64r6,
+            .mips64r6el,
+            => ".cfi_undefined $ra",
             .or1k => ".cfi_undefined 9",
             .powerpc, .powerpcle, .powerpc64, .powerpc64le => ".cfi_undefined lr",
             .riscv32, .riscv32be, .riscv64, .riscv64be => if (builtin.zig_backend == .stage2_riscv64)
@@ -208,7 +231,7 @@ fn _start() callconv(.naked) noreturn {
         });
 
     // Move this to the riscv prong below when this is resolved: https://github.com/ziglang/zig/issues/20918
-    if (builtin.cpu.arch.isRISCV() and builtin.zig_backend != .stage2_riscv64) asm volatile (
+    if (builtin.cpu.arch.isRiscv() and builtin.zig_backend != .stage2_riscv64) asm volatile (
         \\ .weak __global_pointer$
         \\ .hidden __global_pointer$
         \\ .option push
@@ -263,7 +286,7 @@ fn _start() callconv(.naked) noreturn {
             \\ pushl %%eax
             \\ calll %[posixCallMainAndExit:P]
             ,
-            .aarch64, .aarch64_be =>
+            .aarch64, .aarch64be =>
             \\ mov fp, #0
             \\ mov lr, #0
             \\ mov x0, sp
@@ -403,7 +426,19 @@ fn _start() callconv(.naked) noreturn {
             \\ andi r1, r1, -4
             \\ bri %[posixCallMainAndExit]
             ,
-            .mips, .mipsel =>
+            .mips,
+            .mipsel,
+            .mipsf32,
+            .mipsf32el,
+            .mipsf64,
+            .mipsf64el,
+            .mipsf64n8,
+            .mipsf64n8el,
+            .mipsn8,
+            .mipsn8el,
+            .mipsr6,
+            .mipsr6el,
+            =>
             \\ move $fp, $zero
             \\ bal 1f
             \\ .gpword .
@@ -422,8 +457,13 @@ fn _start() callconv(.naked) noreturn {
             \\ subu $sp, $sp, 16
             \\ jr $t9
             ,
-            .mips64, .mips64el => switch (builtin.abi) {
-                .gnuabin32, .muslabin32, .abin32 =>
+            .mips64,
+            .mips64el,
+            .mips64n8,
+            .mips64n8el,
+            .mips64r6,
+            .mips64r6el,
+            => if (builtin.target.abi.isN32())
                 \\ move $fp, $zero
                 \\ bal 1f
                 \\ .gpword .
@@ -439,8 +479,7 @@ fn _start() callconv(.naked) noreturn {
                 \\ and $sp, -16
                 \\ subu $sp, $sp, 16
                 \\ jr $t9
-                ,
-                else =>
+            else
                 \\ move $fp, $zero
                 // This is needed because early MIPS versions don't support misaligned loads. Without
                 // this directive, the hidden `nop` inserted to fill the delay slot after `bal` would
@@ -460,8 +499,7 @@ fn _start() callconv(.naked) noreturn {
                 \\ and $sp, -16
                 \\ dsubu $sp, $sp, 16
                 \\ jr $t9
-                ,
-            },
+            ,
             .powerpc, .powerpcle =>
             // Set up the initial stack frame, and clear the back chain pointer.
             // r1 = SP, r31 = FP
@@ -477,8 +515,8 @@ fn _start() callconv(.naked) noreturn {
             .powerpc64, .powerpc64le =>
             // Set up the ToC and initial stack frame, and clear the back chain pointer.
             // r1 = SP, r2 = ToC, r31 = FP
-            \\ addis 2, 12, .TOC. - %[_start]@ha
-            \\ addi 2, 2, .TOC. - %[_start]@l
+            \\ addis 2, 12, .TOC. - %[staticNoLibcEntry]@ha
+            \\ addi 2, 2, .TOC. - %[staticNoLibcEntry]@l
             \\ mr 3, 1
             \\ clrrdi 1, 1, 4
             \\ li 0, 0
@@ -559,7 +597,7 @@ fn _start() callconv(.naked) noreturn {
             else => @compileError("unsupported arch"),
         }
         :
-        : [_start] "X" (&_start),
+        : [staticNoLibcEntry] "X" (&staticNoLibcEntry),
           [posixCallMainAndExit] "X" (&posixCallMainAndExit),
     );
 }
@@ -599,6 +637,12 @@ fn wWinMain(hInstance: *anyopaque, hPrevInstance: ?*anyopaque, pCmdLine: [*:0]u1
     return root.wWinMain(@ptrCast(hInstance), @ptrCast(hPrevInstance), pCmdLine, @intCast(nCmdShow));
 }
 
+/// Provided by compiler-rt.
+extern var __zig_elf_auxv: [*]std.elf.Auxv;
+
+/// Provided by compiler-rt.
+extern fn __zig_elf_static_tls_init(phdrs: [*]elf.ElfN.Phdr, phnum: usize) void;
+
 fn posixCallMainAndExit(argc_argv_ptr: [*]usize) callconv(.c) noreturn {
     // We're not ready to panic until thread local storage is initialized.
     @setRuntimeSafety(false);
@@ -616,7 +660,7 @@ fn posixCallMainAndExit(argc_argv_ptr: [*]usize) callconv(.c) noreturn {
     const auxv: [*]elf.Auxv = @ptrCast(@alignCast(envp.ptr + envp_count + 1));
 
     var at_hwcap: usize = 0;
-    const phdrs = init: {
+    const phdrs: [*]elf.ElfN.Phdr, const phnum: usize = init: {
         var i: usize = 0;
         var at_phdr: usize = 0;
         var at_phnum: usize = 0;
@@ -628,43 +672,28 @@ fn posixCallMainAndExit(argc_argv_ptr: [*]usize) callconv(.c) noreturn {
                 else => continue,
             }
         }
-        break :init @as([*]elf.ElfN.Phdr, @ptrFromInt(at_phdr))[0..at_phnum];
+        break :init .{ @ptrFromInt(at_phdr), at_phnum };
     };
 
     // Apply the initial relocations as early as possible in the startup process. We cannot
     // make calls yet on some architectures (e.g. MIPS) *because* they haven't been applied yet,
     // so this must be fully inlined.
-    if (builtin.link_mode == .static and builtin.position_independent_executable) {
-        @call(.always_inline, std.pie.relocate, .{phdrs});
+    if (builtin.position_independent_executable) {
+        @call(.always_inline, std.pie.relocate, .{phdrs[0..phnum]});
     }
 
     if (native_os == .linux) {
         // This must be done after PIE relocations have been applied or we may crash
         // while trying to access the global variable (happens on MIPS at least).
-        std.os.linux.elf_aux_maybe = auxv;
+        __zig_elf_auxv = auxv;
 
-        if (!builtin.single_threaded) {
-            // ARMv6 targets (and earlier) have no support for TLS in hardware.
-            // FIXME: Elide the check for targets >= ARMv7 when the target feature API
-            // becomes less verbose (and more usable).
-            if (comptime native_arch.isArm()) {
-                if (at_hwcap & std.os.linux.HWCAP.TLS == 0) {
-                    // FIXME: Make __aeabi_read_tp call the kernel helper kuser_get_tls
-                    // For the time being use a simple trap instead of a @panic call to
-                    // keep the binary bloat under control.
-                    @trap();
-                }
-            }
-
-            // Initialize the TLS area.
-            std.os.linux.tls.initStatic(phdrs);
-        }
+        if (!builtin.single_threaded) __zig_elf_static_tls_init(phdrs, phnum);
 
         // The way Linux executables represent stack size is via the PT.GNU_STACK
         // program header. However the kernel does not recognize it; it always gives 8 MiB.
         // Here we look for the stack size in our program headers and use setrlimit
         // to ask for more stack space.
-        expandStackSize(phdrs);
+        expandStackSize(phdrs[0..phnum]);
     }
 
     const opt_init_array_start = @extern([*]const *const fn () callconv(.c) void, .{
@@ -760,7 +789,7 @@ fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) cal
 fn mainWithoutEnv(c_argc: c_int, c_argv: [*][*:0]c_char) callconv(.c) c_int {
     const argv = @as([*][*:0]u8, @ptrCast(c_argv))[0..@intCast(c_argc)];
     const environ: [:null]?[*:0]u8 = switch (builtin.os.tag) {
-        .wasi, .emscripten => environ: {
+        .emscripten => environ: {
             const c_environ = std.c.environ;
             var env_count: usize = 0;
             while (c_environ[env_count] != null) : (env_count += 1) {}

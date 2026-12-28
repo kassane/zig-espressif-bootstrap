@@ -26,6 +26,7 @@ pub fn legalizeFeatures(_: *const std.Target) ?*const Air.Legalize.Features {
         .soft_f32,
         .soft_f64,
         .soft_f80,
+        .soft_f128,
     });
 }
 
@@ -51,9 +52,10 @@ pub fn generate(
     var isel: Select = .{
         .pt = pt,
         .target = &mod.resolved_target.result,
-        .opt_mode = mod.optimize_mode,
+        .optimize = mod.optimize_mode,
         .air = air.*,
         .nav_index = zcu.funcInfo(func_index).owner_nav,
+        .no_builtin = mod.no_builtin,
     };
     defer isel.deinit();
     assert(try isel.active_blocks.fetchPut(gpa, Select.Block.main, .{ .target_label = 0 }) == null);
@@ -80,7 +82,7 @@ pub fn generate(
 
     const ret_layout_vi: ?Select.Value.Index = ret: {
         const ret_vi1 = try cc_it1.resolve(.fromInterned(func_type.return_type), true) orelse break :ret null;
-        const ret_vi2 = try cc_it2.resolve(.fromInterned(func_type.return_type), true) orelse unreachable;
+        const ret_vi2 = (try cc_it2.resolve(.fromInterned(func_type.return_type), true)).?;
         ret_vi2.deref(&isel);
         tracking_log.debug("{f} <- %main", .{ret_vi1});
         try isel.live_values.putNoClobber(gpa, Select.Block.main, ret_vi1);
@@ -95,8 +97,8 @@ pub fn generate(
         const param_ty = arg.ty;
         if (arg.zir_param_index >= named_params_len)
             assert(func_type.is_var_args);
-        const param_vi1 = try cc_it1.resolve(param_ty, false) orelse unreachable;
-        const param_vi2 = try cc_it2.resolve(param_ty, false) orelse unreachable;
+        const param_vi1 = (try cc_it1.resolve(param_ty, false)).?;
+        const param_vi2 = (try cc_it2.resolve(param_ty, false)).?;
         tracking_log.debug("{f} <- %{d}", .{ param_vi1, @backingInt(air_inst_index) });
         try isel.live_values.putNoClobber(gpa, air_inst_index, param_vi1);
         try arg_layouts.append(gpa, param_vi2);
@@ -155,7 +157,7 @@ pub fn generate(
 }
 
 const Air = @import("../Air.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const InternPool = @import("../InternPool.zig");
 const link = @import("../link.zig");
 const std = @import("std");

@@ -14,7 +14,7 @@ const Alignment = InternPool.Alignment;
 
 const builtin = @import("builtin");
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const leb = std.leb;
 
 instructions: std.MultiArrayList(Inst).Slice,
@@ -40,7 +40,7 @@ pub const Prologue = extern struct {
     stack_size: u32,
     bottom_stack_local: u32,
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         stack_alignment: Alignment,
         padding: u26 = 0,
     };

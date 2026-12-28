@@ -8,7 +8,7 @@ const native_os = builtin.os.tag;
 const std = @import("std.zig");
 const Io = std.Io;
 const math = std.math;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const posix = std.posix;
 const windows = std.os.windows;
 const testing = std.testing;
@@ -1175,22 +1175,18 @@ const LinuxThreadImpl = struct {
                     : [ptr] "{ebx}" (@intFromPtr(self.mapped.ptr)),
                       [len] "{ecx}" (self.mapped.len),
                 ),
-                .x86_64 => asm volatile (switch (target.abi) {
-                        .gnux32, .muslx32, .x32 =>
+                .x86_64 => asm volatile (if (target.abi.isX32())
                         \\ movl $0x4000000b, %%eax # SYS_munmap
                         \\ syscall
                         \\ movl $0x4000003c, %%eax # SYS_exit
                         \\ xor %%rdi, %%rdi
                         \\ syscall
-                        ,
-                        else =>
+                    else
                         \\ movl $11, %%eax # SYS_munmap
                         \\ syscall
                         \\ movl $60, %%eax # SYS_exit
                         \\ xor %%rdi, %%rdi
                         \\ syscall
-                        ,
-                    }
                     :
                     : [ptr] "{rdi}" (@intFromPtr(self.mapped.ptr)),
                       [len] "{rsi}" (self.mapped.len),
@@ -1205,7 +1201,7 @@ const LinuxThreadImpl = struct {
                     : [ptr] "{r0}" (@intFromPtr(self.mapped.ptr)),
                       [len] "{r1}" (self.mapped.len),
                 ),
-                .aarch64, .aarch64_be => asm volatile (
+                .aarch64, .aarch64be => asm volatile (
                     \\ mov x8, #215 // SYS_munmap
                     \\ svc 0
                     \\ mov x8, #93 // SYS_exit
@@ -1275,7 +1271,19 @@ const LinuxThreadImpl = struct {
                     : [ptr] "{r5}" (@intFromPtr(self.mapped.ptr)),
                       [len] "{r6}" (self.mapped.len),
                 ),
-                .mips, .mipsel => asm volatile (
+                .mips,
+                .mipsel,
+                .mipsf32,
+                .mipsf32el,
+                .mipsf64,
+                .mipsf64el,
+                .mipsf64n8,
+                .mipsf64n8el,
+                .mipsn8,
+                .mipsn8el,
+                .mipsr6,
+                .mipsr6el,
+                => asm volatile (
                     \\ li $v0, 4091 # SYS_munmap
                     \\ syscall
                     \\ li $v0, 4001 # SYS_exit
@@ -1285,22 +1293,24 @@ const LinuxThreadImpl = struct {
                     : [ptr] "{$4}" (@intFromPtr(self.mapped.ptr)),
                       [len] "{$5}" (self.mapped.len),
                 ),
-                .mips64, .mips64el => asm volatile (switch (target.abi) {
-                        .gnuabin32, .muslabin32, .abin32 =>
+                .mips64,
+                .mips64el,
+                .mips64n8,
+                .mips64n8el,
+                .mips64r6,
+                .mips64r6el,
+                => asm volatile (if (target.abi.isN32())
                         \\ li $v0, 6011 # SYS_munmap
                         \\ syscall
                         \\ li $v0, 6058 # SYS_exit
                         \\ li $a0, 0
                         \\ syscall
-                        ,
-                        else =>
+                    else
                         \\ li $v0, 5011 # SYS_munmap
                         \\ syscall
                         \\ li $v0, 5058 # SYS_exit
                         \\ li $a0, 0
                         \\ syscall
-                        ,
-                    }
                     :
                     : [ptr] "{$4}" (@intFromPtr(self.mapped.ptr)),
                       [len] "{$5}" (self.mapped.len),
@@ -1434,6 +1444,15 @@ const LinuxThreadImpl = struct {
         }
     };
 
+    /// Provided by compiler-rt and populated by `std.start`.
+    extern var __zig_elf_static_tls: extern struct {
+        size: usize,
+        alignment: usize,
+    };
+
+    /// Provided by compiler-rt.
+    extern fn __zig_elf_static_tls_fill(area: [*]u8) usize;
+
     fn spawn(config: SpawnConfig, comptime f: anytype, args: anytype) !Impl {
         const page_size = std.heap.pageSize();
         const Args = @TypeOf(args);
@@ -1465,9 +1484,9 @@ const LinuxThreadImpl = struct {
             bytes = std.mem.alignForward(usize, bytes, page_size);
             stack_offset = bytes;
 
-            bytes = std.mem.alignForward(usize, bytes, linux.tls.area_desc.alignment);
+            bytes = std.mem.alignForward(usize, bytes, __zig_elf_static_tls.alignment);
             tls_offset = bytes;
-            bytes += linux.tls.area_desc.size;
+            bytes += __zig_elf_static_tls.size;
 
             bytes = std.mem.alignForward(usize, bytes, @alignOf(Instance));
             instance_offset = bytes;
@@ -1509,12 +1528,14 @@ const LinuxThreadImpl = struct {
         }
 
         // Prepare the TLS segment and prepare a user_desc struct when needed on x86
-        var tls_ptr = linux.tls.prepareArea(mapped[tls_offset..][0..linux.tls.area_desc.size]);
+        var tls_ptr = __zig_elf_static_tls_fill(mapped.ptr + tls_offset);
         var user_desc: if (target.cpu.arch == .x86) linux.user_desc else void = undefined;
         if (target.cpu.arch == .x86) {
             defer tls_ptr = @intFromPtr(&user_desc);
             user_desc = .{
-                .entry_number = linux.tls.area_desc.gdt_entry_number,
+                .entry_number = asm volatile ("movw %%gs, %[sel]"
+                    : [sel] "=r" (-> u16),
+                ) >> 3,
                 .base_addr = tls_ptr,
                 .limit = 0xfffff,
                 .flags = .{

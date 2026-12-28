@@ -8,9 +8,9 @@ fn retAddr() usize {
 test "return address" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     _ = retAddr();
     // TODO: #14938
-    try testing.expectEqual(0, comptime retAddr());
+    try testing.expect(0 == comptime retAddr());
 }

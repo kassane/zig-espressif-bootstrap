@@ -5,7 +5,7 @@ const expect = std.testing.expect;
 test "@memset on array pointers" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemsetArray();
     try comptime testMemsetArray();
@@ -33,7 +33,7 @@ fn testMemsetArray() !void {
 test "@memset preserves array sentinel" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemsetArraySentinel();
     try comptime testMemsetArraySentinel();
@@ -55,7 +55,7 @@ fn testMemsetArraySentinel() !void {
 test "@memset on slices" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try testMemsetSlice();
@@ -90,7 +90,7 @@ fn testMemsetSlice() !void {
 test "memset with bool element" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var buf: [5]bool = undefined;
     @memset(&buf, true);
@@ -101,7 +101,7 @@ test "memset with bool element" {
 test "memset with 1-byte struct element" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct { x: bool };
     var buf: [5]S = undefined;
@@ -113,7 +113,7 @@ test "memset with 1-byte struct element" {
 test "memset with 1-byte array element" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const A = [1]bool;
     var buf: [5]A = undefined;
@@ -126,7 +126,7 @@ test "memset with large array element, runtime known" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const A = [128]u64;
@@ -144,7 +144,7 @@ test "memset with large array element, runtime known" {
 test "memset with large array element, comptime known" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const A = [128]u64;
@@ -161,7 +161,7 @@ test "memset with large array element, comptime known" {
 test "@memset provides result type" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct { x: u32 };
@@ -179,7 +179,7 @@ test "@memset provides result type" {
 test "zero keys with @memset" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Keys = struct {
         up: bool,
@@ -201,7 +201,7 @@ test "@memset with zero-length array" {
 }
 
 test "@memset a global array" {
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         var array_u8: [1]u8 = .{1};
@@ -232,11 +232,62 @@ test "@memset a global array" {
 }
 
 test "@memset array of booleans" {
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         var x: bool = false;
         var y: [1]bool = undefined;
     };
     @memset(&S.y, S.x);
+}
+
+test "@memset a slice with every register in use" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(pad: u64, slice: []u32, values: *const [9]u64) u64 {
+            const v0 = values[0];
+            const v1 = values[1];
+            const v2 = values[2];
+            const v3 = values[3];
+            const v4 = values[4];
+            const v5 = values[5];
+            const v6 = values[6];
+            const v7 = values[7];
+            const v8 = values[8];
+            @memset(slice, 1);
+            return pad +% v0 +% v1 +% v2 +% v3 +% v4 +% v5 +% v6 +% v7 +% v8;
+        }
+    };
+    var array: [3]u32 = @splat(0);
+    const values: [9]u64 = @splat(1);
+    try expect(S.fill(1, &array, &values) == 10);
+    try expect(array[0] == 1 and array[1] == 1 and array[2] == 1);
+}
+
+test "@memset an array field with every register in use" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        const Holder = extern struct { head: u8, array: [3]u32 };
+
+        noinline fn fill(pad: u64, holder: *Holder, keep: u64, values: *const [10]u64) u64 {
+            const v0 = values[0];
+            const v1 = values[1];
+            const v2 = values[2];
+            const v3 = values[3];
+            const v4 = values[4];
+            const v5 = values[5];
+            const v6 = values[6];
+            const v7 = values[7];
+            const v8 = values[8];
+            const v9 = values[9];
+            @memset(&holder.array, 1);
+            return pad +% keep +% v0 +% v1 +% v2 +% v3 +% v4 +% v5 +% v6 +% v7 +% v8 +% v9;
+        }
+    };
+    var holder: S.Holder = .{ .head = 0, .array = @splat(0) };
+    const values: [10]u64 = @splat(1);
+    try expect(S.fill(1, &holder, 1, &values) == 12);
+    try expect(holder.array[0] == 1 and holder.array[1] == 1 and holder.array[2] == 1);
 }

@@ -1,11 +1,12 @@
 //! Generates a list of tokens and a valid corresponding source.
 //! Smithed intertoken content is a non-goal of this.
+const TokenSmith = @This();
 
 const std = @import("../std.zig");
+const assert = std.safety.assert;
 const Smith = std.testing.Smith;
 const Token = std.zig.Token;
 const TokenList = std.zig.Ast.TokenList;
-const TokenSmith = @This();
 
 source_buf: [4096]u8,
 source_len: u32,
@@ -16,7 +17,7 @@ tags_len: u16,
 fn symbolLenWeights(t: *TokenSmith, min: u32, reserve: u32) [2]Smith.Weight {
     @disableInstrumentation();
     const space = @as(u32, t.source_buf.len - 1) - t.source_len - reserve;
-    std.debug.assert(space >= 15);
+    assert(space >= 15);
     return .{
         .rangeAtMost(u32, min, space, 1),
         .rangeAtMost(u32, min, 15, space),
@@ -160,7 +161,7 @@ pub fn gen(smith: *Smith) TokenSmith {
                 var no_period = false;
                 var not_exponent = true;
                 for (t.source_buf[t.source_len..][0..len], 0..) |*c, i| {
-                    const invalid_period = no_period and c.* == '.' or i + 1 == len;
+                    const invalid_period = (no_period and c.* == '.') or i + 1 == len;
                     const is_exponent = c.* == '-' or c.* == '+';
                     const invalid_exponent = not_exponent and is_exponent;
                     const valid_exponent = !not_exponent and is_exponent;
@@ -246,8 +247,9 @@ pub fn list(t: *TokenSmith) TokenList.Slice {
         .ptrs = undefined,
         .len = t.tags_len,
         .capacity = t.tags_len,
+        .pointer_stability = .{},
     };
-    comptime std.debug.assert(slice.ptrs.len == 2);
+    comptime assert(slice.ptrs.len == 2);
     slice.ptrs[@backingInt(TokenList.Field.tag)] = @ptrCast(&t.tag_buf);
     slice.ptrs[@backingInt(TokenList.Field.start)] = @ptrCast(&t.start_buf);
     return slice;

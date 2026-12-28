@@ -14,6 +14,8 @@ const ArrayList = std.ArrayList;
 const fatal = std.process.fatal;
 const Writer = std.Io.Writer;
 
+const issue_descriptions = std.StaticStringMap([]const u8).initComptime(@import("issue_descriptions.zon"));
+
 const max_doc_file_size = 10 * 1024 * 1024;
 
 const obj_ext = builtin.object_format.fileExt(builtin.cpu.arch);
@@ -286,7 +288,7 @@ fn parseError(tokenizer: *Tokenizer, token: Token, comptime fmt: []const u8, arg
 
 fn assertToken(tokenizer: *Tokenizer, token: Token, id: Token.Id) !void {
     if (token.id != id) {
-        return parseError(tokenizer, token, "expected {s}, found {s}", .{ @tagName(id), @tagName(token.id) });
+        return parseError(tokenizer, token, "expected {t}, found {t}", .{ id, token.id });
     }
 }
 
@@ -348,7 +350,7 @@ const Node = union(enum) {
 const Toc = struct {
     nodes: []Node,
     toc: []u8,
-    urls: std.StringHashMap(Token),
+    urls: std.hash_map.String(Token),
 };
 
 const Action = enum {
@@ -357,8 +359,8 @@ const Action = enum {
 };
 
 fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
-    var urls = std.StringHashMap(Token).init(gpa);
-    errdefer urls.deinit();
+    var urls: std.hash_map.String(Token) = .empty;
+    errdefer urls.deinit(gpa);
 
     var header_stack_size: usize = 0;
     var last_action: Action = .open;
@@ -369,8 +371,8 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
 
     const toc = &toc_buf.writer;
 
-    var nodes = std.array_list.Managed(Node).init(gpa);
-    defer nodes.deinit();
+    var nodes: std.ArrayList(Node) = .empty;
+    defer nodes.deinit(gpa);
 
     try toc.writeByte('\n');
 
@@ -385,7 +387,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                 break;
             },
             .content => {
-                try nodes.append(Node{ .Content = tokenizer.buffer[token.start..token.end] });
+                try nodes.append(gpa, .{ .Content = tokenizer.buffer[token.start..token.end] });
             },
             .bracket_open => {
                 const tag_token = try eatToken(tokenizer, .tag_content);
@@ -394,10 +396,10 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                 if (mem.eql(u8, tag_name, "nav")) {
                     _ = try eatToken(tokenizer, .bracket_close);
 
-                    try nodes.append(Node.Nav);
+                    try nodes.append(gpa, .Nav);
                 } else if (mem.eql(u8, tag_name, "builtin")) {
                     _ = try eatToken(tokenizer, .bracket_close);
-                    try nodes.append(Node{ .Builtin = tag_token });
+                    try nodes.append(gpa, .{ .Builtin = tag_token });
                 } else if (mem.eql(u8, tag_name, "header_open")) {
                     _ = try eatToken(tokenizer, .separator);
                     const content_token = try eatToken(tokenizer, .tag_content);
@@ -428,14 +430,14 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                     header_stack_size += 1;
 
                     const urlized = try urlize(gpa, content);
-                    try nodes.append(Node{
-                        .HeaderOpen = HeaderOpen{
+                    try nodes.append(gpa, .{
+                        .HeaderOpen = .{
                             .name = content,
                             .url = urlized,
                             .n = header_stack_size + 1, // highest-level section headers start at h2
                         },
                     });
-                    if (try urls.fetchPut(urlized, tag_token)) |kv| {
+                    if (try urls.fetchPut(gpa, urlized, tag_token)) |kv| {
                         parseError(tokenizer, tag_token, "duplicate header url: #{s}", .{urlized}) catch {};
                         parseError(tokenizer, kv.value, "other tag here", .{}) catch {};
                         return error.ParseError;
@@ -469,23 +471,24 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                         last_action = .close;
                     }
                 } else if (mem.eql(u8, tag_name, "see_also")) {
-                    var list = std.array_list.Managed(SeeAlsoItem).init(gpa);
-                    errdefer list.deinit();
+                    var list: std.ArrayList(SeeAlsoItem) = .empty;
+                    errdefer list.deinit(gpa);
 
                     while (true) {
                         const see_also_tok = tokenizer.next();
                         switch (see_also_tok.id) {
                             .tag_content => {
                                 const content = tokenizer.buffer[see_also_tok.start..see_also_tok.end];
-                                try list.append(SeeAlsoItem{
+                                try list.append(gpa, .{
                                     .name = content,
                                     .token = see_also_tok,
                                 });
                             },
                             .separator => {},
                             .bracket_close => {
-                                try nodes.ensureUnusedCapacity(1);
-                                nodes.appendAssumeCapacity(.{ .SeeAlso = try list.toOwnedSlice() });
+                                try nodes.ensureUnusedCapacity(gpa, 1);
+                                const owned_list = try list.toOwnedSlice(gpa);
+                                nodes.appendAssumeCapacity(.{ .SeeAlso = owned_list });
                                 break;
                             },
                             else => return parseError(tokenizer, see_also_tok, "invalid see_also token", .{}),
@@ -509,8 +512,8 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                         }
                     };
 
-                    try nodes.append(Node{
-                        .Link = Link{
+                    try nodes.append(gpa, .{
+                        .Link = .{
                             .url = try urlize(gpa, url_name),
                             .name = name,
                             .token = name_tok,
@@ -520,7 +523,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                     _ = try eatToken(tokenizer, .separator);
                     const name_tok = try eatToken(tokenizer, .tag_content);
                     _ = try eatToken(tokenizer, .bracket_close);
-                    try nodes.append(.{
+                    try nodes.append(gpa, .{
                         .Code = .{
                             .name = tokenizer.buffer[name_tok.start..name_tok.end],
                             .token = name_tok,
@@ -528,7 +531,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                     });
                 } else if (mem.eql(u8, tag_name, "grammar")) {
                     _ = try eatToken(tokenizer, .bracket_close);
-                    try nodes.append(.Grammar);
+                    try nodes.append(gpa, .Grammar);
                 } else if (mem.eql(u8, tag_name, "syntax")) {
                     _ = try eatToken(tokenizer, .bracket_close);
                     const content_tok = try eatToken(tokenizer, .content);
@@ -544,7 +547,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                         );
                     }
                     _ = try eatToken(tokenizer, .bracket_close);
-                    try nodes.append(Node{ .InlineSyntax = content_tok });
+                    try nodes.append(gpa, .{ .InlineSyntax = content_tok });
                 } else if (mem.eql(u8, tag_name, "shell_samp")) {
                     _ = try eatToken(tokenizer, .bracket_close);
                     const content_tok = try eatToken(tokenizer, .content);
@@ -560,7 +563,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                         );
                     }
                     _ = try eatToken(tokenizer, .bracket_close);
-                    try nodes.append(Node{ .Shell = content_tok });
+                    try nodes.append(gpa, .{ .Shell = content_tok });
                 } else if (mem.eql(u8, tag_name, "syntax_block")) {
                     _ = try eatToken(tokenizer, .separator);
                     const source_type_tok = try eatToken(tokenizer, .tag_content);
@@ -606,7 +609,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
                         }
                         _ = try eatToken(tokenizer, .bracket_close);
                     };
-                    try nodes.append(Node{ .SyntaxBlock = SyntaxBlock{ .source_type = source_type, .name = name, .source_token = source_token } });
+                    try nodes.append(gpa, .{ .SyntaxBlock = SyntaxBlock{ .source_type = source_type, .name = name, .source_token = source_token } });
                 } else {
                     return parseError(tokenizer, tag_token, "unrecognized tag name: {s}", .{tag_name});
                 }
@@ -615,7 +618,7 @@ fn genToc(gpa: Allocator, tokenizer: *Tokenizer) !Toc {
         }
     }
 
-    const nodes_slice = try nodes.toOwnedSlice();
+    const nodes_slice = try nodes.toOwnedSlice(gpa);
     errdefer gpa.free(nodes_slice);
     const toc_slice = try toc_buf.toOwnedSlice();
     errdefer gpa.free(toc_slice);
@@ -647,7 +650,7 @@ fn urlize(gpa: Allocator, input: []const u8) ![]u8 {
 
 fn escapeHtml(gpa: Allocator, input: []const u8) ![]u8 {
     var buf: std.Io.Writer.Allocating = .init(gpa);
-    defer buf.deinit(gpa);
+    defer buf.deinit();
 
     try writeEscaped(&buf.writer, input);
     return try buf.toOwnedSlice();
@@ -735,6 +738,7 @@ fn tokenizeAndPrintRaw(
             .keyword_align,
             .keyword_and,
             .keyword_asm,
+            .keyword_bitpack,
             .keyword_break,
             .keyword_catch,
             .keyword_comptime,
@@ -1006,7 +1010,7 @@ fn printShell(out: *Writer, shell_content: []const u8, escape: bool) !void {
 }
 
 fn genHtml(
-    allocator: Allocator,
+    arena: Allocator,
     io: Io,
     tokenizer: *Tokenizer,
     toc: *Toc,
@@ -1031,7 +1035,7 @@ fn genHtml(
             .Builtin => |tok| {
                 try out.writeAll("<figure><figcaption class=\"zig-cap\"><cite>@import(\"builtin\")</cite></figcaption><pre>");
                 const builtin_code = @embedFile("builtin"); // 😎
-                try tokenizeAndPrintRaw(allocator, tokenizer, out, tok, builtin_code);
+                try tokenizeAndPrintRaw(arena, tokenizer, out, tok, builtin_code);
                 try out.writeAll("</pre></figure>");
             },
             .HeaderOpen => |info| {
@@ -1041,46 +1045,66 @@ fn genHtml(
                 );
             },
             .SeeAlso => |items| {
-                try out.writeAll("<p>See also:</p><ul>\n");
+                try out.writeAll("<p>Related:</p><ul>\n");
                 for (items) |item| {
-                    const url = try urlize(allocator, item.name);
-                    if (!toc.urls.contains(url)) {
-                        return parseError(tokenizer, item.token, "url not found: {s}", .{url});
+                    if (std.fmt.parseUnsigned(u32, item.name, 10)) |number| {
+                        const unescaped_desc = issue_descriptions.get(item.name) orelse {
+                            return parseError(tokenizer, item.token, "missing issue description in issue_descriptions.zon for {q}", .{
+                                item.name,
+                            });
+                        };
+                        const issue_desc = try escapeHtml(arena, unescaped_desc);
+                        if (number <= 30000) {
+                            try out.print("<li><a href=\"https://github.com/ziglang/zig/issues/{d}\">open issue #{d}: {s}</a></li>\n", .{
+                                number, number, issue_desc,
+                            });
+                        } else {
+                            try out.print("<li><a href=\"https://codeberg.org/ziglang/zig/issues/{d}\">open issue #{d}: {s}</a></li>\n", .{
+                                number, number, issue_desc,
+                            });
+                        }
+                    } else |number_parse_err| {
+                        const url = try urlize(arena, item.name);
+                        if (toc.urls.contains(url)) {
+                            try out.print("<li><a href=\"#{s}\">{s}</a></li>\n", .{ url, item.name });
+                        } else {
+                            return parseError(tokenizer, item.token, "{q} not found as a heading and also cannot be parsed as an integer ({t})", .{
+                                url, number_parse_err,
+                            });
+                        }
                     }
-                    try out.print("<li><a href=\"#{s}\">{s}</a></li>\n", .{ url, item.name });
                 }
                 try out.writeAll("</ul>\n");
             },
             .InlineSyntax => |content_tok| {
-                try tokenizeAndPrint(allocator, tokenizer, out, content_tok);
+                try tokenizeAndPrint(arena, tokenizer, out, content_tok);
             },
             .Shell => |content_tok| {
                 const raw_shell_content = tokenizer.buffer[content_tok.start..content_tok.end];
                 try printShell(out, raw_shell_content, true);
             },
             .SyntaxBlock => |syntax_block| {
-                try printSourceBlock(allocator, tokenizer, out, syntax_block, null);
+                try printSourceBlock(arena, tokenizer, out, syntax_block, null);
             },
             .Code => |code| {
-                const out_basename = try std.fmt.allocPrint(allocator, "{s}.out", .{
-                    Dir.path.stem(code.name),
-                });
-                defer allocator.free(out_basename);
+                const without_ext = code.name[0 .. code.name.len - Dir.path.extension(code.name).len];
+                const out_basename = try arena.print("{s}.out", .{without_ext});
+                defer arena.free(out_basename);
 
                 const out_path: Path = .{
                     .root_dir = code_dir.root_dir,
                     .sub_path = out_basename,
                 };
 
-                const contents = out_path.root_dir.handle.readFileAlloc(io, out_path.sub_path, allocator, .unlimited) catch |err| {
+                const contents = out_path.root_dir.handle.readFileAlloc(io, out_path.sub_path, arena, .unlimited) catch |err| {
                     return parseError(tokenizer, code.token, "failed opening {f}: {t}", .{ out_path, err });
                 };
-                defer allocator.free(contents);
+                defer arena.free(contents);
 
                 try out.writeAll(contents);
             },
             .Grammar => {
-                try printSourceBlock(allocator, tokenizer, out, .{
+                try printSourceBlock(arena, tokenizer, out, .{
                     .source_type = .peg,
                     .name = "grammar.peg",
                     .source_token = undefined,

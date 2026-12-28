@@ -11,7 +11,7 @@ const testing = std.testing;
 const Allocator = mem.Allocator;
 const Sha1 = std.crypto.hash.Sha1;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 /// The ID of a Git object.
 pub const Oid = union(Format) {
@@ -337,7 +337,7 @@ pub const Repository = struct {
             if (iterator.pos == iterator.data.len) return null;
 
             const mode_end = mem.findScalarPos(u8, iterator.data, iterator.pos, ' ') orelse return error.InvalidTree;
-            const mode: packed struct {
+            const mode: bitpack struct {
                 permission: u9,
                 unused: u3,
                 type: u4,
@@ -466,7 +466,7 @@ const Odb = struct {
         const n_objects = odb.index_header.fan_out_table[255];
         const offset_values_start = IndexHeader.size + n_objects * (oid_length + 4);
         try odb.index_file.seekTo(offset_values_start + found_index * 4);
-        const l1_offset: packed struct { value: u31, big: bool } = @bitCast(try odb.index_file.interface.takeInt(u32, .big));
+        const l1_offset: bitpack struct { value: u31, big: bool } = @bitCast(try odb.index_file.interface.takeInt(u32, .big));
         const pack_offset = pack_offset: {
             if (l1_offset.big) {
                 const l2_offset_values_start = offset_values_start + n_objects * 4;
@@ -709,16 +709,16 @@ pub const Session = struct {
 
         fn init(arena: Allocator, uri: std.Uri) !Location {
             const scheme = try arena.dupe(u8, uri.scheme);
-            const user = if (uri.user) |user| try std.fmt.allocPrint(arena, "{f}", .{
+            const user = if (uri.user) |user| try arena.print("{f}", .{
                 std.fmt.alt(user, .formatUser),
             }) else null;
-            const password = if (uri.password) |password| try std.fmt.allocPrint(arena, "{f}", .{
+            const password = if (uri.password) |password| try arena.print("{f}", .{
                 std.fmt.alt(password, .formatPassword),
             }) else null;
-            const host = if (uri.host) |host| try std.fmt.allocPrint(arena, "{f}", .{
+            const host = if (uri.host) |host| try arena.print("{f}", .{
                 std.fmt.alt(host, .formatHost),
             }) else null;
-            const path = try std.fmt.allocPrint(arena, "{f}", .{
+            const path = try arena.print("{f}", .{
                 std.fmt.alt(uri.path, .formatPath),
             });
             // The query and fragment are not used as part of the base server URI.
@@ -744,7 +744,7 @@ pub const Session = struct {
         assert(response_buffer.len >= Packet.max_data_length);
         var info_refs_uri = session.location.uri;
         {
-            const session_uri_path = try std.fmt.allocPrint(arena, "{f}", .{
+            const session_uri_path = try arena.print("{f}", .{
                 std.fmt.alt(session.location.uri.path, .formatPath),
             });
             info_refs_uri.path = .{ .percent_encoded = try std.fs.path.resolvePosix(arena, &.{
@@ -774,7 +774,7 @@ pub const Session = struct {
         if (response.head.status != .ok) return error.ProtocolError;
         const any_redirects_occurred = request.redirect_behavior.remaining() < max_redirects;
         if (any_redirects_occurred) {
-            const request_uri_path = try std.fmt.allocPrint(arena, "{f}", .{
+            const request_uri_path = try arena.print("{f}", .{
                 std.fmt.alt(request.uri.path, .formatPath),
             });
             if (!mem.endsWith(u8, request_uri_path, "/info/refs")) return error.UnparseableRedirect;
@@ -864,7 +864,7 @@ pub const Session = struct {
         assert(options.buffer.len >= Packet.max_data_length);
         var upload_pack_uri = session.location.uri;
         {
-            const session_uri_path = try std.fmt.allocPrint(arena, "{f}", .{
+            const session_uri_path = try arena.print("{f}", .{
                 std.fmt.alt(session.location.uri.path, .formatPath),
             });
             upload_pack_uri.path = .{ .percent_encoded = try std.fs.path.resolvePosix(arena, &.{ "/", session_uri_path, "git-upload-pack" }) };
@@ -878,14 +878,14 @@ pub const Session = struct {
             try Packet.write(.{ .data = agent_capability }, &body);
         }
         {
-            const object_format_packet = try std.fmt.allocPrint(arena, "object-format={t}\n", .{
+            const object_format_packet = try arena.print("object-format={t}\n", .{
                 session.object_format,
             });
             try Packet.write(.{ .data = object_format_packet }, &body);
         }
         try Packet.write(.delimiter, &body);
         for (options.ref_prefixes) |ref_prefix| {
-            const ref_prefix_packet = try std.fmt.allocPrint(arena, "ref-prefix {s}\n", .{ref_prefix});
+            const ref_prefix_packet = try arena.print("ref-prefix {s}\n", .{ref_prefix});
             try Packet.write(.{ .data = ref_prefix_packet }, &body);
         }
         if (options.include_symrefs) {
@@ -981,7 +981,7 @@ pub const Session = struct {
         assert(response_buffer.len >= Packet.max_data_length);
         var upload_pack_uri = session.location.uri;
         {
-            const session_uri_path = try std.fmt.allocPrint(arena, "{f}", .{
+            const session_uri_path = try arena.print("{f}", .{
                 std.fmt.alt(session.location.uri.path, .formatPath),
             });
             upload_pack_uri.path = .{ .percent_encoded = try std.fs.path.resolvePosix(arena, &.{ "/", session_uri_path, "git-upload-pack" }) };
@@ -995,7 +995,7 @@ pub const Session = struct {
             try Packet.write(.{ .data = agent_capability }, &body);
         }
         {
-            const object_format_packet = try std.fmt.allocPrint(arena, "object-format={s}\n", .{@tagName(session.object_format)});
+            const object_format_packet = try arena.print("object-format={s}\n", .{@tagName(session.object_format)});
             try Packet.write(.{ .data = object_format_packet }, &body);
         }
         try Packet.write(.delimiter, &body);
@@ -1208,7 +1208,7 @@ const EntryHeader = union(Type) {
     }
 
     fn read(format: Oid.Format, reader: *Io.Reader) !EntryHeader {
-        const InitialByte = packed struct { len: u4, type: u3, has_next: bool };
+        const InitialByte = bitpack struct { len: u4, type: u3, has_next: bool };
         const initial: InitialByte = @bitCast(reader.takeByte() catch |e| switch (e) {
             error.EndOfStream => return error.InvalidFormat,
             else => |other| return other,
@@ -1237,7 +1237,7 @@ const EntryHeader = union(Type) {
 };
 
 fn readOffsetVarInt(r: *Io.Reader) !u64 {
-    const Byte = packed struct { value: u7, has_next: bool };
+    const Byte = bitpack struct { value: u7, has_next: bool };
     var b: Byte = @bitCast(try r.takeByte());
     var value: u64 = b.value;
     while (b.has_next) {
@@ -1269,6 +1269,14 @@ const IndexEntry = struct {
     crc32: u32,
 };
 
+pub const IndexPackOptions = struct {
+    /// Whether to compute the per-object CRC32s stored in the index. These are
+    /// redundant for callers which hash the resulting content separately, and
+    /// computing them costs an additional pass over the packfile, but an index
+    /// whose CRC table is left zeroed is rejected by stock git.
+    checksums: bool = false,
+};
+
 /// Writes out a version 2 index for the given packfile, as documented in
 /// [pack-format](https://git-scm.com/docs/pack-format).
 pub fn indexPack(
@@ -1276,6 +1284,7 @@ pub fn indexPack(
     format: Oid.Format,
     pack: *Io.File.Reader,
     index_writer: *Io.File.Writer,
+    options: IndexPackOptions,
 ) !void {
     try pack.seekTo(0);
 
@@ -1295,13 +1304,17 @@ pub fn indexPack(
             i -= 1;
             const delta = pending_deltas.items[i];
             if (try indexPackHashDelta(allocator, format, pack, delta, index_entries, &cache)) |oid| {
-                try index_entries.put(allocator, oid, delta);
+                const gop = try index_entries.getOrPut(allocator, oid);
+                if (gop.found_existing) return error.DuplicateObject;
+                gop.value_ptr.* = delta;
                 _ = pending_deltas.swapRemove(i);
             }
         }
         if (pending_deltas.items.len == remaining_deltas) return error.IncompletePack;
         remaining_deltas = pending_deltas.items.len;
     }
+
+    if (options.checksums) try computeEntryCrc32s(allocator, format, pack, &index_entries);
 
     var oids: std.ArrayList(Oid) = .empty;
     defer oids.deinit(allocator);
@@ -1380,7 +1393,12 @@ fn indexPackFirstPass(
 ) !Oid {
     var flate_buffer: [std.compress.flate.max_window_len]u8 = undefined;
     var pack_buffer: [2048]u8 = undefined; // Reasonably large buffer for file system.
-    var pack_hashed = pack.interface.hashed(Oid.Hasher.init(format), &pack_buffer);
+    // Excludes the trailer, which stores this same hash, from a reader that
+    // hashes on fill rather than on consume. Must stay unbuffered: bytes held
+    // here would skew `entry_offset`.
+    const body_len = try pack.getSize() - Oid.Format.byteLength(format);
+    var pack_limited: Io.Reader.Limited = .init(&pack.interface, .limited64(body_len), &.{});
+    var pack_hashed = pack_limited.interface.hashed(Oid.Hasher.init(format), &pack_buffer);
 
     const pack_header = try PackHeader.read(&pack_hashed.reader);
 
@@ -1398,17 +1416,17 @@ fn indexPackFirstPass(
                 const n = try entry_decompress.reader.streamRemaining(oid_hasher_w);
                 if (n != object.uncompressed_length) return error.InvalidObject;
                 const oid = oid_hasher.final();
-                if (!skip_checksums) @compileError("TODO");
-                try index_entries.put(allocator, oid, .{
+                const gop = try index_entries.getOrPut(allocator, oid);
+                if (gop.found_existing) return error.DuplicateObject;
+                gop.value_ptr.* = .{
                     .offset = entry_offset,
                     .crc32 = 0,
-                });
+                };
             },
             inline .ofs_delta, .ref_delta => |delta| {
                 var entry_decompress: std.compress.flate.Decompress = .init(&pack_hashed.reader, .zlib, &flate_buffer);
                 const n = try entry_decompress.reader.discardRemaining();
                 if (n != delta.uncompressed_length) return error.InvalidObject;
-                if (!skip_checksums) @compileError("TODO");
                 try pending_deltas.append(allocator, .{
                     .offset = entry_offset,
                     .crc32 = 0,
@@ -1417,8 +1435,53 @@ fn indexPackFirstPass(
         }
     }
 
-    if (!skip_checksums) @compileError("TODO");
     return pack_hashed.hasher.finalResult();
+}
+
+/// Fills in the CRC32 of each entry's compressed representation, which the
+/// index stores but the first pass cannot compute: an entry's extent is only
+/// known once the following entry's offset is, and deltas are not assigned
+/// their object ID until after resolution.
+fn computeEntryCrc32s(
+    allocator: Allocator,
+    format: Oid.Format,
+    pack: *Io.File.Reader,
+    index_entries: *std.AutoHashMapUnmanaged(Oid, IndexEntry),
+) !void {
+    var offsets: std.ArrayList(u64) = .empty;
+    defer offsets.deinit(allocator);
+    try offsets.ensureTotalCapacityPrecise(allocator, index_entries.count());
+    var it = index_entries.valueIterator();
+    while (it.next()) |entry| offsets.appendAssumeCapacity(entry.offset);
+    mem.sortUnstable(u64, offsets.items, {}, std.sort.asc(u64));
+
+    // Entries run back to back, so each ends where the next begins and the
+    // last ends at the pack trailer.
+    var ends: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer ends.deinit(allocator);
+    try ends.ensureTotalCapacity(allocator, @intCast(offsets.items.len));
+    const trailer_start = try pack.getSize() - Oid.Format.byteLength(format);
+    for (offsets.items, 0..) |offset, i| {
+        const end = if (i + 1 < offsets.items.len) offsets.items[i + 1] else trailer_start;
+        if (end <= offset or end > trailer_start) return error.InvalidObject;
+        ends.putAssumeCapacity(offset, end);
+    }
+
+    var buffer: [2048]u8 = undefined;
+    var entries = index_entries.valueIterator();
+    while (entries.next()) |entry| {
+        const end = ends.get(entry.offset).?;
+        try pack.seekTo(entry.offset);
+        var crc: std.hash.Crc32 = .init();
+        var remaining = end - entry.offset;
+        while (remaining > 0) {
+            const n = @min(remaining, buffer.len);
+            try pack.interface.readSliceAll(buffer[0..@intCast(n)]);
+            crc.update(buffer[0..@intCast(n)]);
+            remaining -= n;
+        }
+        entry.crc32 = crc.final();
+    }
 }
 
 /// Attempts to determine the final object ID of the given deltified object.
@@ -1530,12 +1593,12 @@ fn readObjectRaw(allocator: Allocator, reader: *Io.Reader, size: u64) ![]u8 {
 /// [pack-format](https://git-scm.com/docs/pack-format).
 fn expandDelta(base_object: []const u8, delta_reader: *Io.Reader, writer: *Io.Writer) !void {
     while (true) {
-        const inst: packed struct { value: u7, copy: bool } = @bitCast(delta_reader.takeByte() catch |e| switch (e) {
+        const inst: bitpack struct { value: u7, copy: bool } = @bitCast(delta_reader.takeByte() catch |e| switch (e) {
             error.EndOfStream => return,
             else => |other| return other,
         });
         if (inst.copy) {
-            const available: packed struct {
+            const available: bitpack struct {
                 offset1: bool,
                 offset2: bool,
                 offset3: bool,
@@ -1544,14 +1607,14 @@ fn expandDelta(base_object: []const u8, delta_reader: *Io.Reader, writer: *Io.Wr
                 size2: bool,
                 size3: bool,
             } = @bitCast(inst.value);
-            const offset_parts: packed struct { offset1: u8, offset2: u8, offset3: u8, offset4: u8 } = .{
+            const offset_parts: bitpack struct { offset1: u8, offset2: u8, offset3: u8, offset4: u8 } = .{
                 .offset1 = if (available.offset1) try delta_reader.takeByte() else 0,
                 .offset2 = if (available.offset2) try delta_reader.takeByte() else 0,
                 .offset3 = if (available.offset3) try delta_reader.takeByte() else 0,
                 .offset4 = if (available.offset4) try delta_reader.takeByte() else 0,
             };
             const base_offset: u32 = @bitCast(offset_parts);
-            const size_parts: packed struct { size1: u8, size2: u8, size3: u8 } = .{
+            const size_parts: bitpack struct { size1: u8, size2: u8, size3: u8 } = .{
                 .size1 = if (available.size1) try delta_reader.takeByte() else 0,
                 .size2 = if (available.size2) try delta_reader.takeByte() else 0,
                 .size3 = if (available.size3) try delta_reader.takeByte() else 0,
@@ -1597,21 +1660,19 @@ fn runRepositoryTest(io: Io, comptime format: Oid.Format, head_commit: []const u
     defer index_file.close(io);
     var index_file_buffer: [2000]u8 = undefined;
     var index_file_writer = index_file.writer(io, &index_file_buffer);
-    try indexPack(testing.allocator, format, &pack_file_reader, &index_file_writer);
+    try indexPack(testing.allocator, format, &pack_file_reader, &index_file_writer, .{ .checksums = true });
 
     // Arbitrary size limit on files read while checking the repository contents
     // (all files in the test repo are known to be smaller than this)
     const max_file_size = 8192;
 
-    if (!skip_checksums) {
-        const index_file_data = try git_dir.dir.readFileAlloc(io, "testrepo.idx", testing.allocator, .limited(max_file_size));
-        defer testing.allocator.free(index_file_data);
-        // testrepo.idx is generated by Git. The index created by this file should
-        // match it exactly. Running `git verify-pack -v testrepo.pack` can verify
-        // this.
-        const testrepo_idx = @embedFile("git/testdata/testrepo-" ++ @tagName(format) ++ ".idx");
-        try testing.expectEqualSlices(u8, testrepo_idx, index_file_data);
-    }
+    const index_file_data = try git_dir.dir.readFileAlloc(io, "testrepo.idx", testing.allocator, .limited(max_file_size));
+    defer testing.allocator.free(index_file_data);
+    // testrepo.idx is generated by Git. The index created by this file should
+    // match it exactly. Running `git verify-pack -v testrepo.pack` can verify
+    // this.
+    const testrepo_idx = @embedFile("git/testdata/testrepo-" ++ @tagName(format) ++ ".idx");
+    try testing.expectEqualSlices(u8, testrepo_idx, index_file_data);
 
     var index_file_reader = index_file.reader(io, &index_file_buffer);
     var repository: Repository = undefined;
@@ -1649,7 +1710,7 @@ fn runRepositoryTest(io: Io, comptime format: Oid.Format, head_commit: []const u
     defer actual_files.deinit(testing.allocator);
     defer for (actual_files.items) |file| testing.allocator.free(file);
     var walker = try worktree.dir.walk(testing.allocator);
-    defer walker.deinit();
+    defer walker.deinit(io);
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         const path = try testing.allocator.dupe(u8, entry.path);
@@ -1685,18 +1746,60 @@ fn runRepositoryTest(io: Io, comptime format: Oid.Format, head_commit: []const u
     try testing.expectEqualStrings(expected_file_contents, actual_file_contents);
 }
 
-/// Checksum calculation is useful for troubleshooting and debugging, but it's
-/// redundant since the package manager already does content hashing at the
-/// end. Let's save time by not doing that work, but, I left a cookie crumb
-/// trail here if you want to restore the functionality for tinkering purposes.
-const skip_checksums = true;
-
 test "SHA-1 packfile indexing and checkout" {
     try runRepositoryTest(std.testing.io, .sha1, "dd582c0720819ab7130b103635bd7271b9fd4feb");
 }
 
 test "SHA-256 packfile indexing and checkout" {
     try runRepositoryTest(std.testing.io, .sha256, "7f444a92bd4572ee4a28b2c63059924a9ca1829138553ef3e7c41ee159afae7a");
+}
+
+/// Indexing without checksums must differ from a git-generated index only in
+/// the CRC table, which is left zeroed.
+fn runNoChecksumsTest(io: Io, comptime format: Oid.Format) !void {
+    const testrepo_pack = @embedFile("git/testdata/testrepo-" ++ @tagName(format) ++ ".pack");
+    const testrepo_idx = @embedFile("git/testdata/testrepo-" ++ @tagName(format) ++ ".idx");
+
+    var git_dir = testing.tmpDir(.{});
+    defer git_dir.cleanup();
+    var pack_file = try git_dir.dir.createFile(io, "testrepo.pack", .{ .read = true });
+    defer pack_file.close(io);
+    try pack_file.writeStreamingAll(io, testrepo_pack);
+
+    var pack_file_buffer: [2000]u8 = undefined;
+    var pack_file_reader = pack_file.reader(io, &pack_file_buffer);
+
+    var index_file = try git_dir.dir.createFile(io, "testrepo.idx", .{ .read = true });
+    defer index_file.close(io);
+    var index_file_buffer: [2000]u8 = undefined;
+    var index_file_writer = index_file.writer(io, &index_file_buffer);
+    try indexPack(testing.allocator, format, &pack_file_reader, &index_file_writer, .{ .checksums = false });
+
+    const actual = try git_dir.dir.readFileAlloc(io, "testrepo.idx", testing.allocator, .limited(8192));
+    defer testing.allocator.free(actual);
+    try testing.expectEqual(testrepo_idx.len, actual.len);
+
+    // The last fan-out entry counts every object in the pack. Object IDs
+    // follow the header, and the CRC table follows those.
+    const last_fan_out = IndexHeader.size - @sizeOf(u32);
+    const object_count = mem.readInt(u32, testrepo_idx[last_fan_out..][0..4], .big);
+    const crc_start = IndexHeader.size + object_count * format.byteLength();
+    const crc_end = crc_start + object_count * @sizeOf(u32);
+
+    // The trailing hash covers the index itself, so it cannot match once the
+    // CRC table differs.
+    const body_end = testrepo_idx.len - format.byteLength();
+    try testing.expectEqualSlices(u8, testrepo_idx[0..crc_start], actual[0..crc_start]);
+    try testing.expect(mem.allEqual(u8, actual[crc_start..crc_end], 0));
+    try testing.expectEqualSlices(u8, testrepo_idx[crc_end..body_end], actual[crc_end..body_end]);
+}
+
+test "SHA-1 packfile indexing without checksums" {
+    try runNoChecksumsTest(std.testing.io, .sha1);
+}
+
+test "SHA-256 packfile indexing without checksums" {
+    try runNoChecksumsTest(std.testing.io, .sha256);
 }
 
 /// Checks out a commit of a packfile. Intended for experimenting with and
@@ -1733,7 +1836,7 @@ pub fn main() !void {
     defer index_file.close(io);
     var index_file_buffer: [4096]u8 = undefined;
     var index_file_writer = index_file.writer(io, &index_file_buffer);
-    try indexPack(allocator, format, &pack_file_reader, &index_file_writer);
+    try indexPack(allocator, format, &pack_file_reader, &index_file_writer, .{ .checksums = true });
 
     std.debug.print("Starting checkout...\n", .{});
     var index_file_reader = index_file.reader(io, &index_file_buffer);

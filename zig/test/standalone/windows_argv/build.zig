@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     if (builtin.os.tag != .windows) return;
 
@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) !void {
             }),
             .optimize = optimize,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     const verify_gnu = b.addExecutable(.{
@@ -30,6 +31,7 @@ pub fn build(b: *std.Build) !void {
             }),
             .optimize = optimize,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
     verify_gnu.root_module.addCSourceFile(.{
         .file = b.path("verify.c"),
@@ -46,21 +48,22 @@ pub fn build(b: *std.Build) !void {
             .target = b.graph.host,
             .optimize = optimize,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     const fuzz_max_iterations = b.option(u64, "iterations", "The max fuzz iterations (default: 100)") orelse 100;
-    const fuzz_iterations_arg = std.fmt.allocPrint(b.allocator, "{}", .{fuzz_max_iterations}) catch @panic("oom");
+    const fuzz_iterations_arg = b.allocator.print("{}", .{fuzz_max_iterations}) catch @panic("oom");
 
     const fuzz_seed = b.option(u64, "seed", "Seed to use for the PRNG (default: random)") orelse seed: {
         var buf: [8]u8 = undefined;
         b.graph.io.random(&buf);
         break :seed std.mem.readInt(u64, &buf, builtin.cpu.arch.endian());
     };
-    const fuzz_seed_arg = std.fmt.allocPrint(b.allocator, "{}", .{fuzz_seed}) catch @panic("oom");
+    const fuzz_seed_arg = b.allocator.print("{}", .{fuzz_seed}) catch @panic("oom");
 
     const run_gnu = b.addRunArtifact(fuzz);
     run_gnu.setName("fuzz-gnu");
-    run_gnu.addArtifactArg(verify_gnu);
+    run_gnu.addArtifactArg2(verify_gnu, .{});
     run_gnu.addArgs(&.{ fuzz_iterations_arg, fuzz_seed_arg });
     run_gnu.expectExitCode(0);
 
@@ -86,6 +89,7 @@ pub fn build(b: *std.Build) !void {
                 }),
                 .optimize = optimize,
             }),
+            .zig_lib_dir = b.path("../../../lib"),
         });
         const verify_msvc = b.addExecutable(.{
             .name = "verify-msvc",
@@ -96,6 +100,7 @@ pub fn build(b: *std.Build) !void {
                 }),
                 .optimize = optimize,
             }),
+            .zig_lib_dir = b.path("../../../lib"),
         });
         verify_msvc.root_module.addCSourceFile(.{
             .file = b.path("verify.c"),
@@ -106,7 +111,7 @@ pub fn build(b: *std.Build) !void {
 
         const run_msvc = b.addRunArtifact(fuzz);
         run_msvc.setName("fuzz-msvc");
-        run_msvc.addArtifactArg(verify_msvc);
+        run_msvc.addArtifactArg2(verify_msvc, .{});
         run_msvc.addArgs(&.{ fuzz_iterations_arg, fuzz_seed_arg });
         run_msvc.expectExitCode(0);
 

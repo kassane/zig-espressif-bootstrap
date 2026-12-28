@@ -4,9 +4,10 @@
 //! the same operation on multiple elements at once.
 //!
 //! Some functions are known to not work on MIPS.
+const builtin = @import("builtin");
 
 const std = @import("std");
-const builtin = @import("builtin");
+const assert = std.safety.assert;
 
 pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu) ?comptime_int {
     @setEvalBranchQuota(2_000);
@@ -22,7 +23,7 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
             if (cpu.hasAny(.x86, &.{ .mmx, .@"3dnow" })) break :blk 64;
         } else if (cpu.arch.isArm()) {
             if (cpu.has(.arm, .neon)) break :blk 128;
-        } else if (cpu.arch.isAARCH64()) {
+        } else if (cpu.arch.isAarch64()) {
             // NVIDIA Grace supports 128-bit SVE
             // AWS Graviton3 supports 256-bit SVE
             // Fujitsu A64FX supports 512-bit SVE
@@ -32,16 +33,18 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
         } else if (cpu.arch == .hexagon) {
             if (cpu.has(.hexagon, .hvx_length64b)) break :blk 512;
             if (cpu.has(.hexagon, .hvx)) break :blk 1024;
-        } else if (cpu.arch.isLoongArch()) {
+        } else if (cpu.arch.isLoongarch()) {
             if (cpu.has(.loongarch, .lasx)) break :blk 256;
             if (cpu.has(.loongarch, .lsx)) break :blk 128;
-        } else if (cpu.arch.isMIPS()) {
+        } else if (cpu.arch == .m88k) {
+            if (cpu.has(.m88k, .sfu2)) break :blk 64;
+        } else if (cpu.arch.isMips()) {
             if (cpu.has(.mips, .msa)) break :blk 128;
             if (cpu.has(.mips, .mips3d)) break :blk 64;
-        } else if (cpu.arch.isPowerPC()) {
+        } else if (cpu.arch.isPowerpc()) {
             if (cpu.has(.powerpc, .vsx)) break :blk 128;
             if (cpu.has(.powerpc, .altivec)) break :blk 128;
-        } else if (cpu.arch.isRISCV()) {
+        } else if (cpu.arch.isRiscv()) {
             // In RISC-V Vector Registers are length agnostic so there's no good way to determine the best size.
             // The usual vector length in most RISC-V cpus is 256 bits, however it can get to multiple kB.
             if (cpu.has(.riscv, .v)) {
@@ -65,8 +68,8 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
                 break :blk 256;
             }
         } else if (cpu.arch == .s390x) {
-            if (cpu.has(.s390x, .vector)) break :blk 128;
-        } else if (cpu.arch.isSPARC()) {
+            if (cpu.has(.s390x, .vx)) break :blk 128;
+        } else if (cpu.arch.isSparc()) {
             if (cpu.hasAny(.sparc, &.{ .vis, .vis2, .vis3 })) break :blk 64;
         } else if (cpu.arch == .kvx) {
             break :blk 1024;
@@ -89,7 +92,7 @@ pub fn suggestVectorLength(comptime T: type) ?comptime_int {
 }
 
 test "suggestVectorLengthForCpu works with signed and unsigned values" {
-    comptime var cpu = std.Target.Cpu.baseline(std.Target.Cpu.Arch.x86_64, builtin.os);
+    comptime var cpu = std.Target.Cpu.baseline(std.Target.Cpu.Arch.x86_64, builtin.os, builtin.abi).?;
     comptime cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx512f));
     comptime cpu.features.populateDependencies(&std.Target.x86.all_features);
     const expected_len: usize = switch (builtin.zig_backend) {
@@ -141,22 +144,20 @@ pub inline fn iota(comptime T: type, comptime len: usize) @Vector(len, T) {
 pub fn repeat(comptime len: usize, vec: anytype) @Vector(len, std.meta.Child(@TypeOf(vec))) {
     const Child = std.meta.Child(@TypeOf(vec));
 
-    return @shuffle(Child, vec, undefined, iota(i32, len) % @as(@Vector(len, i32), @splat(@intCast(vectorLength(@TypeOf(vec))))));
+    return @shuffle(Child, vec, undefined, iota(i32, len) % @as(@Vector(len, i32), @splat(@intCast(vec.len))));
 }
 
+/// Deprecated in favor of `a ++ b`.
+///
 /// Returns a vector containing all elements of the first vector at the lower indices followed by all elements of the second vector
 /// at the higher indices.
-pub fn join(a: anytype, b: anytype) @Vector(vectorLength(@TypeOf(a)) + vectorLength(@TypeOf(b)), std.meta.Child(@TypeOf(a))) {
-    const Child = std.meta.Child(@TypeOf(a));
-    const a_len = vectorLength(@TypeOf(a));
-    const b_len = vectorLength(@TypeOf(b));
-
-    return @shuffle(Child, a, b, @as([a_len]i32, iota(i32, a_len)) ++ @as([b_len]i32, ~iota(i32, b_len)));
+pub fn join(a: anytype, b: anytype) @Vector(a.len + b.len, std.meta.Child(@TypeOf(a))) {
+    return a ++ b;
 }
 
 /// Returns a vector whose elements alternates between those of each input vector.
 /// For example, `interlace(.{[4]u32{11, 12, 13, 14}, [4]u32{21, 22, 23, 24}})` returns a vector containing `.{11, 21, 12, 22, 13, 23, 14, 24}`.
-pub fn interlace(vecs: anytype) @Vector(vectorLength(@TypeOf(vecs[0])) * vecs.len, std.meta.Child(@TypeOf(vecs[0]))) {
+pub fn interlace(vecs: anytype) @Vector(vecs[0].len * vecs.len, std.meta.Child(@TypeOf(vecs[0]))) {
     const VecType = @TypeOf(vecs[0]);
     const vecs_arr = @as([vecs.len]VecType, vecs);
     const Child = std.meta.Child(@TypeOf(vecs_arr[0]));
@@ -169,15 +170,13 @@ pub fn interlace(vecs: anytype) @Vector(vectorLength(@TypeOf(vecs[0])) * vecs.le
     const a = interlace(@as(*const [a_vec_count]VecType, @ptrCast(vecs_arr[0..a_vec_count])).*);
     const b = interlace(@as(*const [b_vec_count]VecType, @ptrCast(vecs_arr[a_vec_count..])).*);
 
-    const a_len = vectorLength(@TypeOf(a));
-    const b_len = vectorLength(@TypeOf(b));
-    const len = a_len + b_len;
+    const len = a.len + b.len;
 
     const indices = comptime blk: {
         const Vi32 = @Vector(len, i32);
         const count_up = iota(i32, len);
         const cycle = @divFloor(count_up, @as(Vi32, @splat(@intCast(vecs_arr.len))));
-        const select_mask = repeat(len, join(@as(@Vector(a_vec_count, bool), @splat(true)), @as(@Vector(b_vec_count, bool), @splat(false))));
+        const select_mask = repeat(len, @as(@Vector(a_vec_count, bool), @splat(true)) ++ @as(@Vector(b_vec_count, bool), @splat(false)));
         const a_indices = count_up - cycle * @as(Vi32, @splat(@intCast(b_vec_count)));
         const b_indices = shiftElementsRight(count_up - cycle * @as(Vi32, @splat(@intCast(a_vec_count))), a_vec_count, 0);
         break :blk @select(i32, select_mask, a_indices, ~b_indices);
@@ -192,10 +191,10 @@ pub fn deinterlace(
     comptime vec_count: usize,
     interlaced: anytype,
 ) [vec_count]@Vector(
-    vectorLength(@TypeOf(interlaced)) / vec_count,
+    interlaced.len / vec_count,
     std.meta.Child(@TypeOf(interlaced)),
 ) {
-    const vec_len = vectorLength(@TypeOf(interlaced)) / vec_count;
+    const vec_len = interlaced.len / vec_count;
     const Child = std.meta.Child(@TypeOf(interlaced));
 
     var out: [vec_count]@Vector(vec_len, Child) = undefined;
@@ -215,16 +214,13 @@ pub fn extract(
     comptime count: VectorCount(@TypeOf(vec)),
 ) @Vector(count, std.meta.Child(@TypeOf(vec))) {
     const Child = std.meta.Child(@TypeOf(vec));
-    const len = vectorLength(@TypeOf(vec));
 
-    std.debug.assert(@as(comptime_int, @intCast(first)) + @as(comptime_int, @intCast(count)) <= len);
+    assert(@as(comptime_int, @intCast(first)) + @as(comptime_int, @intCast(count)) <= vec.len);
 
     return @shuffle(Child, vec, undefined, iota(i32, count) + @as(@Vector(count, i32), @splat(@intCast(first))));
 }
 
 test "vector patterns" {
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-
     const base = @Vector(4, u32){ 10, 20, 30, 40 };
     const other_base = @Vector(4, u32){ 55, 66, 77, 88 };
 
@@ -251,7 +247,7 @@ test "vector patterns" {
 pub fn mergeShift(a: anytype, b: anytype, comptime shift: VectorCount(@TypeOf(a, b))) @TypeOf(a, b) {
     const len = vectorLength(@TypeOf(a, b));
 
-    return extract(join(a, b), shift, len);
+    return extract(a ++ b, shift, len);
 }
 
 /// Elements are shifted rightwards (towards higher indices). New elements are added to the left, and the rightmost elements are cut off
@@ -261,9 +257,8 @@ pub fn shiftElementsRight(vec: anytype, comptime amount: VectorCount(@TypeOf(vec
     // slice would be comptime-known. This would permit vector shifts and rotates by a non-comptime-known amount.
     // However, I am unsure whether compiler optimizations would handle that well enough on all platforms.
     const V = @TypeOf(vec);
-    const len = vectorLength(V);
 
-    return mergeShift(@as(V, @splat(shift_in)), vec, len - amount);
+    return mergeShift(@as(V, @splat(shift_in)), vec, vec.len - amount);
 }
 
 /// Elements are shifted leftwards (towards lower indices). New elements are added to the right, and the leftmost elements are cut off
@@ -281,14 +276,17 @@ pub fn rotateElementsLeft(vec: anytype, comptime amount: VectorCount(@TypeOf(vec
 
 /// Elements are shifted rightwards (towards higher indices). Elements that leave to the right will reappear to the left in the same order.
 pub fn rotateElementsRight(vec: anytype, comptime amount: VectorCount(@TypeOf(vec))) @TypeOf(vec) {
-    return rotateElementsLeft(vec, vectorLength(@TypeOf(vec)) - amount);
+    return rotateElementsLeft(vec, vec.len - amount);
 }
 
 pub fn reverseOrder(vec: anytype) @TypeOf(vec) {
     const Child = std.meta.Child(@TypeOf(vec));
-    const len = vectorLength(@TypeOf(vec));
-
-    return @shuffle(Child, vec, undefined, @as(@Vector(len, i32), @splat(@as(i32, @intCast(len)) - 1)) - iota(i32, len));
+    return @shuffle(
+        Child,
+        vec,
+        undefined,
+        @as(@Vector(vec.len, i32), @splat(@as(i32, @intCast(vec.len)) - 1)) - iota(i32, vec.len),
+    );
 }
 
 test "vector shifting" {
@@ -302,36 +300,43 @@ test "vector shifting" {
 }
 
 pub fn firstTrue(vec: anytype) ?VectorIndex(@TypeOf(vec)) {
-    const len = vectorLength(@TypeOf(vec));
     const IndexInt = VectorIndex(@TypeOf(vec));
 
     if (!@reduce(.Or, vec)) {
         return null;
     }
-    const all_max: @Vector(len, IndexInt) = @splat(~@as(IndexInt, 0));
-    const indices = @select(IndexInt, vec, iota(IndexInt, len), all_max);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const bit_mask: @Int(.unsigned, vec.len) = @bitCast(vec);
+        const index = @ctz(bit_mask);
+        return @intCast(index);
+    }
+    const all_max: @Vector(vec.len, IndexInt) = @splat(~@as(IndexInt, 0));
+    const indices = @select(IndexInt, vec, iota(IndexInt, vec.len), all_max);
     return @reduce(.Min, indices);
 }
 
 pub fn lastTrue(vec: anytype) ?VectorIndex(@TypeOf(vec)) {
-    const len = vectorLength(@TypeOf(vec));
     const IndexInt = VectorIndex(@TypeOf(vec));
 
     if (!@reduce(.Or, vec)) {
         return null;
     }
 
-    const all_zeroes: @Vector(len, IndexInt) = @splat(0);
-    const indices = @select(IndexInt, vec, iota(IndexInt, len), all_zeroes);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const bit_mask: @Int(.unsigned, vec.len) = @bitCast(vec);
+        const index = @clz(bit_mask);
+        return @intCast(vec.len - index - 1);
+    }
+    const all_zeroes: @Vector(vec.len, IndexInt) = @splat(0);
+    const indices = @select(IndexInt, vec, iota(IndexInt, vec.len), all_zeroes);
     return @reduce(.Max, indices);
 }
 
 pub fn countTrues(vec: anytype) VectorCount(@TypeOf(vec)) {
-    const len = vectorLength(@TypeOf(vec));
     const CountIntType = VectorCount(@TypeOf(vec));
 
-    const all_ones: @Vector(len, CountIntType) = @splat(1);
-    const all_zeroes: @Vector(len, CountIntType) = @splat(0);
+    const all_ones: @Vector(vec.len, CountIntType) = @splat(1);
+    const all_zeroes: @Vector(vec.len, CountIntType) = @splat(0);
 
     const one_if_true = @select(CountIntType, vec, all_ones, all_zeroes);
     return @reduce(.Add, one_if_true);
@@ -375,14 +380,12 @@ pub fn prefixScanWithFunc(
     /// For example, this should be 0 for addition or 1 for multiplication.
     comptime identity: std.meta.Child(@TypeOf(vec)),
 ) if (ErrorType == void) @TypeOf(vec) else ErrorType!@TypeOf(vec) {
-    const len = vectorLength(@TypeOf(vec));
-
     if (hop == 0) @compileError("hop can not be 0; you'd be going nowhere forever!");
     const abs_hop = if (hop < 0) -hop else hop;
 
     var acc = vec;
     comptime var i = 0;
-    inline while ((abs_hop << i) < len) : (i += 1) {
+    inline while ((abs_hop << i) < vec.len) : (i += 1) {
         const shifted = if (hop < 0) shiftElementsLeft(acc, abs_hop << i, identity) else shiftElementsRight(acc, abs_hop << i, identity);
 
         acc = if (ErrorType == void) func(acc, shifted) else try func(acc, shifted);

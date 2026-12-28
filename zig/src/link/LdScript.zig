@@ -162,9 +162,11 @@ const Parser = struct {
 
     fn group(p: *Parser) !void {
         const gpa = p.gpa;
+        p.skipAny(&.{ .comment, .new_line });
         if (!p.skip(&.{.lparen})) return error.UnexpectedToken;
 
         while (true) {
+            p.skipAny(&.{ .comment, .new_line });
             if (p.maybe(.literal)) |tok_id| {
                 const tok = p.it.get(tok_id);
                 const path = tok.get(p.source);
@@ -183,12 +185,15 @@ const Parser = struct {
 
     fn asNeeded(p: *Parser) !void {
         const gpa = p.gpa;
+        p.skipAny(&.{ .comment, .new_line });
         if (!p.skip(&.{.lparen})) return error.UnexpectedToken;
 
+        p.skipAny(&.{ .comment, .new_line });
         while (p.maybe(.literal)) |tok_id| {
             const tok = p.it.get(tok_id);
             const path = tok.get(p.source);
             try p.args.append(gpa, .{ .path = path, .needed = false });
+            p.skipAny(&.{ .comment, .new_line });
         }
 
         _ = try p.require(.rparen);
@@ -322,7 +327,7 @@ const Tokenizer = struct {
 
                     '/' => if (tok.matches("/*")) {
                         state = .comment;
-                        tok.index += "/*".len;
+                        tok.index += 1;
                     } else {
                         state = .literal;
                     },
@@ -364,7 +369,7 @@ const Tokenizer = struct {
                 },
 
                 .literal => switch (c) {
-                    ' ', '(', '\n' => {
+                    ' ', '\t', '(', '\n' => {
                         if (tok.isCommand(result.start, tok.index)) {
                             result.id = .command;
                         } else {
@@ -440,10 +445,37 @@ const TokenIterator = struct {
     }
 };
 
+test "empty GNU ld script comment" {
+    var tokenizer: Tokenizer = .{ .source = "/**/" };
+    try std.testing.expectEqual(Token.Id.comment, tokenizer.next().id);
+}
+
+test "multiline GNU ld script input lists" {
+    const gpa = std.testing.allocator;
+    var diags: Diags = .init(gpa, std.testing.io);
+    defer diags.deinit();
+
+    const source = "GROUP(\nlibc.so.6\nlibc_nonshared.a\nAS_NEEDED(ld-linux-x86-64.so.2)\n)\n" ++
+        "INPUT\r\n(\r\n" ++
+        "AS_NEEDED /* optional */\r\n(\r\n" ++
+        "a.so\tb.so\r\n" ++
+        ") /**/ c.o\r\n)";
+    var script = try parse(gpa, &diags, .initCwd("libc.so"), source);
+    defer script.deinit(gpa);
+    try std.testing.expectEqualDeep(@as([]const Arg, &.{
+        .{ .path = "libc.so.6", .needed = true },
+        .{ .path = "libc_nonshared.a", .needed = true },
+        .{ .path = "ld-linux-x86-64.so.2" },
+        .{ .path = "a.so" },
+        .{ .path = "b.so" },
+        .{ .path = "c.o", .needed = true },
+    }), script.args);
+}
+
 const LdScript = @This();
 const Diags = @import("../link.zig").Diags;
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Path = std.Build.Cache.Path;
 const Allocator = std.mem.Allocator;

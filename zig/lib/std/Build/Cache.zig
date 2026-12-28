@@ -8,7 +8,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const crypto = std.crypto;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const mem = std.mem;
 const fmt = std.fmt;
@@ -19,9 +19,10 @@ gpa: Allocator,
 io: Io,
 manifest_dir: Io.Dir,
 hash: HashHelper = .{},
-/// This value is accessed from multiple threads, protected by mutex.
+
+/// This value is accessed from multiple threads, protected by `timestamp_mutex`.
 recent_problematic_timestamp: Io.Timestamp = .zero,
-mutex: Io.Mutex = .init,
+timestamp_mutex: Io.Mutex = .init,
 
 /// A set of strings such as the zig library directory or project source root, which
 /// are stripped from the file paths before putting into the cache. They
@@ -33,9 +34,29 @@ prefixes_len: usize = 0,
 /// Used to identify prefixes. References external memory.
 cwd: []const u8,
 
+/// Whether to memoize computed digests in `digests` to be reused across
+/// different `Manifest`s. If `true`, calling `deinit` is required to free the
+/// associated memory.
+memoize_digests: bool = false,
+digests_mutex: Io.Mutex = .init,
+/// Used for paths in `digests`.
+digests_arena: std.heap.ArenaAllocator.State = .init,
+digests: std.HashMapUnmanaged(
+    PrefixedPath,
+    MemoizedDigest,
+    PrefixedPath.Context,
+    std.hash_map.default_max_load_percentage,
+) = .empty,
+
 pub const Path = @import("Cache/Path.zig");
 pub const Directory = @import("Cache/Directory.zig");
 pub const DepTokenizer = @import("Cache/DepTokenizer.zig");
+
+/// Only needs to be called if `memoize_digests` is `true`.
+pub fn deinit(cache: *Cache) void {
+    cache.digests.deinit(cache.gpa);
+    cache.digests_arena.promote(cache.gpa).deinit();
+}
 
 pub fn addPrefix(cache: *Cache, directory: Directory) void {
     cache.prefixes_buffer[cache.prefixes_len] = directory;
@@ -56,11 +77,26 @@ pub fn prefixes(cache: *const Cache) []const Directory {
     return cache.prefixes_buffer[0..cache.prefixes_len];
 }
 
-const PrefixIndex = u6;
+const PrefixIndex = u3;
 
 const PrefixedPath = struct {
     prefix: PrefixIndex,
     sub_path: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: PrefixedPath) u64 {
+            return std.hash.Wyhash.hash(key.prefix, key.sub_path);
+        }
+
+        pub fn eql(_: Context, a: PrefixedPath, b: PrefixedPath) bool {
+            return a.prefix == b.prefix and mem.eql(u8, a.sub_path, b.sub_path);
+        }
+    };
+};
+
+const MemoizedDigest = struct {
+    stat: Manifest.Stat,
+    digest: BinDigest,
 };
 
 fn appendPrefixedPath(cache: *const Cache, contents: *std.ArrayList(u8), prefixed_path: PrefixedPath) !PrefixIndex {
@@ -185,6 +221,7 @@ pub const HashHelper = struct {
                         hh.add(linux.range.min);
                         hh.add(linux.range.max);
                         hh.add(linux.glibc);
+                        hh.add(linux.musl);
                         hh.add(linux.android);
                     },
                     .windows => |windows| {
@@ -340,8 +377,6 @@ pub const Manifest = struct {
         request_handle: bool,
         /// Determines whether `handle` is populated.
         have_handle: bool,
-        /// Determines whether `File.size`, `File.inode`, and `File.mtime` are populated.
-        have_stat: bool,
         /// Determines whether `File.digest` is populated.
         have_digest: bool,
         contents: struct {
@@ -450,10 +485,12 @@ pub const Manifest = struct {
         /// Terminated by zero byte, then followed by padding until 8-byte aligned.
         path_start: [0]u8 align(1),
 
-        pub const Flags = packed struct(u8) {
+        pub const Flags = bitpack struct(u8) {
             is_directory: bool,
             metadata_only: bool,
+            exists: bool,
             prefix: PrefixIndex,
+            _: u2 = 0,
         };
 
         /// Prefixes path names in encoded directory contents. Starts numbering
@@ -576,6 +613,7 @@ pub const Manifest = struct {
 
         /// Returns true if the stat was changed. Updates the `file` with the new stat value.
         fn setStatChanged(file: *File, m: *Manifest, s: Stat) Io.Cancelable!bool {
+            assert(file.flags.exists);
             if (s.size == file.size and
                 s.mtime.nanoseconds == file.mtime and
                 s.inode == file.inode)
@@ -682,7 +720,6 @@ pub const Manifest = struct {
     pub const AddInputPathOptions = struct {
         /// If provided, will be closed when `check` is called, unless `request_handle` is also set.
         handle: PathHandle = .{ .file = null },
-        stat: ?Stat = null,
         /// If set, file handle will remain open after `check` is called.
         request_handle: bool = false,
         /// Can request file or directory contents depending on `handle`.
@@ -693,12 +730,12 @@ pub const Manifest = struct {
     };
 
     /// Add a file or directory path as a dependency of process being cached.
-    /// When `hit` is called, the contents will be checked to ensure
+    /// When `check` is called, the contents will be checked to ensure
     /// that it matches the contents from previous times.
     ///
     /// The contents of the input file may be requested and subsequently
     /// obtained via methods of the returned `InputPath.Index` after calling
-    /// `hit`.
+    /// `check`.
     ///
     /// Contents of a directory are considered to be the sorted list of file
     /// names of direct entries, separated by null byte. Each file name is
@@ -726,6 +763,7 @@ pub const Manifest = struct {
             .prefix = new_prefix,
             .is_directory = is_directory,
             .metadata_only = options.metadata_only,
+            .exists = true, // modified later if necessary
         };
 
         const gop = m.files.getOrPutAssumeCapacityContext(new_file_offset, .{ .contents = m.contents.items });
@@ -750,12 +788,6 @@ pub const Manifest = struct {
                 .populated => {},
             };
             const existing_header = m.files.keys()[gop.index].get(m.contents.items);
-            if (options.stat) |stat| {
-                existing_input_file.have_stat = true;
-                existing_header.size = stat.size;
-                existing_header.inode = stat.inode;
-                existing_header.mtime = @intCast(stat.mtime.toNanoseconds());
-            }
             // If it trips, the same file path has been added to the cache
             // manifest both as a directory and as a normal file, making the
             // intended caching behavior ambiguous.
@@ -772,15 +804,8 @@ pub const Manifest = struct {
                 },
                 .contents = if (options.request_contents) .requested else .unrequested,
                 .have_digest = false,
-                .have_stat = options.stat != null,
             });
             assert(m.input_paths.items.len - 1 == gop.index);
-            if (options.stat) |stat| {
-                const header = new_file_offset.get(m.contents.items);
-                header.size = stat.size;
-                header.inode = stat.inode;
-                header.mtime = @intCast(stat.mtime.toNanoseconds());
-            }
         }
         return @fromBackingInt(@intCast(gop.index));
     }
@@ -841,6 +866,7 @@ pub const Manifest = struct {
         hit,
         incomplete_manifest,
         invalid_manifest,
+        path_created: File.Offset,
         path_deleted: File.Offset,
         directory_status_changed: File.Offset,
         metadata_changed: File.Offset,
@@ -853,7 +879,7 @@ pub const Manifest = struct {
             pub fn format(this: @This(), w: *Io.Writer) Io.Writer.Error!void {
                 switch (this.check_result) {
                     .hit, .incomplete_manifest, .invalid_manifest => return w.writeAll(@tagName(this.check_result)),
-                    .path_deleted, .directory_status_changed, .metadata_changed, .contents_changed => |off| {
+                    .path_created, .path_deleted, .directory_status_changed, .metadata_changed, .contents_changed => |off| {
                         const path = off.path(this.manifest.contents.items);
                         return w.print("{t} {s}", .{ this.check_result, path });
                     },
@@ -978,7 +1004,7 @@ pub const Manifest = struct {
         // this is a miss, we'll learn those from future calls to `addDiscoveredPath` etc. As such, the state of
         // `man.hash.hasher` after this function depends on whether this is a hit or a miss.
         //
-        // If we return `CacheStatus.hit`, then `man.hash.hasher` must already include the digests of the discovered
+        // If we return `CheckResult.hit`, then `man.hash.hasher` must already include the digests of the discovered
         // files, so the caller can call `final`. Otherwise, on a cache miss, `man.hash.hasher` will include the digests
         // of all non-discovered files -- that is, the ones we've already been told about. The rest will be discovered
         // through calls to `addDiscoveredPath` etc, which will update the hasher. After all files are added, the user
@@ -1190,40 +1216,38 @@ pub const Manifest = struct {
             .populated => true,
             .unrequested, .requested => input_file.flags.metadata_only,
         };
-        if (!input_path.have_stat and stat_path_ok) {
+        if (stat_path_ok) {
             // Since this is an input file, FileNotFound counts as a failure, not a cache miss.
-            const actual_stat = switch (input_path.getHandle(input_file)) {
-                .none => parent_dir.statFile(io, file_path, .{}) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                },
-                .file => |opened_file| opened_file.stat(io) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                },
-                .dir => |opened_dir| opened_dir.stat(io) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                },
+            const stat_result = switch (input_path.getHandle(input_file)) {
+                .none => parent_dir.statFile(io, file_path, .{}),
+                .file => |opened_file| opened_file.stat(io),
+                .dir => |opened_dir| opened_dir.stat(io),
             };
-            const actual_is_directory = actual_stat.kind == .directory;
-            if (actual_is_directory != input_file.flags.is_directory) {
-                // Since this is an input file, this is a failure, not a cache miss.
-                return fail(diag, .{ .file_stat = .{
+            if (stat_result) |actual_stat| {
+                const actual_is_directory = actual_stat.kind == .directory;
+                if (actual_is_directory != input_file.flags.is_directory) {
+                    // Since this is an input file, this is a failure, not a cache miss.
+                    return fail(diag, .{ .file_stat = .{
+                        .file_offset = file_off,
+                        .err = if (actual_is_directory) error.IsDir else error.NotDir,
+                    } });
+                }
+                try input_file.setStat(m, .init(actual_stat));
+            } else |err| switch (err) {
+                error.Canceled => |e| return e,
+
+                error.FileNotFound => |e| if (input_file.flags.metadata_only) {
+                    input_file.flags.exists = false;
+                } else return fail(diag, .{ .file_stat = .{
                     .file_offset = file_off,
-                    .err = if (actual_is_directory) error.IsDir else error.NotDir,
-                } });
+                    .err = e,
+                } }),
+
+                else => |e| return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = e,
+                } }),
             }
-            try input_file.setStat(m, .init(actual_stat));
         }
 
         if (input_file.flags.metadata_only) {
@@ -1259,17 +1283,15 @@ pub const Manifest = struct {
                 input_path.have_handle = true;
             };
 
-            if (!input_path.have_stat) {
-                assert(!stat_path_ok);
-                const actual_stat = opened_dir.stat(io) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                };
-                try input_file.setStat(m, .init(actual_stat));
-            }
+            assert(!stat_path_ok);
+            const actual_stat = opened_dir.stat(io) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = e,
+                } }),
+            };
+            try input_file.setStat(m, .init(actual_stat));
 
             const dir_contents_start = m.all_input_content.items.len;
             hashDir(gpa, io, opened_dir, &input_file.digest, &m.all_input_content) catch |err| switch (err) {
@@ -1303,17 +1325,15 @@ pub const Manifest = struct {
                 input_path.have_handle = true;
             };
 
-            if (!input_path.have_stat) {
-                assert(!stat_path_ok);
-                const actual_stat = opened_file.stat(io) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                };
-                try input_file.setStat(m, .init(actual_stat));
-            }
+            assert(!stat_path_ok);
+            const actual_stat = opened_file.stat(io) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = e,
+                } }),
+            };
+            try input_file.setStat(m, .init(actual_stat));
 
             switch (input_path.contents.unwrap()) {
                 .requested => {
@@ -1330,12 +1350,19 @@ pub const Manifest = struct {
                         .len = @intCast(m.all_input_content.items.len - start),
                     });
                 },
-                .unrequested => hashFile(io, opened_file, &input_file.digest) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_read = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
+                .unrequested => {
+                    const prefixed_path: PrefixedPath = .{ .prefix = input_file.flags.prefix, .sub_path = file_path };
+                    if (!try m.getMemoizedDigest(prefixed_path, input_file.stat(), &input_file.digest)) {
+                        hashFile(io, gpa, opened_file, input_file.size, &input_file.digest) catch |err| switch (err) {
+                            error.Canceled => |e| return e,
+                            else => |e| return fail(diag, .{ .file_read = .{
+                                .file_offset = file_off,
+                                .err = e,
+                            } }),
+                        };
+
+                        try m.memoizeDigest(prefixed_path, input_file.stat(), &input_file.digest);
+                    }
                 },
                 .populated => unreachable,
             }
@@ -1365,63 +1392,62 @@ pub const Manifest = struct {
             if (mem.eql(u8, &disk_file.digest, &input_file.digest))
                 return .hit;
         }
-
-        if (input_path.have_stat) {
-            const changed = try disk_file.setStatChanged(m, input_file.stat());
-            if (!changed) return .hit;
-        }
+        // From this point in the function, since `input_file.digest` is not populated, it is used as a scratch
+        // space to compute the digest in case stat changed, in order to compare with `disk_file.digest`.
 
         if (disk_file.flags.metadata_only) {
-            if (!input_path.have_stat) {
-                // Since this is an input file, FileNotFound counts as a failure, not a cache miss.
-                const actual_stat = switch (input_path.getHandle(input_file)) {
-                    .none => parent_dir.statFile(io, file_path, .{}) catch |err| switch (err) {
-                        error.Canceled => |e| return e,
-                        else => |e| return fail(diag, .{ .file_stat = .{
-                            .file_offset = file_off,
-                            .err = e,
-                        } }),
-                    },
-                    .file => |opened_file| opened_file.stat(io) catch |err| switch (err) {
-                        error.Canceled => |e| return e,
-                        else => |e| return fail(diag, .{ .file_stat = .{
-                            .file_offset = file_off,
-                            .err = e,
-                        } }),
-                    },
-                    .dir => |opened_dir| opened_dir.stat(io) catch |err| switch (err) {
-                        error.Canceled => |e| return e,
-                        else => |e| return fail(diag, .{ .file_stat = .{
-                            .file_offset = file_off,
-                            .err = e,
-                        } }),
-                    },
-                };
-                // In the other case (have_stat=true), this check is redundant since we already asserted the flags are
-                // identical, which contains the prefix.
-                const actual_is_directory = actual_stat.kind == .directory;
-                if (actual_is_directory != disk_file.flags.is_directory) {
-                    // Since this is an input file, this is a failure, not a cache miss.
-                    return fail(diag, .{ .file_stat = .{
+            // Since this is an input file, FileNotFound counts as a failure, not a cache miss.
+            const stat_result = switch (input_path.getHandle(input_file)) {
+                .none => parent_dir.statFile(io, file_path, .{}),
+                .file => |opened_file| opened_file.stat(io),
+                .dir => |opened_dir| opened_dir.stat(io),
+            };
+            const actual_stat = stat_result catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                error.FileNotFound => |e| switch (disk_file.flags.exists) {
+                    false => return .hit,
+                    true => return fail(diag, .{ .file_stat = .{
                         .file_offset = file_off,
-                        .err = if (actual_is_directory) error.IsDir else error.NotDir,
-                    } });
-                }
-                const stat: Stat = .init(actual_stat);
-                const changed = try disk_file.setStatChanged(m, stat);
-                disk_file.hashFromMetadata();
-                if (!changed) return .hit;
+                        .err = e,
+                    } }),
+                },
+                else => |e| return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = e,
+                } }),
+            };
+            if (!disk_file.flags.exists) {
+                return .{ .path_created = file_off };
             }
+            // In the other case (have_stat=true), this check is redundant since we already asserted the flags are
+            // identical, which contains the prefix.
+            const actual_is_directory = actual_stat.kind == .directory;
+            if (actual_is_directory != disk_file.flags.is_directory) {
+                // Since this is an input file, this is a failure, not a cache miss.
+                return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = if (actual_is_directory) error.IsDir else error.NotDir,
+                } });
+            }
+            const stat: Stat = .init(actual_stat);
+            const changed = try disk_file.setStatChanged(m, stat);
+            disk_file.hashFromMetadata();
+            if (!changed) return .hit;
+
             return .{ .metadata_changed = file_off };
         }
 
         if (input_path.contents.get(m.all_input_content.items)) |file_or_dir_contents| {
             var hasher = hasher_init;
             hasher.update(file_or_dir_contents);
-            hasher.final(&disk_file.digest);
+            hasher.final(&input_file.digest);
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
-            return .{ .contents_changed = file_off };
+            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) {
+                return .hit;
+            } else {
+                @memcpy(&disk_file.digest, &input_file.digest);
+                return .{ .contents_changed = file_off };
+            }
         }
 
         if (disk_file.flags.is_directory) {
@@ -1443,19 +1469,17 @@ pub const Manifest = struct {
                 input_path.have_handle = true;
             };
 
-            if (!input_path.have_stat) {
-                const actual_stat = opened_dir.stat(io) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                };
-                if (!try disk_file.setStatChanged(m, .init(actual_stat))) return .hit;
-            }
+            const actual_stat = opened_dir.stat(io) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = e,
+                } }),
+            };
+            if (!try disk_file.setStatChanged(m, .init(actual_stat))) return .hit;
 
             const dir_contents_start = m.all_input_content.items.len;
-            hashDir(gpa, io, opened_dir, &disk_file.digest, &m.all_input_content) catch |err| switch (err) {
+            hashDir(gpa, io, opened_dir, &input_file.digest, &m.all_input_content) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
                 else => |e| return fail(diag, .{ .file_read = .{
                     .file_offset = file_off,
@@ -1471,8 +1495,12 @@ pub const Manifest = struct {
                 .populated => unreachable,
             };
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
-            return .{ .contents_changed = file_off };
+            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) {
+                return .hit;
+            } else {
+                @memcpy(&disk_file.digest, &input_file.digest);
+                return .{ .contents_changed = file_off };
+            }
         } else {
             const opened_file = if (input_path.have_handle)
                 input_path.handle.file
@@ -1489,21 +1517,19 @@ pub const Manifest = struct {
                 input_path.have_handle = true;
             };
 
-            if (!input_path.have_stat) {
-                const actual_stat = opened_file.stat(io) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_stat = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
-                };
-                if (!try disk_file.setStatChanged(m, .init(actual_stat))) return .hit;
-            }
+            const actual_stat = opened_file.stat(io) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| return fail(diag, .{ .file_stat = .{
+                    .file_offset = file_off,
+                    .err = e,
+                } }),
+            };
+            if (!try disk_file.setStatChanged(m, .init(actual_stat))) return .hit;
 
             switch (input_path.contents.unwrap()) {
                 .requested => {
                     const start = m.all_input_content.items.len;
-                    hashFileAppend(io, opened_file, &disk_file.digest, &m.all_input_content, gpa) catch |err| switch (err) {
+                    hashFileAppend(io, opened_file, &input_file.digest, &m.all_input_content, gpa) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => |e| return e,
                         else => |e| return fail(diag, .{ .file_read = .{
                             .file_offset = file_off,
@@ -1515,18 +1541,29 @@ pub const Manifest = struct {
                         .len = @intCast(m.all_input_content.items.len - start),
                     });
                 },
-                .unrequested => hashFile(io, opened_file, &disk_file.digest) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => |e| return fail(diag, .{ .file_read = .{
-                        .file_offset = file_off,
-                        .err = e,
-                    } }),
+                .unrequested => {
+                    const prefixed_path: PrefixedPath = .{ .prefix = disk_file.flags.prefix, .sub_path = file_path };
+                    if (!try m.getMemoizedDigest(prefixed_path, disk_file.stat(), &input_file.digest)) {
+                        hashFile(io, gpa, opened_file, disk_file.size, &input_file.digest) catch |err| switch (err) {
+                            error.Canceled => |e| return e,
+                            else => |e| return fail(diag, .{ .file_read = .{
+                                .file_offset = file_off,
+                                .err = e,
+                            } }),
+                        };
+
+                        try m.memoizeDigest(prefixed_path, disk_file.stat(), &input_file.digest);
+                    }
                 },
                 .populated => unreachable,
             }
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
-            return .{ .contents_changed = file_off };
+            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) {
+                return .hit;
+            } else {
+                @memcpy(&disk_file.digest, &input_file.digest);
+                return .{ .contents_changed = file_off };
+            }
         }
     }
 
@@ -1545,13 +1582,20 @@ pub const Manifest = struct {
 
         if (file.flags.metadata_only) {
             const actual_stat = parent_dir.statFile(io, file_path, .{}) catch |err| switch (err) {
-                error.FileNotFound => return .{ .path_deleted = file_off },
+                error.FileNotFound => switch (file.flags.exists) {
+                    false => return .hit,
+                    true => return .{ .path_deleted = file_off },
+                },
                 error.Canceled => |e| return e,
                 else => |e| return fail(diag, .{ .file_stat = .{
                     .file_offset = file_off,
                     .err = e,
                 } }),
             };
+
+            if (!file.flags.exists) {
+                return .{ .path_created = file_off };
+            }
 
             const actual_is_directory = actual_stat.kind == .directory;
             if (actual_is_directory != file.flags.is_directory) return .{ .directory_status_changed = file_off };
@@ -1561,6 +1605,8 @@ pub const Manifest = struct {
             if (changed) return .{ .metadata_changed = file_off };
             return .hit;
         }
+
+        assert(file.flags.exists); // file not existing can only be tracked with metadata_only
 
         if (file.flags.is_directory) {
             const opened_dir = parent_dir.openDir(io, file_path, .{
@@ -1622,13 +1668,18 @@ pub const Manifest = struct {
 
         if (try file.setStatChanged(m, .init(actual_stat))) {
             const prev_digest: BinDigest = file.digest;
-            hashFile(io, opened_file, &file.digest) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| return fail(diag, .{ .file_read = .{
-                    .file_offset = file_off,
-                    .err = e,
-                } }),
-            };
+            const prefixed_path: PrefixedPath = .{ .prefix = file.flags.prefix, .sub_path = file_path };
+            if (!try m.getMemoizedDigest(prefixed_path, file.stat(), &file.digest)) {
+                hashFile(io, gpa, opened_file, file.size, &file.digest) catch |err| switch (err) {
+                    error.Canceled => |e| return e,
+                    else => |e| return fail(diag, .{ .file_read = .{
+                        .file_offset = file_off,
+                        .err = e,
+                    } }),
+                };
+
+                try m.memoizeDigest(prefixed_path, file.stat(), &file.digest);
+            }
 
             if (!mem.eql(u8, &file.digest, &prev_digest)) return .{ .contents_changed = file_off };
         }
@@ -1651,8 +1702,8 @@ pub const Manifest = struct {
 
         // Next we will check the globally shared Cache timestamp, which is accessed
         // from multiple threads.
-        try man.cache.mutex.lock(io);
-        defer man.cache.mutex.unlock(io);
+        try man.cache.timestamp_mutex.lock(io);
+        defer man.cache.timestamp_mutex.unlock(io);
 
         // Save the global one to our local one to avoid locking next time.
         man.recent_problematic_timestamp = man.cache.recent_problematic_timestamp;
@@ -1684,6 +1735,66 @@ pub const Manifest = struct {
         return timestamp.nanoseconds >= man.recent_problematic_timestamp.nanoseconds;
     }
 
+    /// Assumes that `stat` has been obtained by way of `File.setStat` prior to
+    /// the file at `path` being read.
+    ///
+    /// Returns whether `digest` was modified.
+    fn getMemoizedDigest(
+        m: *Manifest,
+        path: PrefixedPath,
+        stat: Stat,
+        digest: *BinDigest,
+    ) Io.Cancelable!bool {
+        const cache = m.cache;
+
+        if (!cache.memoize_digests) return false;
+        if (stat.mtime.nanoseconds == 0) return false;
+
+        try cache.digests_mutex.lock(cache.io);
+        defer cache.digests_mutex.unlock(cache.io);
+
+        const entry = cache.digests.get(path) orelse return false;
+
+        if (entry.stat.size != stat.size or
+            entry.stat.inode != stat.inode or
+            entry.stat.mtime.nanoseconds != stat.mtime.nanoseconds) return false;
+
+        digest.* = entry.digest;
+        return true;
+    }
+
+    /// Assumes that `stat` has been obtained by way of `File.setStat` prior to
+    /// the file at `path` being read.
+    fn memoizeDigest(
+        m: *Manifest,
+        path: PrefixedPath,
+        stat: Stat,
+        digest: *const BinDigest,
+    ) Io.Cancelable!void {
+        const cache = m.cache;
+
+        if (!cache.memoize_digests) return;
+        if (stat.mtime.nanoseconds == 0) return;
+
+        try cache.digests_mutex.lock(cache.io);
+        defer cache.digests_mutex.unlock(cache.io);
+
+        // Memoization is just an optimization, so don't fail on OOM.
+        const gop = cache.digests.getOrPut(cache.gpa, path) catch return;
+
+        if (!gop.found_existing) {
+            var arena = cache.digests_arena.promote(cache.gpa);
+            defer cache.digests_arena = arena.state;
+
+            gop.key_ptr.sub_path = arena.allocator().dupe(u8, path.sub_path) catch {
+                cache.digests.removeByPtr(gop.key_ptr);
+                return;
+            };
+        }
+
+        gop.value_ptr.* = .{ .stat = stat, .digest = digest.* };
+    }
+
     pub const AddDiscoveredPathOptions = struct {
         discovered_path: DiscoveredPath,
         handle: PathHandle = .{ .file = null },
@@ -1713,7 +1824,14 @@ pub const Manifest = struct {
         pub fn format(this: @This(), w: *Io.Writer) Io.Writer.Error!void {
             switch (this) {
                 .none => return w.writeAll("none"),
-                else => |err, tag| return w.print("{t}: {t}", .{ tag, err }),
+
+                .open_file,
+                .open_dir,
+                .stat_file,
+                .stat_dir,
+                .read_file,
+                .read_dir,
+                => |err, tag| return w.print("{t}: {t}", .{ tag, err }),
             }
         }
     };
@@ -1725,6 +1843,8 @@ pub const Manifest = struct {
     } || Allocator.Error || Io.Cancelable;
 
     /// Add a file or directory as a dependency of process being cached, after cache miss occurs.
+    ///
+    /// The string memory pointed to by `AddDiscoveredPathOptions.discovered_path` is not captured.
     ///
     /// See also:
     /// * `addInputPath`
@@ -1753,6 +1873,7 @@ pub const Manifest = struct {
             .prefix = new_prefix,
             .is_directory = is_directory,
             .metadata_only = options.metadata_only,
+            .exists = true, // modified later if necessary
         };
 
         const gop = m.files.getOrPutAssumeCapacityContext(new_file_offset, .{ .contents = m.contents.items });
@@ -1786,44 +1907,73 @@ pub const Manifest = struct {
             return;
         }
 
-        const need_stat = options.stat == null;
         const metadata_only = header.flags.metadata_only;
         const prefix = header.flags.prefix;
 
         switch (options.handle) {
             .dir => |opt_handle| if (opt_handle) |handle| {
-                try populateDirectory(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                try populateDirectory(m, header, handle, options.contents, metadata_only, options.diagnostic);
             } else {
                 const dir = cache.prefixes()[prefix].handle;
                 const sub_path = file_offset.path(m.contents.items);
-                const handle = dir.openDir(io, sub_path, .{
+                if (dir.openDir(io, sub_path, .{
                     .access_sub_paths = false,
                     .iterate = true,
-                }) catch |err| switch (err) {
+                })) |handle| {
+                    defer handle.close(io);
+                    try populateDirectory(m, header, handle, options.contents, metadata_only, options.diagnostic);
+                } else |err| switch (err) {
                     error.Canceled => |e| return e,
+                    error.FileNotFound => |e| if (options.metadata_only) {
+                        header.flags.exists = false;
+                    } else {
+                        if (options.diagnostic) |d| d.* = .{ .open_dir = e };
+                        return error.FileSystemFailure;
+                    },
                     else => |e| {
                         if (options.diagnostic) |d| d.* = .{ .open_dir = e };
                         return error.FileSystemFailure;
                     },
-                };
-                defer handle.close(io);
-                try populateDirectory(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                }
             },
 
             .file => |opt_handle| if (opt_handle) |handle| {
-                try populateFile(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                try populateFile(
+                    m,
+                    header,
+                    .{ .prefix = prefix, .sub_path = file_offset.path(m.contents.items) },
+                    handle,
+                    options.contents,
+                    metadata_only,
+                    options.diagnostic,
+                );
             } else {
                 const dir = cache.prefixes()[prefix].handle;
                 const sub_path = file_offset.path(m.contents.items);
-                const handle = dir.openFile(io, sub_path, .{ .mode = .read_only }) catch |err| switch (err) {
+                if (dir.openFile(io, sub_path, .{ .mode = .read_only })) |handle| {
+                    defer handle.close(io);
+                    try populateFile(
+                        m,
+                        header,
+                        .{ .prefix = prefix, .sub_path = sub_path },
+                        handle,
+                        options.contents,
+                        metadata_only,
+                        options.diagnostic,
+                    );
+                } else |err| switch (err) {
                     error.Canceled => |e| return e,
+                    error.FileNotFound => |e| if (options.metadata_only) {
+                        header.flags.exists = false;
+                    } else {
+                        if (options.diagnostic) |d| d.* = .{ .open_file = e };
+                        return error.FileSystemFailure;
+                    },
                     else => |e| {
                         if (options.diagnostic) |d| d.* = .{ .open_file = e };
                         return error.FileSystemFailure;
                     },
-                };
-                defer handle.close(io);
-                try populateFile(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                }
             },
         }
     }
@@ -1889,7 +2039,7 @@ pub const Manifest = struct {
     fn populateFile(
         m: *Manifest,
         file: *File,
-        need_stat: bool,
+        path: PrefixedPath,
         handle: Io.File,
         contents: ?[]const u8,
         metadata_only: bool,
@@ -1897,16 +2047,15 @@ pub const Manifest = struct {
     ) AddDiscoveredPathError!void {
         const io = m.cache.io;
 
-        if (need_stat) {
-            const stat = handle.stat(io) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| {
-                    if (diagnostic) |d| d.* = .{ .stat_file = e };
-                    return error.FileSystemFailure;
-                },
-            };
-            try file.setStat(m, .init(stat));
-        }
+        const stat = handle.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (diagnostic) |d| d.* = .{ .stat_file = e };
+                return error.FileSystemFailure;
+            },
+        };
+        try file.setStat(m, .init(stat));
+
         if (metadata_only) {
             file.hashFromMetadata();
             return;
@@ -1915,21 +2064,22 @@ pub const Manifest = struct {
             var hasher = hasher_init;
             hasher.update(bytes);
             hasher.final(&file.digest);
-        } else {
-            hashFile(io, handle, &file.digest) catch |err| switch (err) {
+        } else if (!try m.getMemoizedDigest(path, file.stat(), &file.digest)) {
+            hashFile(io, m.cache.gpa, handle, file.size, &file.digest) catch |err| switch (err) {
                 error.Canceled => |e| return e,
                 else => |e| {
                     if (diagnostic) |d| d.* = .{ .read_file = e };
                     return error.FileSystemFailure;
                 },
             };
+
+            try m.memoizeDigest(path, file.stat(), &file.digest);
         }
     }
 
     fn populateDirectory(
         m: *Manifest,
         file: *File,
-        need_stat: bool,
         handle: Io.Dir,
         contents: ?[]const u8,
         metadata_only: bool,
@@ -1939,16 +2089,15 @@ pub const Manifest = struct {
         const io = cache.io;
         const gpa = cache.gpa;
 
-        if (need_stat) {
-            const stat = handle.stat(io) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| {
-                    if (diagnostic) |d| d.* = .{ .stat_dir = e };
-                    return error.FileSystemFailure;
-                },
-            };
-            try file.setStat(m, .init(stat));
-        }
+        const stat = handle.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (diagnostic) |d| d.* = .{ .stat_dir = e };
+                return error.FileSystemFailure;
+            },
+        };
+        try file.setStat(m, .init(stat));
+
         if (metadata_only) {
             file.hashFromMetadata();
             return;
@@ -2196,12 +2345,31 @@ pub const Manifest = struct {
         }
     }
 
-    fn hashFile(io: Io, file: Io.File, bin_digest: *[Hasher.mac_length]u8) Io.File.ReadPositionalError!void {
-        var buffer: [2048]u8 = undefined;
+    fn hashFile(
+        io: Io,
+        gpa: Allocator,
+        file: Io.File,
+        size: u64,
+        bin_digest: *[Hasher.mac_length]u8,
+    ) Io.File.ReadPositionalError!void {
+        var stack_buffer: [4 * 1024]u8 = undefined;
+        // We may be hashing huge files here, such as binaries that are hundreds
+        // of megabytes, or even several gigabytes, in size. Use a larger heap
+        // buffer to minimize the amount of syscalls if possible. This is only
+        // worth the syscall and page fault overhead if the buffer will be used
+        // multiple times, hence the multiplier on the threshold.
+        const heap_buffer_len = 256 * 1024;
+        const heap_buffer: ?[]u8 = if (size > 4 * heap_buffer_len)
+            gpa.alloc(u8, @min(size, heap_buffer_len)) catch null
+        else
+            null;
+        defer if (heap_buffer) |b| gpa.free(b);
+        const buffer: []u8 = heap_buffer orelse &stack_buffer;
+
         var hasher = hasher_init;
         var offset: u64 = 0;
         while (true) {
-            const n = try file.readPositional(io, &.{&buffer}, offset);
+            const n = try file.readPositional(io, &.{buffer}, offset);
             if (n == 0) break;
             hasher.update(buffer[0..n]);
             offset += n;
@@ -2313,6 +2481,13 @@ fn testGetCurrentFileTimestamp(io: Io, dir: Io.Dir) !Io.Timestamp {
     return (try file.stat(io)).mtime;
 }
 
+fn testWaitForFileTimestampTick(io: Io, dir: Io.Dir) !void {
+    const initial_time = try testGetCurrentFileTimestamp(io, dir);
+    while ((try testGetCurrentFileTimestamp(io, dir)).nanoseconds == initial_time.nanoseconds) {
+        try Io.Clock.Duration.sleep(.{ .clock = .boot, .raw = .fromNanoseconds(1) }, io);
+    }
+}
+
 test "cache file and then recall it" {
     const io = testing.io;
 
@@ -2332,11 +2507,7 @@ test "cache file and then recall it" {
     };
     defer testing.allocator.free(tmp_directory.path.?);
 
-    // Wait for file timestamps to tick
-    const initial_time = try testGetCurrentFileTimestamp(io, tmp.dir);
-    while ((try testGetCurrentFileTimestamp(io, tmp.dir)).nanoseconds == initial_time.nanoseconds) {
-        try Io.Clock.Duration.sleep(.{ .clock = .boot, .raw = .fromNanoseconds(1) }, io);
-    }
+    try testWaitForFileTimestampTick(io, tmp.dir);
 
     var digest1: HexDigest = undefined;
     var digest2: HexDigest = undefined;
@@ -2415,11 +2586,7 @@ test "check that changing a file causes cache miss" {
     };
     defer testing.allocator.free(tmp_directory.path.?);
 
-    // Wait for file timestamps to tick
-    const initial_time = try testGetCurrentFileTimestamp(io, tmp.dir);
-    while ((try testGetCurrentFileTimestamp(io, tmp.dir)).nanoseconds == initial_time.nanoseconds) {
-        try Io.Clock.Duration.sleep(.{ .clock = .boot, .raw = .fromNanoseconds(1) }, io);
-    }
+    try testWaitForFileTimestampTick(io, tmp.dir);
 
     var digest1: HexDigest = undefined;
     var digest2: HexDigest = undefined;
@@ -2482,6 +2649,91 @@ test "check that changing a file causes cache miss" {
         }
 
         try testing.expect(!mem.eql(u8, &digest1, &digest2));
+    }
+}
+
+test "changed metadata of input file but same digest causes hit" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+
+    const input_file_name = "input.txt";
+    const input_file_contents = "blah blah blah";
+    const temp_manifest_dir = "cache_hash_change_file_manifest_dir";
+
+    try tmp.dir.writeFile(io, .{ .sub_path = input_file_name, .data = input_file_contents });
+    const tmp_directory: Directory = .{
+        .path = try std.fs.path.join(gpa, &.{std.testing.TmpDir.parent_dir_path}),
+        .handle = tmp.dir,
+    };
+    defer gpa.free(tmp_directory.path.?);
+
+    try testWaitForFileTimestampTick(io, tmp.dir);
+
+    var digest1: HexDigest = undefined;
+    var digest2: HexDigest = undefined;
+
+    {
+        var cache: Cache = .{
+            .io = io,
+            .gpa = gpa,
+            .manifest_dir = try tmp.dir.createDirPathOpen(io, temp_manifest_dir, .{}),
+            .cwd = cwd,
+        };
+        cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+        cache.addPrefix(tmp_directory);
+        defer cache.manifest_dir.close(io);
+
+        {
+            var man = cache.obtain();
+            defer man.deinit();
+
+            man.hash.addBytes("hHHR7dRt");
+            try testing.expectEqual(
+                @as(Manifest.InputPath.Index, @fromBackingInt(0)),
+                try man.addInputPath(.{
+                    .root_dir = tmp_directory,
+                    .sub_path = input_file_name,
+                }, .{}),
+            );
+
+            var diag: Manifest.CheckDiagnostic = undefined;
+            try testing.expectEqual(.incomplete_manifest, try man.check(&diag, .none));
+
+            digest1 = man.missDigestHex();
+
+            try man.finalize();
+        }
+
+        // Same contents, but updates the metadata.
+        try tmp.dir.writeFile(io, .{ .sub_path = input_file_name, .data = input_file_contents });
+
+        {
+            var man = cache.obtain();
+            defer man.deinit();
+
+            man.hash.addBytes("hHHR7dRt");
+            try testing.expectEqual(
+                @as(Manifest.InputPath.Index, @fromBackingInt(0)),
+                try man.addInputPath(.{
+                    .root_dir = tmp_directory,
+                    .sub_path = input_file_name,
+                }, .{}),
+            );
+
+            var diag: Manifest.CheckDiagnostic = undefined;
+            try testing.expectEqual(.hit, try man.check(&diag, .none));
+
+            digest2 = man.hitDigestHex();
+            try testing.expectEqual(false, man.have_exclusive_lock);
+        }
+
+        try testing.expectEqualSlices(u8, &digest1, &digest2);
     }
 }
 
@@ -2557,11 +2809,7 @@ test "Manifest with files added after initial hash" {
     };
     defer testing.allocator.free(tmp_directory.path.?);
 
-    // Wait for file timestamps to tick
-    const initial_time = try testGetCurrentFileTimestamp(io, tmp.dir);
-    while ((try testGetCurrentFileTimestamp(io, tmp.dir)).nanoseconds == initial_time.nanoseconds) {
-        try Io.Clock.Duration.sleep(.{ .clock = .boot, .raw = .fromNanoseconds(1) }, io);
-    }
+    try testWaitForFileTimestampTick(io, tmp.dir);
 
     var digest1: HexDigest = undefined;
     var digest2: HexDigest = undefined;
@@ -2620,11 +2868,7 @@ test "Manifest with files added after initial hash" {
         // Modify the file added after initial hash
         try tmp.dir.writeFile(io, .{ .sub_path = temp_file2, .data = "Hello world the second, updated\n" });
 
-        // Wait for file timestamps to tick
-        const initial_time2 = try testGetCurrentFileTimestamp(io, tmp.dir);
-        while ((try testGetCurrentFileTimestamp(io, tmp.dir)).nanoseconds == initial_time2.nanoseconds) {
-            try Io.Clock.Duration.sleep(.{ .clock = .boot, .raw = .fromNanoseconds(1) }, io);
-        }
+        try testWaitForFileTimestampTick(io, tmp.dir);
 
         {
             var man = cache.obtain();

@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Target = std.Target;
 
 /// Only covers EAX for now.
-const Xcr0 = packed struct(u32) {
+const Xcr0 = bitpack struct(u32) {
     x87: bool,
     sse: bool,
     avx: bool,
@@ -41,15 +41,15 @@ inline fn hasMask(input: u32, mask: u32) bool {
     return (input & mask) == mask;
 }
 
-pub fn detectNativeCpuAndFeatures(arch: Target.Cpu.Arch) Target.Cpu {
+pub fn detectCpuAndFeatures(arch: Target.Cpu.Arch) Target.Cpu {
     var cpu = Target.Cpu{
         .arch = arch,
-        .model = Target.Cpu.Model.generic(arch),
+        .model = Target.Cpu.Model.generic(arch).?,
         .features = Target.Cpu.Feature.Set.empty,
     };
 
     // First we detect features, to use as hints when detecting CPU Model.
-    detectNativeFeatures(&cpu);
+    detectFeatures(&cpu);
 
     var leaf = cpuid(0, 0);
     const max_leaf = leaf.eax;
@@ -74,13 +74,14 @@ pub fn detectNativeCpuAndFeatures(arch: Target.Cpu.Arch) Target.Cpu {
         if (switch (vendor) {
             0x756e6547 => detectIntelProcessor(&cpu, family, model, brand_id),
             0x68747541 => detectAmdProcessor(&cpu, family, model),
+            0x6f677948 => detectHygonProcessor(family, model),
             else => null,
         }) |m| b: {
             // Some hypervisors are evil liars and will operate in long mode while identifying as a
             // CPU model that never had long mode in reality. We've seen this in practice with
             // athlon_xp (AMD K7). Catch this contradiction and fall back to using a generic CPU
             // model with the features we detected earlier.
-            if (cpu.has(.x86, .@"64bit") and !Target.x86.featureSetHas(m.features, .@"64bit")) break :b;
+            if (cpu.has(.x86, .@"64bit") and !m.toCpu(arch).has(.x86, .@"64bit")) break :b;
 
             cpu.model = m;
         }
@@ -89,7 +90,7 @@ pub fn detectNativeCpuAndFeatures(arch: Target.Cpu.Arch) Target.Cpu {
     // Add the CPU model's feature set into the working set, but then
     // override with actual detected features again.
     cpu.features.addFeatureSet(cpu.model.features);
-    detectNativeFeatures(&cpu);
+    detectFeatures(&cpu);
 
     cpu.features.populateDependencies(cpu.arch.allFeaturesList());
 
@@ -209,12 +210,28 @@ fn detectAmdProcessor(cpu: *const Target.Cpu, family: u32, model: u32) ?*const T
             0x10...0x1f, 0x60...0x6f, 0x70...0x7f, 0xa0...0xaf => &Target.x86.cpu.znver4,
             else => &Target.x86.cpu.znver3,
         },
-        26 => &Target.x86.cpu.znver5,
+        26 => switch (model) {
+            0x50...0x5f, 0x80...0xcf, 0xd8...0xe7 => &Target.x86.cpu.znver6,
+            else => &Target.x86.cpu.znver5,
+        },
         else => null,
     };
 }
 
-fn detectNativeFeatures(cpu: *Target.Cpu) void {
+fn detectHygonProcessor(family: u32, model: u32) ?*const Target.Cpu.Model {
+    return switch (family) {
+        24 => switch (model) {
+            4 => &Target.x86.cpu.c86_4g_m4,
+            6 => &Target.x86.cpu.c86_4g_m6,
+            7 => &Target.x86.cpu.c86_4g_m7,
+            8 => &Target.x86.cpu.c86_4g_m8,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+fn detectFeatures(cpu: *Target.Cpu) void {
     var leaf = cpuid(0, 0);
 
     const max_level = leaf.eax;
@@ -340,9 +357,11 @@ fn detectNativeFeatures(cpu: *Target.Cpu) void {
 
         // AMD uses a different bit for prefetchi.
         setFeature(cpu, .prefetchi, bit(leaf.eax, 20));
+        setFeature(cpu, .avx512bmm, bit(leaf.eax, 23) and has_avx512_save);
     } else {
         for ([_]Target.x86.Feature{
             .prefetchi,
+            .avx512bmm,
         }) |feat| {
             setFeature(cpu, feat, false);
         }
@@ -445,6 +464,7 @@ fn detectNativeFeatures(cpu: *Target.Cpu) void {
             setFeature(cpu, .nf, bit(leaf.edx, 21) and has_apx_save);
             setFeature(cpu, .cf, bit(leaf.edx, 21) and has_apx_save);
             setFeature(cpu, .zu, bit(leaf.edx, 21) and has_apx_save);
+            setFeature(cpu, .jmpabs, bit(leaf.edx, 21) and has_apx_save);
 
             break :has_avx10 bit(leaf.edx, 19);
         } else {
@@ -474,6 +494,7 @@ fn detectNativeFeatures(cpu: *Target.Cpu) void {
                 .nf,
                 .cf,
                 .zu,
+                .jmpabs,
             }) |feat| {
                 setFeature(cpu, feat, false);
             }
@@ -559,6 +580,7 @@ fn detectNativeFeatures(cpu: *Target.Cpu) void {
             .nf,
             .cf,
             .zu,
+            .jmpabs,
         }) |feat| {
             setFeature(cpu, feat, false);
         }
@@ -624,7 +646,7 @@ fn detectNativeFeatures(cpu: *Target.Cpu) void {
     }
 }
 
-const CpuidLeaf = packed struct {
+const CpuidLeaf = bitpack struct {
     eax: u32,
     ebx: u32,
     ecx: u32,

@@ -3,7 +3,7 @@
 const Walk = @This();
 const std = @import("std");
 const Ast = std.zig.Ast;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const log = std.log;
 const gpa = std.heap.wasm_allocator;
 const Oom = error{OutOfMemory};
@@ -707,7 +707,7 @@ fn expr(w: *Walk, scope: *Scope, parent_decl: Decl.Index, node: Ast.Node.Index) 
         .greater_or_equal,
         .less_than,
         .less_or_equal,
-        .array_cat,
+        .cat,
 
         .error_union,
         .merge_error_sets,

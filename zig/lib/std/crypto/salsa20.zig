@@ -1,7 +1,9 @@
-const std = @import("std");
 const builtin = @import("builtin");
+
+const std = @import("std");
+const assert = std.safety.assert;
 const crypto = std.crypto;
-const debug = std.debug;
+const lang = std.lang;
 const math = std.math;
 const mem = std.mem;
 
@@ -334,7 +336,7 @@ pub fn Salsa(comptime rounds: comptime_int) type {
         /// WARNING: This function doesn't provide authenticated encryption.
         /// Using the AEAD or one of the `box` versions is usually preferred.
         pub fn xor(out: []u8, in: []const u8, counter: u64, key: [key_length]u8, nonce: [nonce_length]u8) void {
-            debug.assert(in.len == out.len);
+            assert(in.len == out.len);
 
             var d: [4]u32 = undefined;
             d[0] = mem.readInt(u32, nonce[0..4], .little);
@@ -390,7 +392,7 @@ pub const XSalsa20Poly1305 = struct {
     /// the ciphertext, its length must not be under an adversary's
     /// control.
     pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) void {
-        debug.assert(c.len == m.len);
+        assert(c.len == m.len);
         const extended = extend(rounds, k, npub);
         var block0: [64]u8 = @splat(0);
         const mlen0 = @min(32, m.len);
@@ -422,7 +424,7 @@ pub const XSalsa20Poly1305 = struct {
     ///
     /// Contents of `m` are undefined if an error is returned.
     pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, k: [key_length]u8) AuthenticationError!void {
-        debug.assert(c.len == m.len);
+        assert(c.len == m.len);
         const extended = extend(rounds, k, npub);
         var block0: [64]u8 = @splat(0);
         const mlen0 = @min(32, c.len);
@@ -436,7 +438,6 @@ pub const XSalsa20Poly1305 = struct {
 
         const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
         if (!verify) {
-            crypto.secureZero(u8, &computed_tag);
             @memset(m, undefined);
             return error.AuthenticationFailed;
         }
@@ -462,7 +463,7 @@ pub const SecretBox = struct {
     /// Encrypt and authenticate `m` using a nonce `npub` and a key `k`.
     /// `c` must be exactly `tag_length` longer than `m`, as it will store both the ciphertext and the authentication tag.
     pub fn seal(c: []u8, m: []const u8, npub: [nonce_length]u8, k: [key_length]u8) void {
-        debug.assert(c.len == tag_length + m.len);
+        assert(c.len == tag_length + m.len);
         XSalsa20Poly1305.encrypt(c[tag_length..], c[0..tag_length], m, "", npub, k);
     }
 
@@ -472,7 +473,7 @@ pub const SecretBox = struct {
         if (c.len < tag_length) {
             return error.AuthenticationFailed;
         }
-        debug.assert(m.len == c.len - tag_length);
+        assert(m.len == c.len - tag_length);
         return XSalsa20Poly1305.decrypt(m, c[tag_length..], c[0..tag_length].*, "", npub, k);
     }
 };
@@ -550,7 +551,7 @@ pub const SealedBox = struct {
     /// Encrypt a message `m` for a recipient whose public key is `public_key`.
     /// `c` must be `seal_length` bytes larger than `m`, so that the required metadata can be added.
     pub fn seal(io: std.Io, c: []u8, m: []const u8, public_key: [public_length]u8) (WeakPublicKeyError || IdentityElementError)!void {
-        debug.assert(c.len == m.len + seal_length);
+        assert(c.len == m.len + seal_length);
         var ekp = KeyPair.generate(io);
         const nonce = createNonce(ekp.public_key, public_key);
         c[0..public_length].* = ekp.public_key;

@@ -17,6 +17,7 @@ pub const Token = struct {
         .{ "anyframe", .keyword_anyframe },
         .{ "anytype", .keyword_anytype },
         .{ "asm", .keyword_asm },
+        .{ "bitpack", .keyword_bitpack },
         .{ "break", .keyword_break },
         .{ "callconv", .keyword_callconv },
         .{ "catch", .keyword_catch },
@@ -141,6 +142,7 @@ pub const Token = struct {
         keyword_anyframe,
         keyword_anytype,
         keyword_asm,
+        keyword_bitpack,
         keyword_break,
         keyword_callconv,
         keyword_catch,
@@ -263,6 +265,7 @@ pub const Token = struct {
                 .keyword_anyframe => "anyframe",
                 .keyword_anytype => "anytype",
                 .keyword_asm => "asm",
+                .keyword_bitpack => "bitpack",
                 .keyword_break => "break",
                 .keyword_callconv => "callconv",
                 .keyword_catch => "catch",
@@ -1665,6 +1668,49 @@ test "invalid tabs and carriage returns" {
     // https://github.com/ziglang/zig-spec/issues/38
     try testTokenize("\tpub\tswitch\t", &.{ .keyword_pub, .keyword_switch });
     try testTokenize("\rpub\rswitch\r", &.{ .keyword_pub, .keyword_switch });
+}
+
+test "bang" {
+    try testTokenize("a!=b", &.{ .identifier, .bang_equal, .identifier });
+    try testTokenize("!a", &.{ .bang, .identifier });
+    try testTokenize("anyerror!void", &.{ .identifier, .bang, .identifier });
+    try testTokenize("!void", &.{ .bang, .identifier });
+}
+
+test "ampersand" {
+    try testTokenize("&a", &.{ .ampersand, .identifier });
+    try testTokenize("&", &.{.ampersand});
+    try testTokenize("&=", &.{.ampersand_equal});
+    try testTokenize("&[_]", &.{ .ampersand, .l_bracket, .identifier, .r_bracket });
+    try testTokenize("&.", &.{ .ampersand, .period });
+}
+
+test "caret" {
+    try testTokenize("^", &.{.caret});
+    try testTokenize("^=", &.{.caret_equal});
+}
+
+test "percent" {
+    try testTokenize("%", &.{.percent});
+    try testTokenize("%=", &.{.percent_equal});
+}
+
+test "wrapping operators" {
+    try testTokenize("-%", &.{.minus_percent});
+    try testTokenize("+%", &.{.plus_percent});
+    try testTokenize("*%", &.{.asterisk_percent});
+}
+
+test "angle brackets" {
+    try testTokenize("=>", &.{.equal_angle_bracket_right});
+    try testTokenize("<", &.{.angle_bracket_left});
+    try testTokenize("<=", &.{.angle_bracket_left_equal});
+    try testTokenize("<<", &.{.angle_bracket_angle_bracket_left});
+    try testTokenize("<<=", &.{.angle_bracket_angle_bracket_left_equal});
+    try testTokenize(">", &.{.angle_bracket_right});
+    try testTokenize(">=", &.{.angle_bracket_right_equal});
+    try testTokenize(">>", &.{.angle_bracket_angle_bracket_right});
+    try testTokenize(">>=", &.{.angle_bracket_angle_bracket_right_equal});
 }
 
 test "fuzzable properties upheld" {

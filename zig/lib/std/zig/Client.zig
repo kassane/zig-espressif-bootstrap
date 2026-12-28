@@ -3,7 +3,7 @@ const Client = @This();
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Configuration = std.Build.Configuration;
 const OutMessage = std.zig.Client.Message;
 const InMessage = std.zig.Server.Message;
@@ -104,7 +104,7 @@ pub const Message = struct {
         step_count: u32,
         flags: Flags,
 
-        pub const Flags = packed struct(u32) {
+        pub const Flags = bitpack struct(u32) {
             /// Can only be enabled when the server declared support for file
             /// watching.
             watch: bool,

@@ -5,7 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const fatal = std.process.fatal;
 const Path = std.Build.Cache.Path;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const SeenPcsHeader = std.Build.abi.fuzz.SeenPcsHeader;
 
 pub fn main(init: std.process.Init) !void {
@@ -24,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
         , .{if (args.len == 0) "dump-cov" else args[0]}),
     };
 
-    const target = std.zig.resolveTargetQueryOrFatal(io, try .parse(.{
+    const target = std.zig.resolveTargetQueryOrFatal(io, arena, try .parse(.{
         .arch_os_abi = target_query_str,
     }));
 
@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     var debug_info = std.debug.Info.load(gpa, io, exe_path, &coverage, target.ofmt, target.cpu.arch) catch |err| {
         fatal("failed to load debug info for {f}: {t}", .{ exe_path, err });
     };
-    defer debug_info.deinit(gpa);
+    defer debug_info.deinit(gpa, io);
 
     const cov_bytes = cov_path.root_dir.handle.readFileAllocOptions(
         io,

@@ -1,5 +1,5 @@
 const std = @import("../../std.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const meta = std.meta;
@@ -14,6 +14,8 @@ gpa: Allocator,
 ais: *AutoIndentingStream,
 tree: Ast,
 fixups: Fixups,
+checking_newlines: bool,
+scratch_array_init: std.ArrayList(usize),
 
 const indent_delta = 4;
 const asm_indent_delta = 2;
@@ -43,6 +45,8 @@ pub const Fixups = struct {
     replace_nodes_with_node: std.AutoHashMapUnmanaged(Ast.Node.Index, Ast.Node.Index) = .empty,
     /// Change all identifier names matching the key to be value instead.
     rename_identifiers: std.array_hash_map.String([]const u8) = .empty,
+    /// Add parentheses surrounding the node.
+    insert_parentheses: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
 
     /// All `@import` builtin calls which refer to a file path will be prefixed
     /// with this path.
@@ -56,6 +60,7 @@ pub const Fixups = struct {
             f.append_string_after_node.count() +
             f.replace_nodes_with_node.count() +
             f.rename_identifiers.count() +
+            f.insert_parentheses.count() +
             @intFromBool(f.rebase_imported_paths != null);
     }
 
@@ -67,6 +72,7 @@ pub const Fixups = struct {
         f.append_string_after_node.clearRetainingCapacity();
         f.replace_nodes_with_node.clearRetainingCapacity();
         f.rename_identifiers.clearRetainingCapacity();
+        f.insert_parentheses.clearRetainingCapacity();
 
         f.rebase_imported_paths = null;
     }
@@ -79,20 +85,24 @@ pub const Fixups = struct {
         f.append_string_after_node.deinit(gpa);
         f.replace_nodes_with_node.deinit(gpa);
         f.rename_identifiers.deinit(gpa);
+        f.insert_parentheses.deinit(gpa);
         f.* = undefined;
     }
 };
 
 pub fn renderTree(gpa: Allocator, w: *Writer, tree: Ast, fixups: Fixups) Error!void {
     assert(tree.errors.len == 0); // Cannot render an invalid tree.
-    var auto_indenting_stream: AutoIndentingStream = .init(gpa, w, indent_delta);
-    defer auto_indenting_stream.deinit();
+    var auto_indenting_stream: AutoIndentingStream = .init(w, indent_delta);
+    defer auto_indenting_stream.deinit(gpa);
     var r: Render = .{
         .gpa = gpa,
         .ais = &auto_indenting_stream,
         .tree = tree,
         .fixups = fixups,
+        .checking_newlines = false,
+        .scratch_array_init = .empty,
     };
+    defer r.scratch_array_init.deinit(gpa);
 
     // Render all the line comments at the beginning of the file.
     const comment_end_loc = tree.tokenStart(0);
@@ -146,6 +156,8 @@ fn renderMember(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     if (r.fixups.omit_nodes.contains(decl)) return;
     try renderDocComments(r, tree.firstToken(decl));
     switch (tree.nodeTag(decl)) {
@@ -200,7 +212,7 @@ fn renderMember(
             }
             try renderExpression(r, fn_proto, .space);
             if (r.fixups.gut_functions.contains(decl)) {
-                try ais.pushIndent(.normal);
+                try ais.pushIndent(gpa, .normal);
                 const lbrace = tree.nodeMainToken(body_node);
                 try renderToken(r, lbrace, .newline);
                 try discardAllParams(r, fn_proto);
@@ -209,7 +221,7 @@ fn renderMember(
                 try ais.insertNewline();
                 try renderToken(r, tree.lastToken(body_node), space); // rbrace
             } else if (r.fixups.unused_var_decls.count() != 0) {
-                try ais.pushIndent(.normal);
+                try ais.pushIndent(gpa, .normal);
                 const lbrace = tree.nodeMainToken(body_node);
                 try renderToken(r, lbrace, .newline);
 
@@ -270,7 +282,7 @@ fn renderMember(
         .simple_var_decl,
         .aligned_var_decl,
         => {
-            try ais.pushSpace(.semicolon);
+            try ais.pushSpace(gpa, .semicolon);
             try renderVarDecl(r, tree.fullVarDecl(decl).?, false, .semicolon);
             ais.popSpace();
         },
@@ -314,6 +326,8 @@ fn renderExpressions(r: *Render, expressions: []const Ast.Node.Index, space: Spa
 fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     if (r.fixups.replace_nodes_with_string.get(node)) |replacement| {
         try ais.writeAll(replacement);
         try renderOnlySpace(r, space);
@@ -415,9 +429,12 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
                 tree.tokenTag(fallback_first) == .multiline_string_literal_line;
             const after_op_space: Space = if (seperate_line) .newline else .space;
 
+            if (r.fixups.insert_parentheses.contains(node)) {
+                try ais.writeByte('(');
+            }
             try renderExpression(r, lhs, .space); // target
 
-            try ais.pushIndent(.normal);
+            try ais.pushIndent(gpa, .normal);
             if (tree.tokenTag(fallback_first - 1) == .pipe) {
                 try renderToken(r, main_token, .space); // catch keyword
                 try renderToken(r, main_token + 1, .none); // pipe
@@ -427,7 +444,16 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
                 assert(tree.tokenTag(fallback_first - 1) == .keyword_catch);
                 try renderToken(r, main_token, after_op_space); // catch keyword
             }
-            try renderExpression(r, rhs, space); // fallback
+            if (r.fixups.insert_parentheses.contains(node)) {
+                try renderExpression(r, rhs, .none);
+                try ais.writeByte(')');
+                const right_most_token = tree.lastToken(rhs);
+                const lexeme = tokenSliceForRender(tree, right_most_token);
+                // If our space is .none, then the above code functions is normal and below shouldn't run
+                if (space != .none) try renderSpace(r, right_most_token, lexeme.len, space);
+            } else {
+                try renderExpression(r, rhs, space); // fallback
+            }
             ais.popIndent();
         },
 
@@ -435,7 +461,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             const lhs, const name_token = tree.nodeData(node).node_and_token;
             const dot_token = name_token - 1;
 
-            try ais.pushIndent(.field_access);
+            try ais.pushIndent(gpa, .field_access);
 
             const lhs_last_token = tree.lastToken(lhs);
             const same_line = tree.tokensOnSameLine(lhs_last_token, name_token);
@@ -496,7 +522,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             try renderExpression(r, lhs, .space);
             const op_token = tree.nodeMainToken(node);
-            try ais.pushIndent(.after_equals);
+            try ais.pushIndent(gpa, .after_equals);
             const rhs_seperate_line = !tree.tokensOnSameLine(op_token, op_token + 1) or
                 tree.tokenTag(op_token + 1) == .multiline_string_literal_line;
             try renderToken(r, op_token, if (rhs_seperate_line) .newline else .space);
@@ -507,7 +533,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .add,
         .add_wrap,
         .add_sat,
-        .array_cat,
+        .cat,
         .bang_equal,
         .bit_and,
         .bit_or,
@@ -534,13 +560,25 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .@"orelse",
         => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
+            if (r.fixups.insert_parentheses.contains(node)) {
+                try ais.writeByte('(');
+            }
             try renderExpression(r, lhs, .space);
             const op_token = tree.nodeMainToken(node);
-            try ais.pushIndent(.binop);
+            try ais.pushIndent(gpa, .binop);
             const rhs_seperate_line = !tree.tokensOnSameLine(op_token, op_token + 1) or
                 tree.tokenTag(op_token + 1) == .multiline_string_literal_line;
             try renderToken(r, op_token, if (rhs_seperate_line) .newline else .space);
-            try renderExpression(r, rhs, space);
+            if (r.fixups.insert_parentheses.contains(node)) {
+                try renderExpression(r, rhs, .none);
+                try ais.writeByte(')');
+                const right_most_token = tree.lastToken(rhs);
+                const lexeme = tokenSliceForRender(tree, right_most_token);
+                // If our space was already .none, then the line below will be redundent as above handles it.
+                if (space != .none) try renderSpace(r, right_most_token, lexeme.len, space);
+            } else {
+                try renderExpression(r, rhs, space);
+            }
             ais.popIndent();
         },
 
@@ -563,7 +601,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
                     else => try renderExpression(r, variable_node, variable_space),
                 }
             }
-            try ais.pushIndent(.after_equals);
+            try ais.pushIndent(gpa, .after_equals);
             const expr_seperate_line =
                 !tree.tokensOnSameLine(full.ast.equal_token, full.ast.equal_token + 1) or
                 tree.tokenTag(full.ast.equal_token + 1) == .multiline_string_literal_line;
@@ -645,7 +683,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             const one_line = tree.tokensOnSameLine(lbracket, rbracket) and
                 !try rendersMultiline(r, rhs);
             const inner_space = if (one_line) Space.none else Space.newline;
-            try ais.pushIndent(.normal);
+            try ais.pushIndent(gpa, .normal);
             try renderToken(r, lbracket, inner_space); // [
             try renderExpression(r, rhs, inner_space);
             ais.popIndent();
@@ -698,7 +736,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
 
         .grouped_expression => {
             const expr, const rparen = tree.nodeData(node).node_and_token;
-            try ais.pushIndent(.normal);
+            try ais.pushIndent(gpa, .normal);
             try renderToken(r, tree.nodeMainToken(node), .none); // lparen
             try renderExpression(r, expr, .none);
             ais.popIndent();
@@ -730,7 +768,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
 
             if (!isOneLineErrorSetDecl(tree, lbrace, rbrace)) {
                 // Render each member on a new line.
-                try ais.pushIndent(.normal);
+                try ais.pushIndent(gpa, .normal);
                 try renderToken(r, lbrace, .newline);
                 var i = lbrace + 1;
                 while (i < rbrace) : (i += 1) {
@@ -743,7 +781,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
                     switch (tag) {
                         .doc_comment => try renderToken(r, i, .newline),
                         .identifier => {
-                            try ais.pushSpace(.comma);
+                            try ais.pushSpace(gpa, .comma);
                             try renderIdentifier(r, i, .comma, .eagerly_unquote);
                             ais.popSpace();
                         },
@@ -874,12 +912,12 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             try renderExpression(r, full.ast.condition, .none); // condition expression
             try renderToken(r, rparen, .space); // )
 
-            try ais.pushIndent(.normal);
+            try ais.pushIndent(gpa, .normal);
             if (full.ast.cases.len == 0) {
                 try renderToken(r, rparen + 1, .none); // {
             } else {
                 try renderToken(r, rparen + 1, .newline); // {
-                try ais.pushSpace(.comma);
+                try ais.pushSpace(gpa, .comma);
                 try renderExpressions(r, full.ast.cases, .comma);
                 ais.popSpace();
             }
@@ -971,8 +1009,8 @@ fn rendersMultiline(r: *const Render, node: Ast.Node.Index) error{OutOfMemory}!b
     };
 
     if (r.ais.disabled_offset != null) return true;
-    var sub_ais: AutoIndentingStream = .init(r.gpa, &no_nl_w, r.ais.indent_delta);
-    defer sub_ais.deinit();
+    var sub_ais: AutoIndentingStream = .init(&no_nl_w, r.ais.indent_delta);
+    defer sub_ais.deinit(r.gpa);
     // The following are needed to make sure isLineOverIndented is correct
     sub_ais.indent_count = r.ais.indent_count;
     sub_ais.applied_indent = r.ais.applied_indent;
@@ -983,6 +1021,8 @@ fn rendersMultiline(r: *const Render, node: Ast.Node.Index) error{OutOfMemory}!b
         .ais = &sub_ais,
         .tree = r.tree,
         .fixups = r.fixups,
+        .checking_newlines = true,
+        .scratch_array_init = undefined, // unused since `checking_newlines` is `true`
     };
 
     renderExpression(&sub_r, node, .none) catch |err| return switch (err) {
@@ -1004,12 +1044,14 @@ fn renderArrayType(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     const rbracket = tree.firstToken(array_type.ast.elem_type) - 1;
     const one_line = tree.tokensOnSameLine(array_type.ast.lbracket, rbracket) and
         !try rendersMultiline(r, array_type.ast.elem_count) and
         (if (array_type.ast.sentinel.unwrap()) |s| !try rendersMultiline(r, s) else true);
     const inner_space = if (one_line) Space.none else Space.newline;
-    try ais.pushIndent(.normal);
+    try ais.pushIndent(gpa, .normal);
     try renderToken(r, array_type.ast.lbracket, inner_space); // lbracket
     try renderExpression(r, array_type.ast.elem_count, inner_space);
     if (array_type.ast.sentinel.unwrap()) |sentinel| {
@@ -1237,6 +1279,7 @@ fn renderVarDeclWithoutFixups(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
 
     if (var_decl.visib_token) |visib_token| {
         try renderToken(r, visib_token, Space.space); // pub
@@ -1342,7 +1385,7 @@ fn renderVarDeclWithoutFixups(
     const rhs_seperate_line = !tree.tokensOnSameLine(eq_token, eq_token + 1) or
         tree.tokenTag(eq_token + 1) == .multiline_string_literal_line;
     const eq_space: Space = if (rhs_seperate_line) .newline else .space;
-    try ais.pushIndent(.after_equals);
+    try ais.pushIndent(gpa, .after_equals);
     try renderToken(r, eq_token, eq_space); // =
     try renderExpression(r, init_node, space); // ;
     ais.popIndent();
@@ -1440,13 +1483,15 @@ fn renderThenElse(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     const then_expr_is_block = nodeIsBlock(tree.nodeTag(then_expr));
     const then_expr_first_token = tree.firstToken(then_expr);
     const indent_then_expr = !then_expr_is_block and
         (!tree.tokensOnSameLine(last_prefix_token, then_expr_first_token) or
             tree.tokenTag(then_expr_first_token) == .multiline_string_literal_line);
 
-    if (indent_then_expr) try ais.pushIndent(.normal);
+    if (indent_then_expr) try ais.pushIndent(gpa, .normal);
 
     if (then_expr_is_block and ais.isLineOverIndented()) {
         ais.disableIndentCommitting();
@@ -1476,13 +1521,13 @@ fn renderThenElse(
             last_else_token = error_token + 1; // |
         }
 
-        const indent_else_expr = indent_then_expr and
+        const indent_else_expr = (indent_then_expr and
             !nodeIsBlock(tree.nodeTag(else_expr)) and
-            !nodeIsIfForWhileSwitch(tree.nodeTag(else_expr)) or
+            !nodeIsIfForWhileSwitch(tree.nodeTag(else_expr))) or
             tree.tokenTag(tree.firstToken(else_expr)) ==
                 .multiline_string_literal_line;
         if (indent_else_expr) {
-            try ais.pushIndent(.normal);
+            try ais.pushIndent(gpa, .normal);
             try renderToken(r, last_else_token, .newline);
             try renderExpression(r, else_expr, space);
             ais.popIndent();
@@ -1499,6 +1544,8 @@ fn renderThenElse(
 fn renderFor(r: *Render, for_node: Ast.full.For, space: Space) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     const token_tags = tree.tokens.items(.tag);
 
     if (for_node.label_token) |label| {
@@ -1520,7 +1567,7 @@ fn renderFor(r: *Render, for_node: Ast.full.For, space: Space) Error!void {
     const capture_trailing_comma = token_tags[@intCast(pipe - 1)] == .comma;
 
     if (capture_trailing_comma)
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
     try renderToken(r, cur - 1, if (capture_trailing_comma) .newline else .none); // |
     while (true) {
         if (token_tags[cur] == .asterisk) {
@@ -1559,6 +1606,8 @@ fn renderContainerField(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     var field = field_param;
     if (container != .tuple) field.convertToNonTupleLike(&tree);
     const quote: QuoteBehavior = switch (container) {
@@ -1624,7 +1673,7 @@ fn renderContainerField(
             tree.tokenTag(eq_token + 1) == .multiline_string_literal_line;
         const eq_space: Space = if (seperate_line) .newline else .space;
 
-        try ais.pushIndent(.after_equals);
+        try ais.pushIndent(gpa, .after_equals);
         try renderToken(r, eq_token, eq_space); // =
         if (eq_space == .space) {
             ais.popIndent();
@@ -1760,6 +1809,7 @@ fn isOneLineFnProto(
 fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
 
     const after_fn_token = fn_proto.ast.fn_token + 1;
     const lparen = if (tree.tokenTag(after_fn_token) == .identifier) blk: {
@@ -1827,7 +1877,7 @@ fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!voi
         }
     } else {
         // One param per line.
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         try renderToken(r, lparen, .newline); // (
 
         var param_i: usize = 0;
@@ -1873,7 +1923,7 @@ fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!voi
             }
             const param = fn_proto.ast.params[param_i];
             param_i += 1;
-            try ais.pushSpace(.comma);
+            try ais.pushSpace(gpa, .comma);
             try renderExpression(r, param, .comma);
             ais.popSpace();
             last_param_token = tree.lastToken(param);
@@ -1942,6 +1992,8 @@ fn renderSwitchCase(
 ) Error!void {
     const ais = r.ais;
     const tree = r.tree;
+    const gpa = r.gpa;
+
     const trailing_comma = tree.tokenTag(switch_case.ast.arrow_token - 1) == .comma;
     const has_comment_before_arrow = blk: {
         if (switch_case.ast.values.len == 0) break :blk false;
@@ -1958,7 +2010,7 @@ fn renderSwitchCase(
         try renderToken(r, switch_case.ast.arrow_token - 1, .space); // else keyword
     } else if (trailing_comma or has_comment_before_arrow) {
         // Render each value on a new line
-        try ais.pushSpace(.comma);
+        try ais.pushSpace(gpa, .comma);
         try renderExpressions(r, switch_case.ast.values, .comma);
         ais.popSpace();
     } else {
@@ -1997,13 +2049,15 @@ fn renderBlock(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     const lbrace = tree.nodeMainToken(block_node);
 
     if (tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon })) {
         try renderIdentifier(r, lbrace - 2, .none, .eagerly_unquote); // identifier
         try renderToken(r, lbrace - 1, .space); // :
     }
-    try ais.pushIndent(.normal);
+    try ais.pushIndent(gpa, .normal);
     if (statements.len == 0) {
         try renderToken(r, lbrace, .none);
         ais.popIndent();
@@ -2022,10 +2076,12 @@ fn finishRenderBlock(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
+
     for (statements, 0..) |stmt, i| {
         if (i != 0) try renderExtraNewline(r, stmt);
         if (r.fixups.omit_nodes.contains(stmt)) continue;
-        try ais.pushSpace(.semicolon);
+        try ais.pushSpace(gpa, .semicolon);
         switch (tree.nodeTag(stmt)) {
             .global_var_decl,
             .local_var_decl,
@@ -2050,6 +2106,7 @@ fn renderStructInit(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
 
     if (struct_init.ast.type_expr.unwrap()) |type_expr| {
         try renderExpression(r, type_expr, .none); // T
@@ -2058,7 +2115,7 @@ fn renderStructInit(
     }
 
     if (struct_init.ast.fields.len == 0) {
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         try renderToken(r, struct_init.ast.lbrace, .none); // lbrace
         ais.popIndent();
         return renderToken(r, struct_init.ast.lbrace + 1, space); // rbrace
@@ -2068,7 +2125,7 @@ fn renderStructInit(
     const trailing_comma = tree.tokenTag(rbrace - 1) == .comma;
     if (trailing_comma or hasComment(tree, struct_init.ast.lbrace, rbrace)) {
         // Render one field init per line.
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         try renderToken(r, struct_init.ast.lbrace, .newline);
 
         for (0.., struct_init.ast.fields) |i, field_init| {
@@ -2079,7 +2136,7 @@ fn renderStructInit(
             try renderIdentifier(r, init_token - 2, .space, .eagerly_unquote); // name
             try renderToken(r, init_token - 1, .maybe_space); // =
 
-            try ais.pushSpace(.comma);
+            try ais.pushSpace(gpa, .comma);
             try renderExpressionFixup(r, field_init, .comma);
             ais.popSpace();
         }
@@ -2101,6 +2158,21 @@ fn renderStructInit(
     return renderToken(r, rbrace, space);
 }
 
+fn renderCommentsBetweenTokens(r: *Render, start: Ast.TokenIndex, end: Ast.TokenIndex) Error!void {
+    const tree = r.tree;
+
+    var next_start = tree.tokenStart(start);
+    for (start + 1..end) |token_i| {
+        const token_start = next_start;
+        next_start = tree.tokenStart(@intCast(token_i + 1));
+        _ = try renderComments(
+            r,
+            token_start + tokenSliceForRender(tree, @intCast(token_i)).len,
+            next_start,
+        );
+    }
+}
+
 fn renderArrayInit(
     r: *Render,
     array_init: Ast.full.ArrayInit,
@@ -2117,7 +2189,7 @@ fn renderArrayInit(
     }
 
     if (array_init.ast.elements.len == 0) {
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         try renderToken(r, array_init.ast.lbrace, .none); // lbrace
         ais.popIndent();
         return renderToken(r, array_init.ast.lbrace + 1, space); // rbrace
@@ -2157,137 +2229,276 @@ fn renderArrayInit(
             }
         }
         return renderToken(r, last_elem_token + 1, space); // rbrace
+    } else if (r.checking_newlines) {
+        // To avoid taking quadratic time while rendering nested arrays, just write a newline
+        // since it is already gauraunteed. However, comments still need to be written since they
+        // may enable/disable zig fmt.
+        try r.renderCommentsBetweenTokens(array_init.ast.lbrace, rbrace);
+        return r.ais.insertNewline();
     }
 
-    try ais.pushIndent(.normal);
+    try ais.pushIndent(gpa, .normal);
     try renderToken(r, array_init.ast.lbrace, .newline);
-    try ais.pushSpace(.comma);
+    try ais.pushSpace(gpa, .comma);
 
-    const expr_widths = try gpa.alloc(enum(usize) {
-        /// The expression contains non-printable characters (e.g. unicode / newlines)
-        /// or has formatting disabled at the start or end.
-        nonprint = std.math.maxInt(usize),
-        _,
-    }, array_init.ast.elements.len);
-    defer gpa.free(expr_widths);
-    {
-        var buf: Writer.Allocating = .init(gpa);
-        defer buf.deinit();
-        var sub_ais: AutoIndentingStream = .init(gpa, &buf.writer, indent_delta);
-        sub_ais.disabled_offset = ais.disabled_offset;
-        defer sub_ais.deinit();
-        var sub_r: Render = .{
-            .gpa = r.gpa,
-            .ais = &sub_ais,
-            .tree = r.tree,
-            .fixups = r.fixups,
-        };
-        for (array_init.ast.elements, expr_widths) |e, *width| {
-            const begin_disabled = sub_ais.disabled_offset != null;
-            // `.skip` space so trailing commments aren't included
-            try renderExpressionComma(&sub_r, e, .skip);
-            if (!begin_disabled and sub_ais.disabled_offset == null) {
-                const w = buf.written();
-                width.* = for (w) |c| {
-                    if (!std.ascii.isPrint(c))
-                        break .nonprint;
-                } else @fromBackingInt(@intCast(w.len - @intFromBool(w[w.len - 1] == ',')));
-            } else {
-                width.* = .nonprint;
-            }
+    const scratch = &r.scratch_array_init;
+    const scratch_start = scratch.items.len;
+    defer assert(scratch.items.len == scratch_start);
 
-            // Write trailing comments since they may enable/disable zig fmt
-            buf.clearRetainingCapacity();
-            var after_expr = tree.lastToken(e);
-            after_expr += @intFromBool(tree.tokenTag(after_expr + 1) == .comma);
-            try renderSpace(&sub_r, after_expr, tokenSliceForRender(tree, after_expr).len, .none);
-
-            buf.clearRetainingCapacity();
-            // The following are needed to make sure isLineOverIndented is not influenced by
-            // the previous element.
-            sub_ais.indent_count = 0;
-            sub_ais.applied_indent = 0;
-        }
-    }
+    var sub_buf: Writer.Allocating = .init(gpa);
+    defer sub_buf.deinit();
+    var sub_ais: AutoIndentingStream = .init(&sub_buf.writer, indent_delta);
+    defer sub_ais.deinit(gpa);
+    var sub_r: Render = .{
+        .gpa = r.gpa,
+        .ais = &sub_ais,
+        .tree = r.tree,
+        .fixups = r.fixups,
+        .checking_newlines = true,
+        .scratch_array_init = undefined, // unused since `checking_newlines` is `true`
+    };
 
     var remaining_exprs = array_init.ast.elements;
-    var remaining_widths = expr_widths;
-    while (remaining_exprs.len != 0) {
-        var row_size: usize = 1;
-        for (1.., remaining_exprs, remaining_widths) |len, e, w| {
-            if (w == .nonprint) break;
-            row_size = len;
+    section: while (remaining_exprs.len != 0) {
+        defer scratch.items.len = scratch_start;
+        // May not already be equal due to a section end and when `sub_ais` is initialized.
+        sub_ais.disabled_offset = ais.disabled_offset;
 
-            var after_expr = tree.lastToken(e);
-            after_expr += @intFromBool(tree.tokenTag(after_expr + 1) == .comma);
-            assert(tree.tokenTag(after_expr) == .comma or after_expr + 1 == rbrace);
-            if (!tree.tokensOnSameLine(after_expr, after_expr + 1))
-                break;
-        } else {
-            // All the expressions are on the same line.
-            // However, if there is a trailing comma, we put them each on their own line.
-            if (tree.tokenTag(rbrace - 1) == .comma)
-                row_size = 1;
-        }
+        var n_section_exprs: usize = 0;
+        var n_cols: usize = 0;
+        var line_col: usize = 0;
+        var first_line: bool = true;
+        // `scratch` will contain the width of the first `n_section_exprs`;
+        // zero indicates the expression is on its own line.
+        while (true) {
+            assert(scratch.items[scratch_start..].len == n_section_exprs);
 
-        // Determine the size of this section
-        const section_end = end: {
-            var line_start = row_size; // Start after the first row to ignore comments on it
-            break :end for (line_start.., remaining_exprs[line_start..]) |i, e| {
-                const expr_first = tree.firstToken(e);
-                // Any nonprint character terminates the line because they are always put on their
-                // own line, so they will not end up on the same line as the trailing comment.
-                if (expr_widths[i - 1] == .nonprint or !tree.tokensOnSameLine(expr_first - 1, expr_first)) {
-                    line_start = i;
+            const expr = remaining_exprs[n_section_exprs];
+            const final_expr = n_section_exprs + 1 == remaining_exprs.len;
+            var elem_last = tree.lastToken(expr);
+            elem_last += @intFromBool(tree.tokenTag(elem_last + 1) == .comma);
+            assert(tree.tokenTag(elem_last) == .comma or elem_last + 1 == rbrace);
+
+            const own_line = ends_line: {
+                const ends_line = final_expr or !tree.tokensOnSameLine(elem_last, elem_last + 1);
+                if (ends_line and n_cols == 0) {
+                    // Avoid doing extra work below since the width will not be required.
+                    break :ends_line false;
+                } // Otherwise a correct value for `own_line` is required.
+                // This is the case even for `n_cols == 1` since it may become `2` below.
+
+                if (sub_ais.disabled_offset != null) {
+                    if (n_cols >= 2) {
+                        // Comments still need rendered since they may enable/disable zig fmt
+                        // for later expressions.
+                        try renderCommentsBetweenTokens(&sub_r, tree.firstToken(expr), elem_last + 1);
+                        sub_buf.clearRetainingCapacity();
+                    }
+                    break :ends_line true;
+                }
+                // `.skip` space so trailing commments aren't included
+                try renderExpressionComma(&sub_r, expr, .skip);
+                var own_line = sub_ais.disabled_offset != null;
+                for (sub_buf.written()) |c| {
+                    if (!std.ascii.isPrint(c)) {
+                        // The expression contained a newline or unicode character so it is
+                        // put on its own line since there is no reasonable way to align it.
+                        own_line = true;
+                    }
+                }
+                const width = sub_buf.written().len -
+                    @intFromBool(sub_buf.written()[sub_buf.written().len - 1] == ',');
+                sub_buf.clearRetainingCapacity();
+
+                // Write trailing comments since they may enable/disable zig fmt.
+                _ = try renderComments(
+                    &sub_r,
+                    tree.tokenStart(elem_last) + tokenSliceForRender(tree, elem_last).len,
+                    tree.tokenStart(elem_last + 1),
+                );
+                sub_buf.clearRetainingCapacity();
+
+                // Make sure isLineOverIndented is not influenced for future elements.
+                sub_ais.indent_count = 0;
+                sub_ais.applied_indent = 0;
+
+                if (own_line) {
+                    break :ends_line true;
                 }
 
-                var after_expr = tree.lastToken(e);
-                after_expr += @intFromBool(tree.tokenTag(after_expr + 1) == .comma);
-                assert(tree.tokenTag(after_expr) == .comma or after_expr + 1 == rbrace);
-                if (hasTrailingComment(tree, after_expr))
-                    break line_start;
-            } else remaining_exprs.len;
-        };
-        const section_exprs = remaining_exprs[0..section_end];
-        const section_widths = remaining_widths[0..section_end];
-        remaining_exprs = remaining_exprs[section_end..];
-        remaining_widths = remaining_widths[section_end..];
+                // This is a valid element to be put on a line with others.
+                assert(width != 0);
 
-        // Determine the width of each column
-        var col_widths = try gpa.alloc(usize, row_size);
-        defer gpa.free(col_widths);
-        @memset(col_widths, 0);
+                try scratch.append(r.gpa, width);
+                line_col += 1;
+                n_cols += @intFromBool(first_line);
+                n_section_exprs += 1;
+
+                if (ends_line) {
+                    break :ends_line false;
+                }
+
+                continue;
+            };
+
+            if (n_cols <= 1 and first_line) {
+                // Since there is only one column, there is no need to render each expression to
+                // find its width. However, the section ending still needs to be accounted for, so
+                // below we find the number of expressions that can be rendered before the section
+                // might end.
+                n_section_exprs = 1;
+                n_cols = 1;
+                line_col = 0;
+                scratch.items.len = scratch_start;
+
+                while (n_section_exprs != remaining_exprs.len) {
+                    const s_expr = remaining_exprs[n_section_exprs];
+                    var s_elem_last = tree.lastToken(s_expr);
+                    s_elem_last += @intFromBool(tree.tokenTag(s_elem_last + 1) == .comma);
+                    assert(tree.tokenTag(s_elem_last) == .comma or s_elem_last + 1 == rbrace);
+
+                    // `line_col` here does not account for expressions being put on their own line.
+                    if (tree.tokensOnSameLine(s_elem_last, s_elem_last + 1)) {
+                        line_col += 1;
+                    } else if (hasTrailingComment(tree, s_elem_last)) {
+                        n_section_exprs -= line_col;
+                        break;
+                    } else {
+                        line_col = 0;
+                    }
+                    n_section_exprs += 1;
+                } else {
+                    line_col = 0;
+                }
+
+                for (remaining_exprs[0..n_section_exprs]) |s_expr| {
+                    if (s_expr != array_init.ast.elements[0]) {
+                        try renderExtraNewline(r, s_expr);
+                    }
+                    try renderExpression(r, s_expr, .comma);
+                }
+                remaining_exprs = remaining_exprs[n_section_exprs..];
+
+                if (line_col != 0) {
+                    assert(remaining_exprs.len != 0);
+
+                    // Since the final expressions may be forced on their own line, and so still
+                    // part of this section, the final row is handled by the slower path.
+                    sub_ais.disabled_offset = ais.disabled_offset;
+                    n_section_exprs = 0;
+                    line_col = 0;
+                    first_line = false;
+                    continue;
+                }
+
+                continue :section;
+            }
+
+            first_line &= !own_line or n_section_exprs == 0;
+
+            if (!first_line and hasTrailingComment(tree, elem_last)) {
+                // End of the section
+                if (own_line) {
+                    line_col = 0;
+                }
+                n_section_exprs -= line_col;
+                scratch.items.len -= line_col;
+
+                break;
+            }
+
+            if (own_line) {
+                // The expression has no width, so it is not yet present in `scratch`.
+                try scratch.append(r.gpa, 0);
+                n_section_exprs += 1;
+            }
+
+            if (final_expr) {
+                break;
+            }
+
+            line_col = 0;
+            first_line = false;
+        }
+        line_col = undefined;
+
+        const section_exprs = remaining_exprs[0..n_section_exprs];
+        remaining_exprs = remaining_exprs[n_section_exprs..];
+
+        if (n_cols == 1 or
+            // If all the expressions are on the same line with a
+            // trailing comma, they are each put on their own line.
+            (n_cols == array_init.ast.elements.len and
+                tree.tokenTag(rbrace - 1) == .comma and tree.tokensOnSameLine(rbrace - 1, rbrace)))
+        {
+            scratch.items.len = scratch_start;
+            for (section_exprs) |expr| {
+                if (expr != array_init.ast.elements[0]) {
+                    try renderExtraNewline(r, expr);
+                } else {
+                    // Can only be the case if `n_cols` became `1` at the end (one line with a
+                    // trailing comma) since otherwise the first rows were already rendered.
+                    assert(n_section_exprs == array_init.ast.elements.len);
+                }
+                try renderExpression(r, expr, .comma);
+            }
+            continue;
+        }
+
+        {
+            assert(scratch.items[scratch_start..].len == n_section_exprs);
+            // Determine the width of each column. This cannot be done with the width calculations
+            // above since the section may have ended, removing elements already iterated over.
+            //
+            // The first `n_section_exprs` of `scratch` will contain zero at each end-of-line.
+            // The remaining `n_cols - 1` will contain the widths of each column.
+            const col_widths = try scratch.addManyAsSlice(gpa, n_cols - 1);
+
+            @memcpy(col_widths, scratch.items[scratch_start..][0 .. n_cols - 1]);
+            scratch.items[scratch_start + n_cols - 1] = 0;
+
+            var col: usize = 0;
+            for (
+                scratch_start + n_cols..,
+                scratch.items[scratch_start..][n_cols..n_section_exprs],
+            ) |i, width| {
+                if (width == 0) {
+                    scratch.items[i - 1] = 0;
+                    col = 0;
+                } else if (col + 1 == n_cols) {
+                    scratch.items[i] = 0;
+                    col = 0;
+                } else {
+                    col_widths[col] = @max(col_widths[col], width);
+                    col += 1;
+                }
+            }
+
+            scratch.items[scratch_start + n_section_exprs - 1] = 0;
+        }
 
         var col: usize = 0;
-        for (section_widths) |w| {
-            if (w == .nonprint) {
-                col = 0;
-                continue;
-            }
-            col_widths[col] = @max(col_widths[col], @backingInt(w));
-            col += 1;
-            if (col == row_size) {
-                col = 0;
-            }
-        }
+        for (0.., section_exprs) |i, expr| {
+            assert(col < n_cols);
 
-        // Render each expression
-        col = 0;
-        for (0.., section_exprs, section_widths) |i, e, w| {
-            if (i + 1 == section_end or col + 1 == row_size or
-                w == .nonprint or section_widths[i + 1] == .nonprint)
-            {
-                try renderExpression(r, e, .comma);
-                col = 0;
-                if (i + 1 != section_end) {
-                    try renderExtraNewline(r, section_exprs[i + 1]);
-                }
-            } else {
-                try renderExpression(r, e, .comma_space);
-                try ais.splatByteAll(' ', col_widths[col] - @backingInt(w));
+            if (col == 0 and expr != array_init.ast.elements[0]) {
+                try renderExtraNewline(r, expr);
+            }
+
+            const width = scratch.items[scratch_start + i];
+            if (width != 0) {
+                try renderExpression(r, expr, .comma_space);
+
+                const col_width = scratch.items[scratch_start + n_section_exprs + col];
+                try ais.splatByteAll(' ', col_width - width);
+
                 col += 1;
+            } else {
+                try renderExpression(r, expr, .comma);
+                col = 0;
             }
         }
+        assert(col == 0);
     }
 
     ais.popSpace();
@@ -2343,9 +2554,16 @@ fn renderContainerDecl(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
 
     if (container_decl.layout_token) |layout_token| {
-        try renderToken(r, layout_token, .space);
+        // Always render "packed" keywords as "bitpack", for zig fmt's sake
+        if (tree.tokenTag(layout_token) == .keyword_packed) {
+            try ais.writeAll("bitpack");
+            try renderSpace(r, layout_token, "packed".len, .space);
+        } else {
+            try renderToken(r, layout_token, .space);
+        }
     }
 
     const container: Container = switch (tree.tokenTag(container_decl.ast.main_token)) {
@@ -2387,7 +2605,7 @@ fn renderContainerDecl(
     const rbrace = tree.lastToken(container_decl_node);
 
     if (container_decl.ast.members.len == 0) {
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         if (tree.tokenTag(lbrace + 1) == .container_doc_comment) {
             try renderToken(r, lbrace, .newline); // lbrace
             try renderContainerDocComments(r, lbrace + 1);
@@ -2409,7 +2627,7 @@ fn renderContainerDecl(
     }
 
     // One member per line.
-    try ais.pushIndent(.normal);
+    try ais.pushIndent(gpa, .normal);
     try renderToken(r, lbrace, .newline); // lbrace
     if (tree.tokenTag(lbrace + 1) == .container_doc_comment) {
         try renderContainerDocComments(r, lbrace + 1);
@@ -2422,7 +2640,7 @@ fn renderContainerDecl(
             .container_field_align,
             .container_field,
             => {
-                try ais.pushSpace(.comma);
+                try ais.pushSpace(gpa, .comma);
                 try renderMember(r, container, member, .comma);
                 ais.popSpace();
             },
@@ -2442,6 +2660,7 @@ fn renderAsm(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
 
     try renderToken(r, asm_node.ast.asm_token, .space); // asm
 
@@ -2490,7 +2709,7 @@ fn renderAsm(
         break :colons opt_colons;
     };
 
-    try ais.forcePushIndent(.normal);
+    try ais.forcePushIndent(gpa, .normal);
 
     if (asm_node.ast.items.len == 0) {
         if (asm_node.ast.clobbers.unwrap()) |clobbers| {
@@ -2526,7 +2745,7 @@ fn renderAsm(
         if (render_colons[0]) |colon1| {
             if (asm_node.outputs.len != 0) {
                 try renderToken(r, colon1, .space);
-                try ais.forcePushIndent(.normal);
+                try ais.forcePushIndent(gpa, .normal);
 
                 const final = asm_node.outputs.len - 1;
                 for (asm_node.outputs[0..final], 0..) |asm_output, i| {
@@ -2537,7 +2756,7 @@ fn renderAsm(
                     try renderExtraNewlineToken(r, next_start);
                 }
 
-                try ais.pushSpace(.comma);
+                try ais.pushSpace(gpa, .comma);
                 try renderAsmOutput(r, asm_node.outputs[final], .comma);
                 ais.popSpace();
                 ais.popIndent();
@@ -2549,7 +2768,7 @@ fn renderAsm(
         if (render_colons[1]) |colon2| {
             if (asm_node.inputs.len != 0) {
                 try renderToken(r, colon2, .space);
-                try ais.forcePushIndent(.normal);
+                try ais.forcePushIndent(gpa, .normal);
 
                 const final = asm_node.inputs.len - 1;
                 for (asm_node.inputs[0..final], 0..) |asm_input, i| {
@@ -2560,7 +2779,7 @@ fn renderAsm(
                     try renderExtraNewlineToken(r, next_start);
                 }
 
-                try ais.pushSpace(.comma);
+                try ais.pushSpace(gpa, .comma);
                 try renderAsmInput(r, asm_node.inputs[final], .comma);
                 ais.popSpace();
                 ais.popIndent();
@@ -2599,9 +2818,10 @@ fn renderParamList(
 ) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+    const gpa = r.gpa;
 
     if (params.len == 0) {
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         try renderToken(r, lparen, .none); // (
         ais.popIndent();
         return renderToken(r, lparen + 1, space); // )
@@ -2610,7 +2830,7 @@ fn renderParamList(
     const last_param = params[params.len - 1];
     const after_last_param_tok = tree.lastToken(last_param) + 1;
     if (tree.tokenTag(after_last_param_tok) == .comma) {
-        try ais.pushIndent(.normal);
+        try ais.pushIndent(gpa, .normal);
         try renderToken(r, lparen, .newline); // (
         for (params, 0..) |param_node, i| {
             if (i + 1 < params.len) {
@@ -2621,7 +2841,7 @@ fn renderParamList(
 
                 try renderExtraNewline(r, params[i + 1]);
             } else {
-                try ais.pushSpace(.comma);
+                try ais.pushSpace(gpa, .comma);
                 try renderExpression(r, param_node, .comma);
                 ais.popSpace();
             }
@@ -2630,7 +2850,7 @@ fn renderParamList(
         return renderToken(r, after_last_param_tok + 1, space); // )
     }
 
-    try ais.pushIndent(.normal);
+    try ais.pushIndent(gpa, .normal);
     try renderToken(r, lparen, .none); // (
     for (params, 0..) |param_node, i| {
         try renderExpression(r, param_node, .none);
@@ -3034,7 +3254,7 @@ fn renderComments(r: *Render, start: usize, end: usize) Error!bool {
             }
         }
 
-        index = 1 + (newline orelse end - 1);
+        index = 1 + (newline orelse (end - 1));
 
         const comment_content = mem.trimStart(u8, trimmed_comment["//".len..], &std.ascii.whitespace);
         if (ais.disabled_offset != null and mem.eql(u8, comment_content, "zig fmt: on")) {
@@ -3228,7 +3448,7 @@ fn nodeCausesSliceOpSpace(tag: Ast.Node.Tag) bool {
         .@"catch",
         .add,
         .add_wrap,
-        .array_cat,
+        .cat,
         .assign,
         .assign_bit_and,
         .assign_bit_or,
@@ -3306,8 +3526,8 @@ const AutoIndentingStream = struct {
 
     indent_count: usize = 0,
     indent_delta: usize,
-    indent_stack: std.array_list.Managed(StackElem),
-    space_stack: std.array_list.Managed(SpaceElem),
+    indent_stack: std.ArrayList(StackElem),
+    space_stack: std.ArrayList(SpaceElem),
     space_mode: ?usize = null,
     disable_indent_committing: usize = 0,
     current_line_empty: bool = true,
@@ -3329,18 +3549,18 @@ const AutoIndentingStream = struct {
         indent_count: usize,
     };
 
-    pub fn init(gpa: Allocator, w: *Writer, starting_indent_delta: usize) AutoIndentingStream {
+    pub fn init(w: *Writer, starting_indent_delta: usize) AutoIndentingStream {
         return .{
             .underlying_writer = w,
             .indent_delta = starting_indent_delta,
-            .indent_stack = .init(gpa),
-            .space_stack = .init(gpa),
+            .indent_stack = .empty,
+            .space_stack = .empty,
         };
     }
 
-    pub fn deinit(self: *AutoIndentingStream) void {
-        self.indent_stack.deinit();
-        self.space_stack.deinit();
+    pub fn deinit(self: *AutoIndentingStream, gpa: Allocator) void {
+        self.indent_stack.deinit(gpa);
+        self.space_stack.deinit(gpa);
     }
 
     pub fn writeAll(ais: *AutoIndentingStream, bytes: []const u8) Error!void {
@@ -3448,8 +3668,8 @@ const AutoIndentingStream = struct {
         ais.disable_indent_committing -= 1;
     }
 
-    pub fn pushSpace(ais: *AutoIndentingStream, space: Space) !void {
-        try ais.space_stack.append(.{ .space = space, .indent_count = ais.indent_count });
+    pub fn pushSpace(ais: *AutoIndentingStream, gpa: Allocator, space: Space) !void {
+        try ais.space_stack.append(gpa, .{ .space = space, .indent_count = ais.indent_count });
     }
 
     pub fn popSpace(ais: *AutoIndentingStream) void {
@@ -3476,13 +3696,13 @@ const AutoIndentingStream = struct {
     /// Push default indentation
     /// Doesn't actually write any indentation.
     /// Just primes the stream to be able to write the correct indentation if it needs to.
-    pub fn pushIndent(ais: *AutoIndentingStream, indent_type: IndentType) !void {
-        try ais.indent_stack.append(.{ .indent_type = indent_type, .realized = false });
+    pub fn pushIndent(ais: *AutoIndentingStream, gpa: Allocator, indent_type: IndentType) !void {
+        try ais.indent_stack.append(gpa, .{ .indent_type = indent_type, .realized = false });
     }
 
     /// Forces an indentation level to be realized.
-    pub fn forcePushIndent(ais: *AutoIndentingStream, indent_type: IndentType) !void {
-        try ais.indent_stack.append(.{ .indent_type = indent_type, .realized = true });
+    pub fn forcePushIndent(ais: *AutoIndentingStream, gpa: Allocator, indent_type: IndentType) !void {
+        try ais.indent_stack.append(gpa, .{ .indent_type = indent_type, .realized = true });
         ais.indent_count += 1;
     }
 

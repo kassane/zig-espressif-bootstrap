@@ -2,11 +2,12 @@ const builtin = @import("builtin");
 
 const std = @import("std");
 const c = std.c;
+const assert = std.safety.assert;
 
 const symbol = @import("../c.zig").symbol;
 
 comptime {
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC() or builtin.target.isMinGW()) {
+    if (builtin.target.isMuslLibC() or builtin.target.isMinGW()) {
         symbol(&pthread_spin_init, "pthread_spin_init");
         symbol(&pthread_spin_destroy, "pthread_spin_destroy");
         symbol(&pthread_spin_trylock, "pthread_spin_trylock");
@@ -52,6 +53,6 @@ fn pthread_spin_unlock(s: *c.pthread_spinlock_t) callconv(.c) c_int {
     const spin: *SpinLock = @ptrCast(s);
 
     // "The results are undefined if the lock is not held by the calling thread"
-    std.debug.assert(@atomicRmw(SpinLock, spin, .Xchg, .unlocked, .release) == .locked);
+    assert(@atomicRmw(SpinLock, spin, .Xchg, .unlocked, .release) == .locked);
     return 0;
 }

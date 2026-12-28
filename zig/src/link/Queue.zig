@@ -196,6 +196,7 @@ fn runLinkTasks(q: *Queue, comp: *Compilation) Io.Cancelable!void {
         };
     }
 
+    have_idle_tasks = true;
     zcu_tasks: while (true) {
         var task_buf: [128]ZcuTask = undefined;
         const limit: usize = if (have_idle_tasks) 0 else 1;
@@ -221,7 +222,7 @@ fn runLinkTasks(q: *Queue, comp: *Compilation) Io.Cancelable!void {
 }
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 

@@ -242,7 +242,7 @@ pub extern "ntdll" fn NtUnlockFile(
 ) callconv(.winapi) NTSTATUS;
 
 pub extern "ntdll" fn NtQueryObject(
-    Handle: HANDLE,
+    Handle: ?HANDLE,
     ObjectInformationClass: OBJECT.INFORMATION_CLASS,
     ObjectInformation: ?PVOID,
     ObjectInformationLength: ULONG,
@@ -400,12 +400,6 @@ pub extern "ntdll" fn LdrFindEntryForAddress(
 pub extern "ntdll" fn LdrGetDllFullName(
     DllHandle: ?PVOID,
     FullDllName: *UNICODE_STRING,
-) callconv(.winapi) NTSTATUS;
-pub extern "ntdll" fn LdrGetDllPath(
-    DllName: PCWSTR,
-    Flags: LDR.LOAD,
-    DllPath: *PWSTR,
-    SearchPaths: *PWSTR,
 ) callconv(.winapi) NTSTATUS;
 
 pub extern "ntdll" fn LdrGetDllHandle(

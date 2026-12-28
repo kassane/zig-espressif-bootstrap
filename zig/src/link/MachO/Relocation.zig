@@ -3,7 +3,7 @@ offset: u32,
 target: u32,
 addend: i64,
 type: Type,
-meta: packed struct {
+meta: bitpack struct {
     pcrel: bool,
     has_subtractor: bool,
     length: u2,
@@ -159,7 +159,7 @@ pub const Type = enum {
 const Tag = enum { local, @"extern" };
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const macho = std.macho;
 const math = std.math;
 const Writer = std.Io.Writer;

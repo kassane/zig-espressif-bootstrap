@@ -1,11 +1,21 @@
-buffer: []const u8,
-index: u32,
+const Certificate = @This();
+
+const builtin = @import("builtin");
+
+const std = @import("../std.zig");
+const assert = std.safety.assert;
+const crypto = std.crypto;
+const mem = std.mem;
+const net = std.Io.net;
 
 pub const Bundle = @import("Certificate/Bundle.zig");
 pub const Chain = switch (builtin.os.tag) {
     else => void, // not a shim to also avoid expensive caller logic
     .windows => @import("Certificate/Chain.zig"),
 };
+
+buffer: []const u8,
+index: u32,
 
 pub const Version = enum { v1, v2, v3 };
 
@@ -174,8 +184,6 @@ pub const GeneralNameTag = enum(u5) {
     registeredID = 8,
     _,
 };
-
-const net = @import("../Io/net.zig");
 
 pub const Parsed = struct {
     certificate: Certificate,
@@ -916,12 +924,6 @@ fn verifyEd25519(
     };
 }
 
-const builtin = @import("builtin");
-const std = @import("../std.zig");
-const crypto = std.crypto;
-const mem = std.mem;
-const Certificate = @This();
-
 pub const der = struct {
     pub const Class = enum(u2) {
         universal,
@@ -935,7 +937,7 @@ pub const der = struct {
         constructed,
     };
 
-    pub const Identifier = packed struct(u8) {
+    pub const Identifier = bitpack struct(u8) {
         tag: Tag,
         pc: PC,
         class: Class,
@@ -1054,13 +1056,13 @@ pub const rsa = struct {
             // 1.   If the length of M is greater than the input limitation for
             //      the hash function (2^61 - 1 octets for SHA-1), output
             //      "inconsistent" and stop.
-            // All the cryptographic hash functions in the standard library have a limit of >= 2^61 - 1.
+            // All the cryptographic hash functions in the Zig Standard Module have a limit of >= 2^61 - 1.
             // Even then, this check is only there for paranoia. In the context of TLS certificates, emBit cannot exceed 4096.
             if (emBit >= 1 << 61) return error.InvalidSignature;
 
             // emLen = \ceil(emBits/8)
             const emLen = ((emBit - 1) / 8) + 1;
-            std.debug.assert(emLen == em.len);
+            assert(emLen == em.len);
 
             // 2.   Let mHash = Hash(M), an octet string of length hLen.
             var mHash: [Hash.digest_length]u8 = undefined;

@@ -3,6 +3,7 @@ const std = @import("std");
 const c = std.c;
 
 test {
+    _ = @import("c/ctype.zig");
     _ = @import("c/inttypes.zig");
     _ = @import("c/math.zig");
     _ = @import("c/pthread.zig");
@@ -13,6 +14,11 @@ test {
     _ = @import("c/unistd.zig");
     _ = @import("c/wchar.zig");
 }
+
+/// Some UCRT APIs validate parameters and pass invalid values to the invalid
+/// parameter handler, which by default terminates the process. This does not
+/// happen with `.gnu` since MinGW-w64 sets the handler to a no-op.
+pub const fatal_invalid_args = builtin.target.os.tag == .windows and builtin.target.abi == .msvc;
 
 pub fn expectErrno(expected_errno: c.E) !void {
     try std.testing.expectEqual(expected_errno, @as(c.E, @fromBackingInt(@intCast(c._errno().*))));

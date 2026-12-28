@@ -1,0 +1,21 @@
+#require no-matrix
+#zig build-exe {
+--name shader
+-target spirv64-vulkan -mcpu vulkan_v1_1 -ofmt=spirv -fno-llvm
+-Mroot=shader.zig
+#}
+#write shader.zig {
+const Elem = extern struct { value: u32 };
+const Buffer = extern struct { items: [2]Elem };
+const buffer = @extern(*addrspace(.storage_buffer) Buffer, .{
+    .name = "buffer",
+    .decoration = .{ .descriptor = .{ .set = 0, .binding = 0 } },
+});
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void {
+    var value = buffer.*;
+    value.items[0].value += 1;
+    buffer.* = value;
+}
+#}
+#update
+#check spirv-val "vulkan1.1"

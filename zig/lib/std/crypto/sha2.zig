@@ -557,7 +557,7 @@ fn Sha2x64(comptime iv: Iv64, digest_bits: comptime_int) type {
             }
 
             if (digest_bits % 8 != 0) @compileError("impl doesn't support non-byte digest_len");
-            const bytes_left = digest_bits / 8 % 8;
+            const bytes_left = (digest_bits / 8) % 8;
             if (bytes_left > 0) {
                 const rest = d.s[(digest_bits / 64)];
                 var buf: [8]u8 = undefined;
@@ -712,7 +712,7 @@ fn roundParam512(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: 
 
 /// Compute the IV for a truncated version of SHA512 per FIPS 180 Section 5.3.6
 fn truncatedSha512Iv(digest_len: comptime_int) Iv64 {
-    const assert = std.debug.assert;
+    const assert = std.safety.assert;
     comptime assert(digest_len > 1);
     comptime assert(digest_len <= 512);
     comptime assert(digest_len != 384); // NIST specially defines this (see `iv384`)

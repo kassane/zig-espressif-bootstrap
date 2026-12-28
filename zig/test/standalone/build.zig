@@ -3,25 +3,26 @@ const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) void {
     const step = b.step("test", "Run standalone test cases");
-    b.default_step = step;
+    b.setDefaultStep(step);
 
     const enable_ios_sdk = b.option(bool, "enable_ios_sdk", "Run tests requiring presence of iOS SDK and frameworks") orelse false;
     const enable_macos_sdk = b.option(bool, "enable_macos_sdk", "Run tests requiring presence of macOS SDK and frameworks") orelse enable_ios_sdk;
     const enable_symlinks_windows = b.option(bool, "enable_symlinks_windows", "Run tests requiring presence of symlinks on Windows") orelse false;
     const omit_symlinks = builtin.os.tag == .windows and !enable_symlinks_windows;
 
-    const simple_skip_debug = b.option(bool, "simple_skip_debug", "Simple tests skip debug builds") orelse false;
-    const simple_skip_release_safe = b.option(bool, "simple_skip_release_safe", "Simple tests skip release-safe builds") orelse false;
-    const simple_skip_release_fast = b.option(bool, "simple_skip_release_fast", "Simple tests skip release-fast builds") orelse false;
-    const simple_skip_release_small = b.option(bool, "simple_skip_release_small", "Simple tests skip release-small builds") orelse false;
+    const simple_skip_debug = b.option(bool, "simple_skip_debug", "Simple tests skip debug mode builds") orelse false;
+    const simple_skip_safe = b.option(bool, "simple_skip_safe", "Simple tests skip safe mode builds") orelse false;
+    const simple_skip_fast = b.option(bool, "simple_skip_fast", "Simple tests skip fast mode builds") orelse false;
+    const simple_skip_small = b.option(bool, "simple_skip_small", "Simple tests skip small mode builds") orelse false;
+    const skip_non_native = b.option(bool, "skip_non_native", "Skip non-native targets") orelse false;
 
     const simple_dep = b.dependency("simple", .{
         .skip_debug = simple_skip_debug,
-        .skip_release_safe = simple_skip_release_safe,
-        .skip_release_fast = simple_skip_release_fast,
-        .skip_release_small = simple_skip_release_small,
+        .skip_safe = simple_skip_safe,
+        .skip_fast = simple_skip_fast,
+        .skip_small = simple_skip_small,
     });
-    const simple_dep_step = simple_dep.builder.default_step;
+    const simple_dep_step = simple_dep.package.default_step;
     simple_dep_step.name = "standalone_test_cases.simple";
     step.dependOn(simple_dep_step);
 
@@ -63,6 +64,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(tool_src_path),
                 .target = tools_target,
             }),
+            .zig_lib_dir = b.path("../../lib"),
         });
         if (std.mem.endsWith(u8, tool_src_path, "check_mingw.zig")) {
             const mingw_preprocessor_mod = b.createModule(.{
@@ -91,19 +93,20 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(tool_src_path),
                 .target = tools_target,
             }),
+            .zig_lib_dir = b.path("../../lib"),
         });
         const run = b.addRunArtifact(tool);
         tools_tests_step.dependOn(&run.step);
     }
 
-    add_dep_steps: for (b.available_deps) |available_dep| {
+    add_dep_steps: for (b.package.available_deps) |available_dep| {
         const dep_name, const dep_hash = available_dep;
 
         // The 'simple' dependency was already handled manually above.
         if (std.mem.eql(u8, dep_name, "simple")) continue;
 
         const all_pkgs = @import("root").dependencies.packages;
-        inline for (@typeInfo(all_pkgs).@"struct".decl_names) |pkg_hash| {
+        const forward_skip_non_native = inline for (@typeInfo(all_pkgs).@"struct".decl_names) |pkg_hash| {
             if (std.mem.eql(u8, dep_hash, pkg_hash)) {
                 const pkg = @field(all_pkgs, pkg_hash);
                 if (!@hasDecl(pkg, "build_zig")) {
@@ -121,12 +124,16 @@ pub fn build(b: *std.Build) void {
                 {
                     continue :add_dep_steps;
                 }
-                break;
+                break @hasDecl(pkg.build_zig, "supports_skip_non_native") and
+                    pkg.build_zig.supports_skip_non_native;
             }
         } else unreachable;
 
-        const dep = b.dependency(dep_name, .{});
-        const dep_step = dep.builder.default_step;
+        const dep = if (forward_skip_non_native)
+            b.dependency(dep_name, .{ .skip_non_native = skip_non_native })
+        else
+            b.dependency(dep_name, .{});
+        const dep_step = dep.package.default_step;
         dep_step.name = b.fmt("standalone_test_cases.{s}", .{dep_name});
         step.dependOn(dep_step);
     }

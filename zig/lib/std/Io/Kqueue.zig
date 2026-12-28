@@ -6,7 +6,7 @@ const Io = std.Io;
 const Dir = std.Io.Dir;
 const File = std.Io.File;
 const net = std.Io.net;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const IpAddress = std.Io.net.IpAddress;
@@ -164,7 +164,7 @@ pub const InitError = Allocator.Error || CreateFileDescriptorError;
 pub fn init(k: *Kqueue, gpa: Allocator, options: InitOptions) !void {
     assert(options.n_threads != 0);
 
-    const n_threads = @max(1, options.n_threads orelse std.Thread.getCpuCount() catch 1);
+    const n_threads = @max(1, options.n_threads orelse (std.Thread.getCpuCount() catch 1));
     const threads_size = n_threads * @sizeOf(Thread);
     const idle_stack_end_offset = std.mem.alignForward(usize, threads_size + idle_stack_size, std.heap.page_size_max);
     const allocated_slice = try gpa.alignedAlloc(u8, .of(Thread), idle_stack_end_offset);
@@ -337,7 +337,7 @@ fn schedule(k: *Kqueue, thread: *Thread, ready_queue: Fiber.Queue) void {
         };
         // If an error occurs it only pessimises scheduling.
         _ = kevent(idle_search_thread.kq_fd, &changes, &.{}, null) catch |err| {
-            // TODO handle EINTR for cancellation purposes
+            // TODO handle EINTR for cancelation purposes
             @panic(@errorName(err)); // TODO
         };
         return;
@@ -435,7 +435,7 @@ fn idle(k: *Kqueue, thread: *Thread) void {
             maybe_ready_fiber = null;
         }
         const n = kevent(thread.kq_fd, &.{}, &events_buffer, null) catch |err| {
-            // TODO handle EINTR for cancellation purposes
+            // TODO handle EINTR for cancelation purposes
             @panic(@errorName(err)); // TODO
         };
         var maybe_ready_queue: ?Fiber.Queue = null;
@@ -526,7 +526,7 @@ const SwitchMessage = struct {
                     },
                 };
                 _ = kevent(each_thread.kq_fd, &changes, &.{}, null) catch |err| {
-                    // TODO handle EINTR for cancellation purposes
+                    // TODO handle EINTR for cancelation purposes
                     @panic(@errorName(err)); // TODO
                 };
             },
@@ -646,7 +646,6 @@ pub fn io(k: *Kqueue) Io {
 
             .netListenIp = netListenIp,
             .netListenUnix = netListenUnix,
-            .netAccept = netAccept,
             .netBindIp = netBindIp,
             .netConnectIp = netConnectIp,
             .netConnectUnix = netConnectUnix,
@@ -1008,13 +1007,6 @@ fn netListenIp(
     _ = options;
     @panic("TODO");
 }
-fn netAccept(userdata: ?*anyopaque, server: net.Socket.Handle, options: net.Server.AcceptOptions) net.Server.AcceptError!net.Socket {
-    const k: *Kqueue = @ptrCast(@alignCast(userdata));
-    _ = k;
-    _ = server;
-    _ = options;
-    @panic("TODO");
-}
 fn netBindIp(
     userdata: ?*anyopaque,
     address: *const net.IpAddress,
@@ -1245,7 +1237,7 @@ fn netRead(userdata: ?*anyopaque, fd: net.Socket.Handle, data: [][]u8) net.Strea
                         },
                     };
                     assert(0 == (kevent(thread.kq_fd, &changes, &.{}, null) catch |err| {
-                        // TODO handle EINTR for cancellation purposes
+                        // TODO handle EINTR for cancelation purposes
                         @panic(@errorName(err)); // TODO
                     }));
                 }
@@ -1259,6 +1251,7 @@ fn netRead(userdata: ?*anyopaque, fd: net.Socket.Handle, data: [][]u8) net.Strea
             .NOBUFS => return error.SystemResources,
             .NOMEM => return error.SystemResources,
             .NOTCONN => return error.SocketUnconnected,
+            .CONNREFUSED => return error.ConnectionRefused,
             .CONNRESET => return error.ConnectionResetByPeer,
             .TIMEDOUT => return error.Timeout,
             .PIPE => return error.SocketUnconnected,

@@ -3,7 +3,7 @@ const Io = std.Io;
 const Dir = std.Io.Dir;
 const mem = std.mem;
 const process = std.process;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const fatal = std.process.fatal;
 const info = std.log.info;
 const Allocator = std.mem.Allocator;
@@ -34,7 +34,7 @@ const Target = struct {
     abi: Abi = .none,
 
     fn name(self: Target, allocator: Allocator) ![]const u8 {
-        return std.fmt.allocPrint(allocator, "{s}-{s}-{s}", .{
+        return allocator.print("{s}-{s}-{s}", .{
             @tagName(self.arch),
             @tagName(self.os),
             @tagName(self.abi),
@@ -42,7 +42,7 @@ const Target = struct {
     }
 
     fn fullName(self: Target, allocator: Allocator) ![]const u8 {
-        return std.fmt.allocPrint(allocator, "{s}-{s}.{d}-{s}", .{
+        return allocator.print("{s}-{s}.{d}-{s}", .{
             @tagName(self.arch),
             @tagName(self.os),
             @backingInt(self.os_ver),
@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
-    var argv = std.array_list.Managed([]const u8).init(arena);
+    var argv: std.ArrayList([]const u8) = .empty;
     var sysroot: ?[]const u8 = null;
 
     var args_iter = ArgsIterator{ .args = args[1..] };
@@ -77,11 +77,11 @@ pub fn main(init: std.process.Init) !void {
             return info(usage, .{});
         } else if (mem.eql(u8, arg, "--sysroot")) {
             sysroot = args_iter.nextOrFatal();
-        } else try argv.append(arg);
+        } else try argv.append(arena, arg);
     }
 
     const sysroot_path = sysroot orelse blk: {
-        const target = try std.zig.system.resolveTargetQuery(io, .{});
+        const target = std.zig.resolveTargetQueryOrFatal(io, arena, .{});
         break :blk std.zig.system.darwin.getSdk(arena, io, &target) orelse
             fatal("no SDK found; you can provide one explicitly with '--sysroot' flag", .{});
     };
@@ -127,13 +127,13 @@ fn fetchTarget(
     const tmp_file_path = try Dir.path.join(arena, &[_][]const u8{ tmp_path, tmp_filename });
     const headers_list_path = try Dir.path.join(arena, &[_][]const u8{ tmp_path, headers_list_filename });
 
-    const macos_version = try std.fmt.allocPrint(arena, "-mmacosx-version-min={d}.{d}", .{
+    const macos_version = try arena.print("-mmacosx-version-min={d}.{d}", .{
         ver.major,
         ver.minor,
     });
 
-    var cc_argv = std.array_list.Managed([]const u8).init(arena);
-    try cc_argv.appendSlice(&[_][]const u8{
+    var cc_argv: std.ArrayList([]const u8) = .empty;
+    try cc_argv.appendSlice(arena, &[_][]const u8{
         "cc",
         "-arch",
         switch (target.arch) {
@@ -153,7 +153,7 @@ fn fetchTarget(
         "-MF",
         headers_list_path,
     });
-    try cc_argv.appendSlice(args);
+    try cc_argv.appendSlice(arena, args);
 
     const res = try std.process.run(arena, io, .{ .argv = cc_argv.items });
 
@@ -179,8 +179,8 @@ fn fetchTarget(
     try headers_dir.deleteTree(io, dest_path);
 
     var dest_dir = try headers_dir.createDirPathOpen(io, dest_path, .{});
-    var dirs = std.StringHashMap(Dir).init(arena);
-    try dirs.putNoClobber(".", dest_dir);
+    var dirs: std.hash_map.String(Dir) = .empty;
+    try dirs.putNoClobber(arena, ".", dest_dir);
 
     var headers_list_file_reader = headers_list_file.reader(io, &.{});
     const headers_list_str = try headers_list_file_reader.interface.allocRemaining(arena, .unlimited);
@@ -193,7 +193,7 @@ fn fetchTarget(
             const out_rel_path = line[idx + prefix.len + 1 ..];
             const out_rel_path_stripped = mem.trim(u8, out_rel_path, " \\");
             const dirname = Dir.path.dirname(out_rel_path_stripped) orelse ".";
-            const maybe_dir = try dirs.getOrPut(dirname);
+            const maybe_dir = try dirs.getOrPut(arena, dirname);
             if (!maybe_dir.found_existing) {
                 maybe_dir.value_ptr.* = try dest_dir.createDirPathOpen(io, dirname, .{});
             }

@@ -2,9 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Type = std.builtin.Type;
 const testing = std.testing;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 test "Type.Int" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
     try testing.expect(u1 == @Int(.unsigned, 1));
     try testing.expect(i1 == @Int(.signed, 1));
     try testing.expect(u8 == @Int(.unsigned, 8));
@@ -14,6 +16,8 @@ test "Type.Int" {
 }
 
 test "Type.Pointer" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
     inline for (&[_]type{
         // One Value Pointer Types
         *u8,                               *const u8,
@@ -72,6 +76,8 @@ test "@Pointer create slice with null sentinel" {
 }
 
 test "@Pointer on @typeInfo round-trips sentinels" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
     inline for (&[_]type{
         [*:0]u8,                             [*:0]const u8,
         [*:0]volatile u8,                    [*:0]const volatile u8,
@@ -105,7 +111,7 @@ test "Type.Opaque" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Opaque = opaque {};
     try testing.expect(Opaque != opaque {});
@@ -124,7 +130,7 @@ test "Type.Struct" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const A = @Struct(.auto, null, &.{ "x", "y" }, &.{ u8, u32 }, &@splat(.{}));
     const infoA = @typeInfo(A).@"struct";
@@ -139,10 +145,10 @@ test "Type.Struct" {
     try testing.expectEqual(@as(bool, false), infoA.is_tuple);
 
     var a = A{ .x = 0, .y = 1 };
-    try testing.expectEqual(@as(u8, 0), a.x);
-    try testing.expectEqual(@as(u32, 1), a.y);
+    try testing.expect(@as(u8, 0) == a.x);
+    try testing.expect(@as(u32, 1) == a.y);
     a.y += 1;
-    try testing.expectEqual(@as(u32, 2), a.y);
+    try testing.expect(@as(u32, 2) == a.y);
 
     const B = @Struct(
         .@"extern",
@@ -163,7 +169,7 @@ test "Type.Struct" {
     try testing.expectEqual(@as(bool, false), infoB.is_tuple);
 
     const C = @Struct(
-        .@"packed",
+        .@"bitpack",
         null,
         &.{ "x", "y" },
         &.{ u8, u32 },
@@ -173,7 +179,7 @@ test "Type.Struct" {
         },
     );
     const infoC = @typeInfo(C).@"struct";
-    try testing.expectEqual(Type.ContainerLayout.@"packed", infoC.layout);
+    try testing.expectEqual(Type.ContainerLayout.@"bitpack", infoC.layout);
     try testing.expectEqualSlices(u8, "x", infoC.field_names[0]);
     try testing.expectEqual(u8, infoC.field_types[0]);
     try testing.expectEqual(@as(u8, 3), infoC.field_attrs[0].defaultValue(infoC.field_types[0]).?);
@@ -191,9 +197,32 @@ test "Type.Struct" {
     try testing.expectEqual(@as(bool, false), infoF.is_tuple);
 }
 
+test "reified struct default value pointer with unresolved field layout" {
+    const A = extern struct {
+        x: i32,
+    };
+    const B = extern struct {
+        y: u32 = 0xffffffff,
+
+        const default: @This() = .{};
+    };
+    const S = @Struct(
+        .auto,
+        null,
+        &.{"a"},
+        &.{A},
+        &@splat(.{ .default_value_ptr = &B.default }),
+    );
+
+    comptime {
+        const value: S = .{};
+        assert(value.a.x == -1);
+    }
+}
+
 test "Type.Enum" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Foo = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 1, 5 });
     try testing.expectEqual(std.builtin.Type.Enum.Mode.exhaustive, @typeInfo(Foo).@"enum".mode);
@@ -209,7 +238,7 @@ test "Type.Enum" {
         { // enum with single field can be initialized.
             const E = @Enum(u0, .exhaustive, &.{"foo"}, &.{0});
             const s: struct { E } = .{.foo};
-            try testing.expectEqual(.foo, s[0]);
+            try testing.expect(.foo == s[0]);
         }
 
         { // meta.FieldEnum() with single field
@@ -222,33 +251,33 @@ test "Type.Enum" {
                     @field(s, @tagName(tag)) = 42;
                 },
             }
-            try testing.expectEqual(42, s.foo);
+            try testing.expect(42 == s.foo);
         }
     }
 }
 
 test "Type.Union" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Untagged = @Union(.@"extern", null, &.{ "int", "float" }, &.{ i32, f32 }, &.{ .{}, .{} });
     var untagged = Untagged{ .int = 1 };
     untagged.float = 2.0;
     untagged.int = 3;
-    try testing.expectEqual(@as(i32, 3), untagged.int);
+    try testing.expect(@as(i32, 3) == untagged.int);
 
-    const PackedUntagged = @Union(.@"packed", null, &.{ "signed", "unsigned" }, &.{ i32, u32 }, &.{ .{}, .{} });
-    var packed_untagged: PackedUntagged = .{ .signed = -1 };
-    _ = &packed_untagged;
-    try testing.expectEqual(@as(i32, -1), packed_untagged.signed);
-    try testing.expectEqual(~@as(u32, 0), packed_untagged.unsigned);
+    const BitpackUntagged = @Union(.@"bitpack", null, &.{ "signed", "unsigned" }, &.{ i32, u32 }, &.{ .{}, .{} });
+    var bitpack_untagged: BitpackUntagged = .{ .signed = -1 };
+    _ = &bitpack_untagged;
+    try testing.expectEqual(@as(i32, -1), bitpack_untagged.signed);
+    try testing.expectEqual(~@as(u32, 0), bitpack_untagged.unsigned);
 
     const Tag = @Enum(u1, .exhaustive, &.{ "signed", "unsigned" }, &.{ 0, 1 });
     const Tagged = @Union(.auto, Tag, &.{ "signed", "unsigned" }, &.{ i32, u32 }, &.{ .{}, .{} });
     var tagged = Tagged{ .signed = -1 };
-    try testing.expectEqual(Tag.signed, @as(Tag, tagged));
+    try testing.expect(Tag.signed == @as(Tag, tagged));
     tagged = .{ .unsigned = 1 };
-    try testing.expectEqual(Tag.unsigned, @as(Tag, tagged));
+    try testing.expect(Tag.unsigned == @as(Tag, tagged));
 }
 
 test "Type.Union from Type.Enum" {
@@ -264,6 +293,8 @@ test "Type.Union from regular enum" {
 }
 
 test "Type.Union from empty regular enum" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
     const E = enum {};
     const U = @Union(.auto, E, &.{}, &.{}, &.{});
 
@@ -274,6 +305,8 @@ test "Type.Union from empty regular enum" {
 }
 
 test "Type.Union from empty Type.Enum" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
     const E = @Enum(noreturn, .exhaustive, &.{}, &.{});
     const U = @Union(.auto, E, &.{}, &.{}, &.{});
 
@@ -285,7 +318,7 @@ test "Type.Union from empty Type.Enum" {
 
 test "Type.Fn" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const some_opaque = opaque {};
     const some_ptr = *some_opaque;
@@ -406,7 +439,7 @@ test "matching captures causes opaque equivalence" {
 }
 
 test "reify enum where fields refers to part of array" {
-    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const field_names: [3][]const u8 = .{ "foo", "bar", undefined };
     const field_values: [3]u8 = .{ undefined, 0, 1 };

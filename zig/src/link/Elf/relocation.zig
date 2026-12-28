@@ -101,7 +101,7 @@ const xtensa_relocs = Table(7, elf.R_XTENSA, .{
 pub fn decode(r_type: u32, cpu_arch: std.Target.Cpu.Arch) ?Kind {
     return switch (cpu_arch) {
         .x86_64 => x86_64_relocs.decode(r_type),
-        .aarch64, .aarch64_be => aarch64_relocs.decode(r_type),
+        .aarch64, .aarch64be => aarch64_relocs.decode(r_type),
         .riscv64, .riscv64be => riscv64_relocs.decode(r_type),
         .riscv32, .riscv32be => riscv32_relocs.decode(r_type),
         .xtensa, .xtensaeb => xtensa_relocs.decode(r_type),
@@ -112,7 +112,7 @@ pub fn decode(r_type: u32, cpu_arch: std.Target.Cpu.Arch) ?Kind {
 pub fn encode(comptime kind: Kind, cpu_arch: std.Target.Cpu.Arch) u32 {
     return switch (cpu_arch) {
         .x86_64 => x86_64_relocs.encode(kind),
-        .aarch64, .aarch64_be => aarch64_relocs.encode(kind),
+        .aarch64, .aarch64be => aarch64_relocs.encode(kind),
         .riscv64, .riscv64be => riscv64_relocs.encode(kind),
         .riscv32, .riscv32be => riscv32_relocs.encode(kind),
         .xtensa, .xtensaeb => xtensa_relocs.encode(kind),
@@ -127,7 +127,7 @@ pub const dwarf = struct {
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             })),
-            .aarch64, .aarch64_be => @backingInt(@as(elf.R_AARCH64, switch (format) {
+            .aarch64, .aarch64be => @backingInt(@as(elf.R_AARCH64, switch (format) {
                 .@"32" => .ABS32,
                 .@"64" => .ABS64,
             })),
@@ -135,10 +135,10 @@ pub const dwarf = struct {
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             })),
-            .riscv32, .riscv32be => @intFromEnum(@as(elf.R_RISCV, switch (format) {
+            .riscv32, .riscv32be => @backingInt(@as(elf.R_RISCV, switch (format) {
                 .@"32", .@"64" => .@"32",
             })),
-            .xtensa, .xtensaeb => @intFromEnum(@as(elf.R_XTENSA, switch (format) {
+            .xtensa, .xtensaeb => @backingInt(@as(elf.R_XTENSA, switch (format) {
                 .@"32", .@"64" => .@"32",
             })),
             else => @panic("TODO unhandled cpu arch"),
@@ -160,7 +160,7 @@ pub const dwarf = struct {
                 },
                 .debug_frame => .PC32,
             })),
-            .aarch64, .aarch64_be => @backingInt(@as(elf.R_AARCH64, switch (source_section) {
+            .aarch64, .aarch64be => @backingInt(@as(elf.R_AARCH64, switch (source_section) {
                 else => switch (address_size) {
                     .@"32" => .ABS32,
                     .@"64" => .ABS64,
@@ -176,14 +176,14 @@ pub const dwarf = struct {
                 },
                 .debug_frame => unreachable,
             })),
-            .riscv32, .riscv32be => @intFromEnum(@as(elf.R_RISCV, switch (source_section) {
+            .riscv32, .riscv32be => @backingInt(@as(elf.R_RISCV, switch (source_section) {
                 else => switch (address_size) {
                     .@"32", .@"64" => .@"32",
                     else => unreachable,
                 },
                 .debug_frame => unreachable,
             })),
-            .xtensa, .xtensaeb => @intFromEnum(@as(elf.R_XTENSA, switch (source_section) {
+            .xtensa, .xtensaeb => @backingInt(@as(elf.R_XTENSA, switch (source_section) {
                 else => switch (address_size) {
                     .@"32", .@"64" => if (target.flags.is_tls) .TLS_DTPOFF else .@"32",
                     else => unreachable,
@@ -213,16 +213,18 @@ fn formatRelocType(ctx: FormatRelocTypeCtx, writer: *std.Io.Writer) std.Io.Write
     const r_type = ctx.r_type;
     switch (ctx.cpu_arch) {
         .x86_64 => try writer.print("R_X86_64_{s}", .{@tagName(@as(elf.R_X86_64, @fromBackingInt(@intCast(r_type))))}),
-        .aarch64, .aarch64_be => try writer.print("R_AARCH64_{s}", .{@tagName(@as(elf.R_AARCH64, @fromBackingInt(@intCast(r_type))))}),
-        .riscv64, .riscv64be,
-        .riscv32, .riscv32be,
+        .aarch64, .aarch64be => try writer.print("R_AARCH64_{s}", .{@tagName(@as(elf.R_AARCH64, @fromBackingInt(@intCast(r_type))))}),
+        .riscv64,
+        .riscv64be,
+        .riscv32,
+        .riscv32be,
         => try writer.print("R_RISCV_{s}", .{@tagName(@as(elf.R_RISCV, @fromBackingInt(@intCast(r_type))))}),
         .xtensa, .xtensaeb => try writer.print("R_XTENSA_{s}", .{@tagName(@as(elf.R_XTENSA, @fromBackingInt(@intCast(r_type))))}),
         else => unreachable,
     }
 }
 
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const elf = std.elf;
 const std = @import("std");
 

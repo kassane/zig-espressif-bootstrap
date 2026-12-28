@@ -1,7 +1,8 @@
 const std = @import("std");
+const assert = std.safety.assert;
 
 pub fn main() void {
-    std.debug.assert(false);
+    assert(false);
 }
 
 // exe=fail

@@ -8,7 +8,7 @@ const Cache = std.Build.Cache;
 const Configuration = std.Build.Configuration;
 const Io = std.Io;
 const abi = std.Build.abi;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const http = std.http;
 const log = std.log.scoped(.web_server);
 const mem = std.mem;
@@ -133,7 +133,6 @@ fn releaseConfigured(ws: *WebServer) void {
         for (configured.time_report_msgs) |msg| gpa.free(msg);
         gpa.free(configured.time_report_msgs);
         gpa.free(configured.time_report_update_times);
-        gpa.free(configured.step_names_trailing);
         ws.configured = null;
     }
 }
@@ -587,19 +586,15 @@ pub fn serveTarFile(ws: *WebServer, request: *http.Server.Request, paths: []cons
 
     for (paths) |path| {
         var file = path.root_dir.handle.openFile(io, path.sub_path, .{}) catch |err| {
-            log.err("failed to open '{f}': {s}", .{ path, @errorName(err) });
+            log.err("failed to open {qf}: {t}", .{ path, err });
             continue;
         };
         defer file.close(io);
-        const stat = try file.stat(io);
         var read_buffer: [1024]u8 = undefined;
-        var file_reader: Io.File.Reader = .initSize(file, io, &read_buffer, stat.size);
-
-        archiver.prefix = path.root_dir.path orelse graph.cache.cwd;
-        try archiver.writeFile(path.sub_path, &file_reader, @intCast(stat.mtime.toSeconds()));
+        var file_reader: Io.File.Reader = .init(file, io, &read_buffer);
+        try archiver.writeFile(path.sub_path, &file_reader, .{});
     }
 
-    // intentionally not calling `archiver.finishPedantically`
     try response.end();
 }
 
@@ -641,10 +636,10 @@ fn buildClientWasm(ws: *WebServer, arena: Allocator, optimize: std.builtin.Optim
         "-fsingle-threaded", //
         "--dep", "Walk", //
         "--dep", "html_render", //
-        try std.fmt.allocPrint(arena, "-Mroot={f}", .{main_src_path}), //
-        try std.fmt.allocPrint(arena, "-MWalk={f}", .{walk_src_path}), //
+        try arena.print("-Mroot={f}", .{main_src_path}), //
+        try arena.print("-MWalk={f}", .{walk_src_path}), //
         "--dep", "Walk", //
-        try std.fmt.allocPrint(arena, "-Mhtml_render={f}", .{html_render_src_path}), //
+        try arena.print("-Mhtml_render={f}", .{html_render_src_path}), //
         "--listen=-",
     });
 

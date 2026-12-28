@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const math = std.math;
 const mem = std.mem;
 const log = std.log.scoped(.yaml);
@@ -22,7 +22,7 @@ pub const YamlError = error{
 } || ParseError || std.fmt.ParseIntError;
 
 pub const List = []Value;
-pub const Map = std.StringHashMap(Value);
+pub const Map = std.hash_map.String(Value);
 
 pub const Value = union(enum) {
     empty,
@@ -154,8 +154,8 @@ pub const Value = union(enum) {
         } else if (node.cast(Node.Map)) |map| {
             // TODO use ContextAdapted HashMap and do not duplicate keys, intern
             // in a contiguous string buffer.
-            var out_map = std.StringHashMap(Value).init(arena);
-            try out_map.ensureUnusedCapacity(math.cast(u32, map.values.items.len) orelse return error.Overflow);
+            var out_map: std.hash_map.String(Value) = .empty;
+            try out_map.ensureUnusedCapacity(arena, math.cast(u32, map.values.items.len) orelse return error.Overflow);
 
             for (map.values.items) |entry| {
                 const key = try arena.dupe(u8, tree.getRaw(entry.key, entry.key));
@@ -170,17 +170,17 @@ pub const Value = union(enum) {
                 gop.value_ptr.* = value;
             }
 
-            return Value{ .map = out_map };
+            return .{ .map = out_map };
         } else if (node.cast(Node.List)) |list| {
-            var out_list = std.array_list.Managed(Value).init(arena);
-            try out_list.ensureUnusedCapacity(list.values.items.len);
+            var out_list: std.ArrayList(Value) = .empty;
+            try out_list.ensureUnusedCapacity(arena, list.values.items.len);
 
             for (list.values.items) |elem| {
                 const value = try Value.fromNode(arena, tree, elem);
                 out_list.appendAssumeCapacity(value);
             }
 
-            return Value{ .list = try out_list.toOwnedSlice() };
+            return Value{ .list = try out_list.toOwnedSlice(arena) };
         } else if (node.cast(Node.Value)) |value| {
             const raw = tree.getRaw(node.start, node.end);
 
@@ -296,7 +296,8 @@ pub const Value = union(enum) {
 pub const Yaml = struct {
     arena: ArenaAllocator,
     tree: ?Tree = null,
-    docs: std.array_list.Managed(Value),
+    /// Uses `arena.allocator()` as its allocator
+    docs: std.ArrayList(Value),
 
     pub fn deinit(self: *Yaml) void {
         self.arena.deinit();
@@ -309,8 +310,8 @@ pub const Yaml = struct {
         var tree = Tree.init(arena.allocator());
         try tree.parse(source);
 
-        var docs = std.array_list.Managed(Value).init(arena.allocator());
-        try docs.ensureTotalCapacityPrecise(tree.docs.items.len);
+        var docs: std.ArrayList(Value) = .empty;
+        try docs.ensureTotalCapacityPrecise(arena.allocator(), tree.docs.items.len);
 
         for (tree.docs.items) |node| {
             const value = try Value.fromNode(arena.allocator(), &tree, node);

@@ -27,7 +27,7 @@ const cases = [_]Case{
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run POSIX standalone test cases");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const optimize = b.standardOptimizeOption(.{});
 
@@ -39,13 +39,14 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_def.step);
 
         if (default_target.result.os.tag == .linux) {
-            const gnu_target = b.resolveTargetQuery(.{ .abi = .gnu });
+            // glibc tests must be run on glibc hosts because it can't be statically linked
+            if (default_target.result.abi.isGnu()) {
+                const gnu_target = b.resolveTargetQuery(.{ .abi = .gnu });
+                const run_gnu = run_exe(b, optimize, &case, gnu_target, true);
+                test_step.dependOn(&run_gnu.step);
+            }
             const musl_target = b.resolveTargetQuery(.{ .abi = .musl });
-
-            const run_gnu = run_exe(b, optimize, &case, gnu_target, true);
             const run_musl = run_exe(b, optimize, &case, musl_target, true);
-
-            test_step.dependOn(&run_gnu.step);
             test_step.dependOn(&run_musl.step);
         } else {
             const run_libc = run_exe(b, optimize, &case, default_target, true);
@@ -69,11 +70,12 @@ fn run_exe(b: *std.Build, optimize: std.builtin.Optimize, case: *const Case, tar
             .optimize = optimize,
             .target = target,
         }),
+        .zig_lib_dir = b.path("../../../lib"),
     });
 
     const run_cmd = b.addRunArtifact(exe);
     if (case.make_tmp_dir) {
-        run_cmd.addDirectoryArg(b.tmpPath());
+        run_cmd.addDirectoryArg2(b.tmpPath(), .{});
     }
 
     if (case.set_env_vars) {

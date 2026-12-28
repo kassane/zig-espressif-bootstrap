@@ -1,9 +1,12 @@
-const std = @import("std");
 const builtin = @import("builtin");
 const arch = builtin.cpu.arch;
 const os = builtin.os.tag;
-const compiler_rt = @import("../compiler_rt.zig");
+
+const std = @import("std");
 const symbol = compiler_rt.symbol;
+const assert = std.safety.assert;
+
+const compiler_rt = @import("../compiler_rt.zig");
 
 // Ported from llvm-project d32170dbd5b0d54436537b6b75beaf44324e0c28
 
@@ -17,41 +20,15 @@ comptime {
 }
 
 fn clear_cache(start: usize, end: usize) callconv(.c) void {
-    const x86 = switch (arch) {
-        .x86, .x86_64 => true,
-        else => false,
-    };
-    const arm32 = switch (arch) {
-        .arm, .armeb, .thumb, .thumbeb => true,
-        else => false,
-    };
-    const arm64 = switch (arch) {
-        .aarch64, .aarch64_be => true,
-        else => false,
-    };
-    const loongarch = switch (arch) {
-        .loongarch32,
-        .loongarch64,
-        => true,
-        else => false,
-    };
-    const mips = switch (arch) {
-        .mips, .mipsel, .mips64, .mips64el => true,
-        else => false,
-    };
-    const riscv = arch.isRISCV();
-    const powerpc64 = switch (arch) {
-        .powerpc64, .powerpc64le => true,
-        else => false,
-    };
-    const sparc = switch (arch) {
-        .sparc, .sparc64 => true,
-        else => false,
-    };
-    const apple = switch (os) {
-        .ios, .maccatalyst, .macos, .watchos, .tvos, .visionos => true,
-        else => false,
-    };
+    const x86 = arch.isX86();
+    const arm32 = arch.isArm();
+    const arm64 = arch.isAarch64();
+    const loongarch = arch.isLoongarch();
+    const mips = arch.isMips();
+    const riscv = arch.isRiscv();
+    const powerpc64 = arch.isPowerpc64();
+    const sparc = arch.isSparc();
+    const apple = os.isDarwin();
     if (x86) {
         // Intel processors have a unified instruction and data cache
         // so there is nothing to do
@@ -69,19 +46,19 @@ fn clear_cache(start: usize, end: usize) callconv(.c) void {
                     .size = end - start,
                 };
                 const result = sysarch(ARM_SYNC_ICACHE, &arg);
-                std.debug.assert(result == 0);
+                assert(result == 0);
                 exportIt();
             },
             .linux => {
                 const result = std.os.linux.syscall3(.cacheflush, start, end, 0);
-                std.debug.assert(result == 0);
+                assert(result == 0);
                 exportIt();
             },
             else => {},
         }
     } else if (os == .linux and mips) {
         const result = std.os.linux.syscall3(.cacheflush, start, end - start, ICACHE | DCACHE);
-        std.debug.assert(result == 0);
+        assert(result == 0);
         exportIt();
     } else if (os == .netbsd and mips) {
         // Replace with https://github.com/ziglang/zig/issues/23904 in the future.
@@ -104,11 +81,11 @@ fn clear_cache(start: usize, end: usize) callconv(.c) void {
             .which = ICACHE | DCACHE,
         };
         const result = sysarch(MIPS_CACHEFLUSH, &cfa);
-        std.debug.assert(result == 0);
+        assert(result == 0);
         exportIt();
     } else if (os == .linux and riscv) {
         const result = std.os.linux.syscall3(.riscv_flush_icache, start, end - start, 0);
-        std.debug.assert(result == 0);
+        assert(result == 0);
         exportIt();
     } else if (arm64 and !apple) {
         // Get Cache Type Info.

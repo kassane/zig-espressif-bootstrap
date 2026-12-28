@@ -19,7 +19,7 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const BuiltinFn = std.zig.BuiltinFn;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 gpa: Allocator,
 arena: Allocator,
@@ -34,11 +34,11 @@ tree: *const Ast,
 /// * @as: the second operand consumes the result location
 /// * const: the init expression consumes the result location
 /// * return: the return expression consumes the result location
-nodes_need_rl: RlNeededSet = .{},
+nodes_need_rl: RlNeededSet = .empty,
 
 pub const RlNeededSet = AutoHashMapUnmanaged(Ast.Node.Index, void);
 
-const ResultInfo = packed struct {
+const ResultInfo = bitpack struct {
     /// Do we have a known result type?
     have_type: bool,
     /// Do we (potentially) have a result pointer? Note that this pointer's type
@@ -72,7 +72,7 @@ pub fn annotate(gpa: Allocator, arena: Allocator, tree: Ast) Allocator.Error!RlN
     if (tree.errors.len != 0) {
         // We can't perform analysis on a broken AST. AstGen will not run in
         // this case.
-        return .{};
+        return .empty;
     }
 
     for (tree.containerDeclRoot().ast.members) |member_node| {
@@ -261,7 +261,7 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
         .greater_or_equal,
         .less_than,
         .less_or_equal,
-        .array_cat,
+        .cat,
         => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             _ = try astrl.expr(lhs, block, ResultInfo.none);
@@ -796,8 +796,6 @@ fn blockExpr(astrl: *AstRlAnnotate, parent_block: ?*Block, ri: ResultInfo, node:
 }
 
 fn builtinCall(astrl: *AstRlAnnotate, block: ?*Block, ri: ResultInfo, node: Ast.Node.Index, args: []const Ast.Node.Index) !bool {
-    _ = ri; // Currently, no builtin consumes its result location.
-
     const tree = astrl.tree;
     const builtin_token = tree.nodeMainToken(node);
     const builtin_name = tree.tokenSlice(builtin_token);
@@ -806,6 +804,7 @@ fn builtinCall(astrl: *AstRlAnnotate, block: ?*Block, ri: ResultInfo, node: Ast.
         if (expected != args.len) return false;
     }
     switch (info.tag) {
+        .deprecated => return astrl.expr(args[0], block, ri),
         .import => return false,
         .branch_hint => {
             _ = try astrl.expr(args[0], block, ResultInfo.type_only);
@@ -932,6 +931,7 @@ fn builtinCall(astrl: *AstRlAnnotate, block: ?*Block, ri: ResultInfo, node: Ast.
         .pop_count,
         .byte_swap,
         .bit_reverse,
+        .freeze,
         => {
             _ = try astrl.expr(args[0], block, ResultInfo.none);
             return false;

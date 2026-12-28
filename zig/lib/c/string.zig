@@ -6,7 +6,7 @@ const c = std.c;
 comptime {
     symbol(&strndup, "strndup");
 
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isMuslLibC()) {
         // memcpy implemented in compiler_rt
         // memmove implemented in compiler_rt
         // memset implemented in compiler_rt
@@ -48,16 +48,17 @@ comptime {
         symbol(&memrchr, "memrchr");
         symbol(&mempcpy, "mempcpy");
 
-        symbol(&__strcoll_l, "__strcoll_l");
-        symbol(&__strxfrm_l, "__strxfrm_l");
-        symbol(&__strcoll_l, "strcoll_l");
-        symbol(&__strxfrm_l, "strxfrm_l");
+        symbol(&strcoll_l, "strcoll_l");
+        symbol(&strxfrm_l, "strxfrm_l");
 
-        // These symbols are not in the public ABI of musl/wasi. However they depend on these exports internally.
+        // These symbols are not in the public ABI of musl, however, it depends on these exports
+        // internally. Once the internal dependencies are eliminated, these exports can be removed.
         symbol(&stpcpy, "__stpcpy");
         symbol(&stpncpy, "__stpncpy");
         symbol(&strchrnul, "__strchrnul");
         symbol(&memrchr, "__memrchr");
+        symbol(&strcoll_l, "__strcoll_l");
+        symbol(&strxfrm_l, "__strxfrm_l");
     }
 
     if (builtin.target.isMinGW()) {
@@ -81,7 +82,7 @@ fn strcpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char) callconv(.c) [
     return dst;
 }
 
-fn strncpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char, max: usize) callconv(.c) [*]c_char {
+fn strncpy(noalias dst: [*]c_char, noalias src: [*]const c_char, max: usize) callconv(.c) [*]c_char {
     _ = stpncpy(dst, src, max);
     return dst;
 }
@@ -90,20 +91,26 @@ fn strcat(noalias dst: [*:0]c_char, noalias src: [*:0]const c_char) callconv(.c)
     return strncat(dst, src, std.math.maxInt(usize));
 }
 
-fn strncat(noalias dst: [*:0]c_char, noalias src: [*:0]const c_char, max: usize) callconv(.c) [*:0]c_char {
-    const dst_len = std.mem.len(@as([*:0]u8, @ptrCast(dst)));
-    const src_len = strnlen(src, max);
-
-    @memcpy(dst[dst_len..][0..src_len], src[0..src_len]);
-    dst[dst_len + src_len] = 0;
-    return dst[0..(dst_len + src_len) :0].ptr;
+fn strncat(noalias dst: [*:0]c_char, noalias src: [*]const c_char, max: usize) callconv(.c) [*:0]c_char {
+    var d: [*:0]u8 = @ptrCast(dst);
+    var s: [*]const u8 = @ptrCast(src);
+    var n = max;
+    d += std.mem.findSentinel(u8, 0, d);
+    while (n != 0 and s[0] != 0) {
+        n -= 1;
+        d[0] = s[0];
+        d += 1;
+        s += 1;
+    }
+    d[0] = 0;
+    return dst;
 }
 
 fn strcmp(a: [*:0]const c_char, b: [*:0]const c_char) callconv(.c) c_int {
     return strncmp(a, b, std.math.maxInt(usize));
 }
 
-fn strncmp(a: [*:0]const c_char, b: [*:0]const c_char, max: usize) callconv(.c) c_int {
+fn strncmp(a: [*]const c_char, b: [*]const c_char, max: usize) callconv(.c) c_int {
     return switch (std.mem.boundedOrderZ(u8, @ptrCast(a), @ptrCast(b), max)) {
         .eq => 0,
         .gt => 1,
@@ -115,49 +122,53 @@ fn strcoll(a: [*:0]const c_char, b: [*:0]const c_char) callconv(.c) c_int {
     return strcmp(a, b);
 }
 
-fn __strcoll_l(a: [*:0]const c_char, b: [*:0]const c_char, locale: *anyopaque) callconv(.c) c_int {
+fn strcoll_l(a: [*:0]const c_char, b: [*:0]const c_char, locale: *anyopaque) callconv(.c) c_int {
     _ = locale;
     return strcoll(a, b);
 }
 
-// NOTE: If 'max' is 0, 'dst' is allowed to be a null pointer
-fn strxfrm(noalias dst: ?[*]c_char, noalias src: [*:0]const c_char, max: usize) callconv(.c) usize {
-    const src_len = std.mem.len(@as([*:0]const u8, @ptrCast(src)));
-    if (src_len < max) @memcpy(dst.?[0 .. src_len + 1], src[0 .. src_len + 1]);
-    return src_len;
+fn strxfrm(noalias dest: ?[*]c_char, noalias src: [*:0]const c_char, n: usize) callconv(.c) usize {
+    const l = std.c.strlen(src);
+    if (n > l) _ = std.c.strcpy(dest.?, src);
+    return l;
 }
 
-fn __strxfrm_l(noalias dst: ?[*]c_char, noalias src: [*:0]const c_char, max: usize, locale: *anyopaque) callconv(.c) usize {
+fn strxfrm_l(noalias dest: ?[*]c_char, noalias src: [*:0]const c_char, n: usize, locale: *anyopaque) callconv(.c) usize {
     _ = locale;
-    return strxfrm(dst, src, max);
+    return strxfrm(dest, src, n);
 }
 
-fn strchr(str: [*:0]const c_char, value: c_int) callconv(.c) ?[*:0]c_char {
-    const str_u8: [*:0]const u8 = @ptrCast(str);
-    const len = std.mem.len(str_u8);
-
-    if (value == 0) return @constCast(str + len);
-    return @constCast(str[std.mem.findScalar(u8, str_u8[0..len], @truncate(@as(c_uint, @bitCast(value)))) orelse return null ..]);
+fn strchr(char_string: [*:0]const c_char, signed_large_char: c_int) callconv(.c) ?[*:0]c_char {
+    const str: [*:0]const u8 = @ptrCast(char_string);
+    const char: u8 = @truncate(@as(c_uint, @bitCast(signed_large_char)));
+    const n = std.mem.findScalarSentinel(u8, 0, str, char);
+    return if (str[n] == char) @ptrCast(@constCast(str + n)) else null;
 }
 
-fn strrchr(str: [*:0]const c_char, value: c_int) callconv(.c) ?[*:0]c_char {
-    const str_u8: [*:0]const u8 = @ptrCast(str);
-    // std.mem.len(str) + 1 to not special case '\0'
-    return @constCast(str[std.mem.findScalarLast(u8, str_u8[0 .. std.mem.len(str_u8) + 1], @truncate(@as(c_uint, @bitCast(value)))) orelse return null ..]);
+fn strrchr(char_string: [*:0]const c_char, signed_large_char: c_int) callconv(.c) ?[*:0]c_char {
+    const str: [*:0]const u8 = @ptrCast(char_string);
+    const char: u8 = @truncate(@as(c_uint, @bitCast(signed_large_char)));
+    const n = std.mem.findScalarLastSentinel(u8, 0, str, char);
+    return if (str[n] == char) @ptrCast(@constCast(str[n..])) else null;
 }
 
-fn strcspn(dst: [*:0]const c_char, values: [*:0]const c_char) callconv(.c) usize {
-    const dst_slice = std.mem.span(@as([*:0]const u8, @ptrCast(dst)));
-    return std.mem.findAny(u8, dst_slice, std.mem.span(@as([*:0]const u8, @ptrCast(values)))) orelse dst_slice.len;
+fn memrchr(ptr: *const anyopaque, signed_large_char: c_int, len: usize) callconv(.c) ?*anyopaque {
+    const char: u8 = @truncate(@as(c_uint, @bitCast(signed_large_char)));
+    const bytes: [*]const u8 = @ptrCast(ptr);
+    return @constCast(bytes[std.mem.findScalarLast(u8, bytes[0..len], char) orelse return null ..]);
 }
 
-fn strspn(dst: [*:0]const c_char, values: [*:0]const c_char) callconv(.c) usize {
-    const dst_slice = std.mem.span(@as([*:0]const u8, @ptrCast(dst)));
-    return std.mem.findNone(u8, dst_slice, std.mem.span(@as([*:0]const u8, @ptrCast(values)))) orelse dst_slice.len;
+fn strcspn(p: [*:0]const c_char, values: [*:0]const c_char) callconv(.c) usize {
+    return std.mem.findAnySentinel(u8, 0, @ptrCast(p), @ptrCast(values));
 }
 
-fn strpbrk(haystack: [*:0]const c_char, needle: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
-    return @constCast(haystack[std.mem.findAny(u8, std.mem.span(@as([*:0]const u8, @ptrCast(haystack))), std.mem.span(@as([*:0]const u8, @ptrCast(needle)))) orelse return null ..]);
+fn strspn(p: [*:0]const c_char, values: [*:0]const c_char) callconv(.c) usize {
+    return std.mem.findNoneSentinel(u8, 0, @ptrCast(p), @ptrCast(values));
+}
+
+fn strpbrk(p: [*:0]const c_char, values: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
+    const index = std.c.strcspn(p, values);
+    return if (p[index] == 0) null else @constCast(p[index..]);
 }
 
 fn strstr(haystack: [*:0]const c_char, needle: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
@@ -180,7 +191,7 @@ fn strdup(str: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
     return @ptrCast(d);
 }
 
-fn strndup(str: [*:0]const c_char, n: usize) callconv(.c) ?[*:0]c_char {
+fn strndup(str: [*]const c_char, n: usize) callconv(.c) ?[*:0]c_char {
     const len = strnlen(str, n);
     const d_opaque = c.malloc(len + 1) orelse return null;
     const d: [*]c_char = @ptrCast(d_opaque);
@@ -188,8 +199,6 @@ fn strndup(str: [*:0]const c_char, n: usize) callconv(.c) ?[*:0]c_char {
     d[len] = 0;
     return @ptrCast(d);
 }
-
-// strlen is in compiler_rt
 
 fn strtok_r(noalias maybe_str: ?[*:0]c_char, noalias values: [*:0]const c_char, noalias state: *?[*:0]c_char) callconv(.c) ?[*:0]c_char {
     const str = if (maybe_str) |str|
@@ -214,12 +223,18 @@ fn strtok_r(noalias maybe_str: ?[*:0]c_char, noalias values: [*:0]const c_char, 
 }
 
 fn stpcpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char) callconv(.c) [*]c_char {
-    const src_len = std.mem.len(@as([*:0]const u8, @ptrCast(src)));
-    @memcpy(dst[0 .. src_len + 1], src[0 .. src_len + 1]);
-    return dst + src_len;
+    var d: [*:0]u8 = @ptrCast(dst);
+    var s: [*:0]const u8 = @ptrCast(src);
+    while (true) {
+        const elem = s[0];
+        d[0] = elem;
+        if (elem == 0) return @ptrCast(d);
+        d += 1;
+        s += 1;
+    }
 }
 
-fn stpncpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char, max: usize) callconv(.c) [*]c_char {
+fn stpncpy(noalias dst: [*]c_char, noalias src: [*]const c_char, max: usize) callconv(.c) [*]c_char {
     const src_len = strnlen(src, max);
     const copying_len = @min(max, src_len);
     @memcpy(dst[0..copying_len], src[0..copying_len]);
@@ -227,7 +242,7 @@ fn stpncpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char, max: usize) c
     return dst + copying_len;
 }
 
-fn strnlen(str: [*:0]const c_char, max: usize) callconv(.c) usize {
+fn strnlen(str: [*]const c_char, max: usize) callconv(.c) usize {
     for (0..max) |i| {
         if (str[i] == 0) return i;
     }
@@ -295,21 +310,14 @@ fn explicit_bzero(ptr: *anyopaque, len: usize) callconv(.c) void {
     std.crypto.secureZero(u8, bytes[0..len]);
 }
 
-fn strchrnul(str: [*:0]const c_char, value: c_int) callconv(.c) [*:0]c_char {
-    const str_u8: [*:0]const u8 = @ptrCast(str);
-    const len = std.mem.len(str_u8);
-
-    if (value == 0) return @constCast(str + len);
-    return @constCast(str[std.mem.findScalar(u8, str_u8[0..len], @truncate(@as(c_uint, @bitCast(value)))) orelse len ..]);
+fn strchrnul(char_string: [*:0]const c_char, signed_large_char: c_int) callconv(.c) [*:0]c_char {
+    const str: [*:0]const u8 = @ptrCast(char_string);
+    const char: u8 = @truncate(@as(c_uint, @bitCast(signed_large_char)));
+    return @ptrCast(@constCast(str + std.mem.findScalarSentinel(u8, 0, str, char)));
 }
 
 fn strcasestr(haystack: [*:0]const c_char, needle: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
     return @constCast(haystack[std.ascii.findIgnoreCase(std.mem.span(@as([*:0]const u8, @ptrCast(haystack))), std.mem.span(@as([*:0]const u8, @ptrCast(needle)))) orelse return null ..]);
-}
-
-fn memrchr(ptr: *const anyopaque, value: c_int, len: usize) callconv(.c) ?*anyopaque {
-    const bytes: [*]const u8 = @ptrCast(ptr);
-    return @constCast(bytes[std.mem.findScalarLast(u8, bytes[0..len], @truncate(@as(c_uint, @bitCast(value)))) orelse return null ..]);
 }
 
 fn mempcpy(noalias dst: *anyopaque, noalias src: *const anyopaque, len: usize) callconv(.c) *anyopaque {

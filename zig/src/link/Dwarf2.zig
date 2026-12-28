@@ -4,7 +4,11 @@ endian: std.lang.Endian,
 address_size: AddressSize,
 const_pool: link.ConstPool,
 
-units: []Unit,
+modules: []Module,
+dirs: std.array_hash_map.Custom(Compilation.Path, Dir, Dir.Context, true),
+files: std.array_hash_map.Auto(Zcu.File.Index, File),
+qualified_types: std.array_hash_map.Custom(QualifiedType.Key, QualifiedType, void, true),
+pending_qualified_type: u32,
 /// Indices are `link.ConstPool.Index`.
 consts: std.ArrayList(Const),
 globals: std.array_hash_map.Auto(InternPool.Nav.Index, Global),
@@ -17,105 +21,160 @@ debug_addr: Addr,
 frame: Frame,
 debug_info: Info,
 debug_line: Line,
-debug_line_str: Str,
 debug_rnglists: Rnglists,
-debug_str: Str,
 debug_str_offsets: StrOffsets,
 
-pub const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
+relocs: std.ArrayList(Reloc),
+overflowed_reloc_count: u32,
 
-pub const Unit = struct {
+const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
+
+pub const Module = struct {
     alive: bool,
-    dirs: std.array_hash_map.Auto(Unit.Index, void),
-    files: std.array_hash_map.Auto(Zcu.File.Index, void),
-    frame_ni: link.MappedFile.Node.Index.Optional,
-    cie_ni: link.MappedFile.Node.Index.Optional,
+    dir: Dir.Index,
     debug_info_ni: link.MappedFile.Node.Index.Optional,
-    debug_info_header_ni: link.MappedFile.Node.Index.Optional,
-    debug_info_footer_ni: link.MappedFile.Node.Index.Optional,
+    debug_info_first_target_reloc: Reloc.Index,
+    debug_info_header_first_reloc: Reloc.Index,
+    debug_info_header_size: usize,
     debug_line_ni: link.MappedFile.Node.Index.Optional,
-    debug_line_header_ni: link.MappedFile.Node.Index.Optional,
-    debug_line_header_changed: bool,
     debug_rnglists_ni: link.MappedFile.Node.Index.Optional,
-    debug_rnglists_offsets_table_offset: usize,
+    debug_rnglists_first_target_reloc: Reloc.Index,
     debug_rnglists_end: usize,
 
     pub const Index = enum(u32) {
         _,
 
-        pub fn mod(ui: Unit.Index, dwarf: *Dwarf) *Module {
-            return dwarf.lf.comp.zcu.?.module_roots.keys()[@backingInt(ui)];
+        pub fn zigModule(mi: Module.Index, dwarf: *const Dwarf) *ZigModule {
+            return dwarf.lf.comp.zcu.?.module_roots.keys()[@backingInt(mi)];
         }
 
-        pub fn get(ui: Unit.Index, dwarf: *Dwarf) *Unit {
-            return &dwarf.units[@backingInt(ui)];
+        pub fn zigRootFile(mi: Module.Index, dwarf: *const Dwarf) Zcu.File.Index {
+            return dwarf.lf.comp.zcu.?.module_roots.values()[@backingInt(mi)].unwrap().?;
+        }
+
+        pub fn ptr(mi: Module.Index, dwarf: *const Dwarf) *Module {
+            return &dwarf.modules[@backingInt(mi)];
+        }
+    };
+};
+
+const Dir = struct {
+    const Context = struct {
+        pub fn hash(_: Dir.Context, key: Compilation.Path) u32 {
+            return @truncate(std.hash.Wyhash.hash(@backingInt(key.root), key.sub_path));
+        }
+        pub fn eql(
+            _: Dir.Context,
+            lhs_key: Compilation.Path,
+            rhs_key: Compilation.Path,
+            rhs_index: usize,
+        ) bool {
+            _ = rhs_index;
+            return lhs_key.root == rhs_key.root and std.mem.eql(u8, lhs_key.sub_path, rhs_key.sub_path);
         }
     };
 
-    pub const DirIndex = enum(u32) {
-        root = 0,
+    const Index = enum(u32) {
+        comp = 0,
         _,
 
-        fn get(di: DirIndex, unit: *Unit) Unit.Index {
-            return unit.dirs.keys()[@backingInt(di)];
+        fn path(di: Dir.Index, dwarf: *const Dwarf) Compilation.Path {
+            return dwarf.dirs.keys()[@backingInt(di)];
+        }
+
+        fn ptr(di: Dir.Index, dwarf: *const Dwarf) *Dir {
+            return &dwarf.dirs.values()[@backingInt(di)];
         }
     };
+};
 
-    pub const FileIndex = enum(u32) {
-        root = 0,
+const File = struct {
+    dir: Dir.Index,
+
+    const Index = enum(u32) {
+        main_root,
         _,
 
-        fn get(fi: FileIndex, unit: *Unit) Zcu.File.Index {
-            return unit.files.keys()[@backingInt(fi)];
+        fn zigFile(fi: File.Index, dwarf: *const Dwarf) Zcu.File.Index {
+            return dwarf.files.keys()[@backingInt(fi)];
+        }
+
+        fn ptr(fi: File.Index, dwarf: *const Dwarf) *File {
+            return &dwarf.files.values()[@backingInt(fi)];
+        }
+    };
+};
+
+pub const QualifiedType = struct {
+    type: InternPool.Index,
+    debug_info_ni: link.MappedFile.Node.Index.Optional,
+    debug_info_first_target_reloc: Reloc.Index,
+    debug_info_first_reloc: Reloc.Index,
+    debug_info_size: usize,
+
+    const Key = bitpack struct(u8) {
+        @"align": InternPool.Alignment = .none,
+        @"const": bool = false,
+        @"volatile": bool = false,
+    };
+
+    const Adapter = struct {
+        dwarf: *const Dwarf,
+        type: InternPool.Index,
+
+        pub fn eql(
+            adapter: QualifiedType.Adapter,
+            lhs_key: QualifiedType.Key,
+            rhs_key: QualifiedType.Key,
+            rhs_index: usize,
+        ) bool {
+            const rhs_qti: QualifiedType.Index = @fromBackingInt(@intCast(rhs_index));
+            return lhs_key == rhs_key and adapter.type == rhs_qti.ptr(adapter.dwarf).type;
+        }
+
+        pub fn hash(adapter: QualifiedType.Adapter, key: QualifiedType.Key) u32 {
+            return @truncate(std.hash.Wyhash.hash(@backingInt(key), @ptrCast(&adapter.type)));
         }
     };
 
-    fn deinit(unit: *Unit, gpa: std.mem.Allocator) void {
-        unit.dirs.deinit(gpa);
-        unit.files.deinit(gpa);
-        unit.* = undefined;
-    }
+    pub const Index = enum(u32) {
+        _,
 
-    fn getFile(
-        unit: *Unit,
-        gpa: std.mem.Allocator,
-        ui: Unit.Index,
-        zfi: Zcu.File.Index,
-    ) std.mem.Allocator.Error!struct { DirIndex, FileIndex } {
-        assert(unit.alive);
-        try unit.dirs.ensureUnusedCapacity(gpa, 1);
-        try unit.files.ensureUnusedCapacity(gpa, 1);
-        const dir_gop = unit.dirs.getOrPutAssumeCapacity(ui);
-        const file_gop = unit.files.getOrPutAssumeCapacity(zfi);
-        if (!dir_gop.found_existing or !file_gop.found_existing) unit.debug_line_header_changed = true;
-        return .{ @fromBackingInt(@intCast(dir_gop.index)), @fromBackingInt(@intCast(file_gop.index)) };
-    }
+        pub fn key(qti: QualifiedType.Index, dwarf: *const Dwarf) QualifiedType.Key {
+            return dwarf.qualified_types.keys()[@backingInt(qti)];
+        }
 
-    pub fn cleanDebugLineHeaderChanged(unit: *Unit) bool {
-        defer unit.debug_line_header_changed = false;
-        return unit.debug_line_header_changed;
-    }
+        pub fn ptr(qti: QualifiedType.Index, dwarf: *const Dwarf) *QualifiedType {
+            return &dwarf.qualified_types.values()[@backingInt(qti)];
+        }
+    };
 };
 
 pub const Const = struct {
     debug_info_ni: link.MappedFile.Node.Index.Optional,
+    debug_info_first_target_reloc: Reloc.Index,
+    debug_info_first_reloc: Reloc.Index,
+    debug_info_size: usize,
 
-    pub fn get(cpi: link.ConstPool.Index, dwarf: *Dwarf) *Const {
+    pub fn ptr(cpi: link.ConstPool.Index, dwarf: *const Dwarf) *Const {
         return &dwarf.consts.items[@backingInt(cpi)];
     }
 };
 
 pub const Global = struct {
     debug_info_ni: link.MappedFile.Node.Index.Optional,
+    debug_info_first_target_reloc: Reloc.Index,
+    debug_info_first_reloc: Reloc.Index,
+    debug_info_size: usize,
 
     pub const Index = enum(u32) {
         _,
 
-        pub fn nav(gi: Global.Index, dwarf: *Dwarf) InternPool.Nav.Index {
+        pub fn nav(gi: Global.Index, dwarf: *const Dwarf) InternPool.Nav.Index {
             return dwarf.globals.keys()[@backingInt(gi)];
         }
 
-        pub fn get(gi: Global.Index, dwarf: *Dwarf) *Global {
+        pub fn ptr(gi: Global.Index, dwarf: *const Dwarf) *Global {
             return &dwarf.globals.values()[@backingInt(gi)];
         }
     };
@@ -124,19 +183,33 @@ pub const Global = struct {
 pub const Func = struct {
     state: State,
     fde_ni: link.MappedFile.Node.Index.Optional,
+    fde: union {
+        eh_frame: struct {
+            first_target_reloc: Reloc.Index,
+        },
+        debug_frame: void,
+    },
+    fde_size: usize,
     debug_info_ni: link.MappedFile.Node.Index.Optional,
+    debug_info_first_target_reloc: Reloc.Index,
+    debug_info_first_reloc: Reloc.Index,
+    debug_info_size: usize,
     debug_line_ni: link.MappedFile.Node.Index.Optional,
+    debug_line_first_reloc: Reloc.Index,
+    debug_line_size: usize,
+    debug_rnglists_offset: usize,
+    debug_rnglists_size: u5,
 
     pub const State = enum { unresolved, resolved };
 
     pub const Index = enum(u32) {
         _,
 
-        pub fn nav(fi: Func.Index, dwarf: *Dwarf) InternPool.Nav.Index {
+        pub fn nav(fi: Func.Index, dwarf: *const Dwarf) InternPool.Nav.Index {
             return dwarf.funcs.keys()[@backingInt(fi)];
         }
 
-        pub fn get(fi: Func.Index, dwarf: *Dwarf) *Func {
+        pub fn ptr(fi: Func.Index, dwarf: *const Dwarf) *Func {
             return &dwarf.funcs.values()[@backingInt(fi)];
         }
     };
@@ -144,15 +217,18 @@ pub const Func = struct {
 
 pub const Decl = struct {
     debug_info_ni: link.MappedFile.Node.Index.Optional,
+    debug_info_first_target_reloc: Reloc.Index,
+    debug_info_first_reloc: Reloc.Index,
+    debug_info_size: usize,
 
     pub const Index = enum(u32) {
         _,
 
-        pub fn srcInst(di: Decl.Index, dwarf: *Dwarf) InternPool.TrackedInst.Index {
+        pub fn srcInst(di: Decl.Index, dwarf: *const Dwarf) InternPool.TrackedInst.Index {
             return dwarf.decls.keys()[@backingInt(di)];
         }
 
-        pub fn get(di: Decl.Index, dwarf: *Dwarf) *Decl {
+        pub fn ptr(di: Decl.Index, dwarf: *const Dwarf) *Decl {
             return &dwarf.decls.values()[@backingInt(di)];
         }
     };
@@ -162,10 +238,21 @@ pub const Decl = struct {
         @"const": InternPool.Index,
         global: InternPool.Nav.Index,
     };
+
+    fn lineOffset(dwarf: *const Dwarf) usize {
+        comptime assert(AbbrevCode.common_decl_attrs[0][1] == .ref8);
+        comptime assert(AbbrevCode.common_decl_attrs[1][0] == .decl_line);
+        comptime assert(AbbrevCode.common_decl_attrs[1][1] == .data4);
+        return AbbrevCode.decl_size + dwarf.secOffsetSize();
+    }
 };
 
 pub const Frame = struct {
     header: Header,
+    eh_cie_ni: link.MappedFile.Node.Index.Optional,
+    eh_cie_size: usize,
+    debug_cie_ni: link.MappedFile.Node.Index.Optional,
+    debug_cie_size: usize,
 
     pub const Header = struct {
         code_alignment_factor: u32,
@@ -181,6 +268,10 @@ pub const Abbrev = struct {
     ni: link.MappedFile.Node.Index.Optional,
     end: usize,
     set: std.enums.EnumSet(AbbrevCode),
+
+    pub fn size(a: *const Abbrev) usize {
+        return a.end + comptime std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.null));
+    }
 };
 
 pub const Addr = struct {
@@ -193,23 +284,28 @@ pub const Addr = struct {
         return gop.index;
     }
 
-    fn tableOffset(dwarf: *Dwarf) usize {
+    fn tableOffset(dwarf: *const Dwarf) usize {
         return dwarf.unitLengthSize() + 2 + 1 + 1;
     }
 
-    pub fn size(a: *Addr, dwarf: *Dwarf) usize {
+    pub fn size(a: *const Addr, dwarf: *const Dwarf) usize {
         return tableOffset(dwarf) + @backingInt(dwarf.address_size) * a.pending_index;
     }
 
-    pub fn anyPending(a: *Addr) bool {
+    pub fn anyPending(a: *const Addr) bool {
         return a.map.count() - a.pending_index > 0;
     }
 };
 
-pub const Info = struct {};
+pub const Info = struct {
+    header_ni: link.MappedFile.Node.Index.Optional,
+    header_size: usize,
+};
 
 pub const Line = struct {
     header: Header,
+    header_ni: link.MappedFile.Node.Index.Optional,
+    header_size: usize,
 
     pub const Header = struct {
         minimum_instruction_length: u8,
@@ -221,107 +317,194 @@ pub const Line = struct {
     };
 };
 
-pub const Str = struct {
-    ni: link.MappedFile.Node.Index.Optional,
-    end: usize,
-    map: std.array_hash_map.Custom(usize, void, Context, true),
-
-    fn get(
-        s: *Str,
-        gpa: std.mem.Allocator,
-        mf: *link.MappedFile,
-        str: []const u8,
-    ) link.MappedFile.Error!usize {
-        const ni = s.ni.unwrap().?;
-        const slice = ni.sliceConst(mf);
-        const gop = try s.map.getOrPutContextAdapted(
-            gpa,
-            str,
-            Adapter{ .slice = slice },
-            .{ .slice = slice },
-        );
-        if (!gop.found_existing) {
-            gop.key_ptr.* = s.end;
-            try ni.ensureMinimumSize(gpa, mf, s.end + str.len + 1);
-            const slice_mut = ni.slice(mf);
-            @memcpy(slice_mut[s.end..][0..str.len], str);
-            s.end += str.len;
-            slice_mut[s.end] = 0;
-            s.end += 1;
-        }
-        return gop.key_ptr.*;
-    }
-
-    const Context = struct {
-        slice: []const u8,
-        pub fn hash(context: Context, offset: usize) u32 {
-            return @truncate(std.hash.Wyhash.hash(0, std.mem.sliceTo(context.slice[offset..], 0)));
-        }
-        pub fn eql(_: Context, lhs_offset: usize, rhs_offset: usize) bool {
-            return lhs_offset == rhs_offset;
-        }
-    };
-
-    const Adapter = struct {
-        slice: []const u8,
-        pub fn hash(_: Adapter, key: []const u8) u32 {
-            return @truncate(std.hash.Wyhash.hash(0, key));
-        }
-        pub fn eql(adapter: Adapter, key: []const u8, rhs_offset: usize, _: usize) bool {
-            return std.mem.startsWith(u8, adapter.slice[rhs_offset..], key) and
-                adapter.slice[rhs_offset + key.len] == 0;
-        }
-    };
-};
-
 pub const Rnglists = struct {
-    fn tableOffset(dwarf: *Dwarf) usize {
+    header_ni: link.MappedFile.Node.Index.Optional,
+    header_first_reloc: Reloc.Index,
+    header_size: usize,
+    compile_unit_ni: link.MappedFile.Node.Index.Optional,
+    compile_unit_first_target_reloc: Reloc.Index,
+    compile_unit_end: usize,
+
+    fn arrayOffset(dwarf: *const Dwarf) usize {
         return dwarf.unitLengthSize() + 2 + 1 + 1 + 4;
     }
 
-    pub fn size(dwarf: *Dwarf, ui: Unit.Index) usize {
-        return ui.get(dwarf).debug_rnglists_end + 1;
+    pub fn compileUnitSize(r: *const Rnglists) usize {
+        return r.compile_unit_end + 1;
+    }
+
+    pub fn moduleSize(dwarf: *const Dwarf, mi: Module.Index) usize {
+        return mi.ptr(dwarf).debug_rnglists_end + 1;
     }
 };
 
 pub const StrOffsets = struct {
     ni: link.MappedFile.Node.Index.Optional,
-    pending_index: usize,
-    map: std.array_hash_map.Auto(usize, void),
+    pending_index: u32,
+    map: std.array_hash_map.Auto(u32, void),
 
-    fn get(
-        so: *StrOffsets,
-        dwarf: *Dwarf,
-        s: *Str,
-        mf: *link.MappedFile,
-        str: []const u8,
-    ) link.Error!usize {
+    fn get(so: *StrOffsets, dwarf: *const Dwarf, str: []const u8) link.Error!usize {
         const comp = dwarf.lf.comp;
         try so.map.ensureUnusedCapacity(comp.gpa, 1);
-        const offset = s.get(comp.gpa, mf, str) catch |err| switch (err) {
-            else => |e| return e,
-            error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{
-                mf.io_err.?,
-            }),
-        };
+        const offset = if (dwarf.lf.cast(.elf2)) |elf| offset: {
+            elf.debug_str_msi.ensureAdditionalCapacity(.@"1", str.len, elf) catch |err| switch (err) {
+                else => |e| return e,
+                error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{
+                    elf.mf.io_err.?,
+                }),
+            };
+            break :offset @backingInt(elf.debug_str_msi.getOrPutEntryAssumeCapacity(.@"1", str, elf));
+        } else unreachable;
         const gop = so.map.getOrPutAssumeCapacity(offset);
         return gop.index;
     }
 
-    fn tableOffset(dwarf: *Dwarf) usize {
+    fn tableOffset(dwarf: *const Dwarf) usize {
         return dwarf.unitLengthSize() + 2 + 2;
     }
 
-    pub fn size(so: *StrOffsets, dwarf: *Dwarf) usize {
+    pub fn size(so: *const StrOffsets, dwarf: *const Dwarf) usize {
         return tableOffset(dwarf) + dwarf.secOffsetSize() * so.pending_index;
     }
 
-    pub fn anyPending(so: *StrOffsets) bool {
+    pub fn anyPending(so: *const StrOffsets) bool {
         return so.map.count() - so.pending_index > 0;
     }
 };
 
-pub const SharedSection = enum { debug_abbrev, debug_line_str, debug_str };
+/// A relocation at `offset` in `node` that is updated to contain the offset of `target` relative to
+/// `bits.base`. These never need output relocations even in relocatables.
+const Reloc = struct {
+    node: link.MappedFile.Node.Index,
+    offset: usize,
+    target: link.MappedFile.Node.Index,
+    bits: bitpack struct(u8) {
+        deleted: bool,
+        format: DW.Format,
+        base: Base,
+        addend: Addend,
+        result: enum(u1) { ok, overflowed },
+    },
+    next: Reloc.Index,
+    prev: Reloc.Index,
+
+    const Base = enum(u2) {
+        eh_frame_cie,
+        debug_info_header,
+        debug_loclists_header,
+        debug_rnglists_header,
+    };
+    const Addend = enum(u3) {
+        zero,
+        offset,
+        offset_plus_ref_size,
+        sub_debug_loclists_array_offset,
+        sub_debug_rnglists_array_offset,
+    };
+
+    const Index = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+
+        fn ptr(ri: Reloc.Index, dwarf: *const Dwarf) *Reloc {
+            return &dwarf.relocs.items[@backingInt(ri)];
+        }
+
+        fn delete(ri: Reloc.Index, dwarf: *Dwarf) void {
+            const reloc = ri.ptr(dwarf);
+            assert(!reloc.bits.deleted);
+            switch (reloc.prev) {
+                .none => {
+                    const first_target_reloc = firstTarget(reloc.target, dwarf);
+                    assert(first_target_reloc.* == ri);
+                    first_target_reloc.* = reloc.next;
+                },
+                _ => |prev| prev.ptr(dwarf).next = reloc.next,
+            }
+            switch (reloc.next) {
+                .none => {},
+                _ => |next| next.ptr(dwarf).prev = reloc.prev,
+            }
+            switch (reloc.bits.result) {
+                .ok => {},
+                .overflowed => dwarf.overflowed_reloc_count -= 1,
+            }
+        }
+    };
+
+    fn apply(reloc: *Reloc, dwarf: *Dwarf, mf: *const link.MappedFile) void {
+        assert(!reloc.bits.deleted);
+        if (reloc.target.hasMoved(mf)) {
+            // There's no point applying the relocation now, because it will be re-applied by
+            // `flushMoved` at some point anyway.
+            return;
+        }
+        switch (reloc.bits.result) {
+            .ok => {},
+            .overflowed => dwarf.overflowed_reloc_count -= 1,
+        }
+        if (reloc.applyInner(dwarf, mf)) {
+            @branchHint(.likely);
+            reloc.bits.result = .ok;
+        } else |err| switch (err) {
+            error.RelocationOverflow => {
+                reloc.bits.result = .overflowed;
+                dwarf.overflowed_reloc_count += 1;
+            },
+        }
+    }
+    fn applyInner(
+        reloc: *const Reloc,
+        dwarf: *const Dwarf,
+        mf: *const link.MappedFile,
+    ) error{RelocationOverflow}!void {
+        const base_node = switch (reloc.bits.base) {
+            .eh_frame_cie => dwarf.frame.eh_cie_ni.unwrap().?,
+            .debug_info_header => dwarf.debug_info.header_ni.unwrap().?,
+            .debug_loclists_header => unreachable,
+            .debug_rnglists_header => dwarf.debug_rnglists.header_ni.unwrap().?,
+        };
+        const base_offset, _ = base_node.location(mf).resolve(mf);
+        const base_parent_node = base_node.parent(mf).unwrap().?;
+        var target_offset: u64 = 0;
+        var target_node = reloc.target;
+        while (target_node != base_parent_node) : (target_node = target_node.parent(mf).unwrap().?) {
+            const target_node_offset, _ = target_node.location(mf).resolve(mf);
+            target_offset += target_node_offset;
+        }
+        const checked_offset = std.math.sub(u64, target_offset, base_offset) catch |err| switch (err) {
+            error.Overflow => return error.RelocationOverflow,
+        };
+        const offset = switch (reloc.bits.addend) {
+            .zero => checked_offset,
+            .offset => checked_offset + reloc.offset,
+            .offset_plus_ref_size => checked_offset + reloc.offset + dwarf.refSize(),
+            .sub_debug_loclists_array_offset => unreachable,
+            .sub_debug_rnglists_array_offset => checked_offset - Rnglists.arrayOffset(dwarf),
+        };
+        const dest_slice = reloc.node.slice(mf)[reloc.offset..];
+        switch (reloc.bits.format) {
+            .@"32" => std.mem.writeInt(u32, dest_slice[0..4], std.math.cast(u32, offset) orelse
+                return error.RelocationOverflow, dwarf.endian),
+            .@"64" => std.mem.writeInt(u64, dest_slice[0..8], offset, dwarf.endian),
+        }
+    }
+
+    fn firstTarget(target: link.MappedFile.Node.Index, dwarf: *Dwarf) *Reloc.Index {
+        return if (dwarf.lf.cast(.elf2)) |elf| switch (elf.getNode(target)) {
+            else => unreachable,
+            .eh_frame_fde => |fi| &fi.ptr(dwarf).fde.eh_frame.first_target_reloc,
+            .debug_info_module => |mi| &mi.ptr(dwarf).debug_info_first_target_reloc,
+            .debug_info_qualified_type => |qti| &qti.ptr(dwarf).debug_info_first_target_reloc,
+            .debug_info_const => |cpi| &Const.ptr(cpi, dwarf).debug_info_first_target_reloc,
+            .debug_info_global => |gi| &gi.ptr(dwarf).debug_info_first_target_reloc,
+            .debug_info_func => |fi| &fi.ptr(dwarf).debug_info_first_target_reloc,
+            .debug_info_decl => |di| &di.ptr(dwarf).debug_info_first_target_reloc,
+            .debug_rnglists_compile_unit => &dwarf.debug_rnglists.compile_unit_first_target_reloc,
+            .debug_rnglists_module => |mi| &mi.ptr(dwarf).debug_rnglists_first_target_reloc,
+        } else unreachable;
+    }
+};
 
 pub const Loc = union(enum) {
     empty,
@@ -567,8 +750,8 @@ pub const Cfa = union(enum) {
     val_expression: RegExpr,
     escape: []const u8,
 
-    const RegOff = struct { reg: u32, off: i64 };
-    const RegExpr = struct { reg: u32, expr: Loc };
+    pub const RegOff = struct { reg: u32, off: i64 };
+    pub const RegExpr = struct { reg: u32, expr: Loc };
 
     fn write(cfa: Cfa, wip_func: *WipFunc) link.EmitError!void {
         const df_nw = &wip_func.fde_writer;
@@ -703,8 +886,8 @@ pub const Cfa = union(enum) {
 
 pub const WipFunc = struct {
     dwarf: *Dwarf,
-    unit: Unit.Index,
-    func: InternPool.Index,
+    module: Module.Index,
+    func: Func.Index,
     func_si: link.File.SymbolId,
     cfi: struct {
         loc: u32,
@@ -743,8 +926,8 @@ pub const WipFunc = struct {
             debug.* = undefined;
         }
 
-        pub fn genDebugFrame(debug: *Debug, loc: u32, cfa: Cfa) link.Error!void {
-            return debug.wip_func.genDebugFrame(loc, cfa);
+        pub fn genCfa(debug: *Debug, loc: u32, cfa: Cfa) link.Error!void {
+            try debug.wip_func.genCfa(loc, cfa);
         }
 
         pub fn startDebugInfo(debug: *Debug) link.Error!void {
@@ -758,38 +941,39 @@ pub const WipFunc = struct {
             const pt = debug.pt;
             const zcu = pt.zcu;
             const ip = &zcu.intern_pool;
-            const func = zcu.funcInfo(debug.wip_func.func);
-            const nav = ip.getNav(func.owner_nav);
-            const func_type = ip.indexToKey(func.ty).func_type;
-            const inst_info = nav.srcInst(ip).resolveFull(ip).?;
-            const zf = zcu.fileByIndex(inst_info.file);
+            const nav = ip.getNav(debug.wip_func.func.nav(dwarf));
+            const resolved = &nav.resolved.?;
+            const func_type = ip.indexToKey(resolved.type).func_type;
+            const generic_owner = zcu.funcInfo(resolved.value).generic_owner;
+            const src_inst = nav.srcInst(ip);
+            const resolved_src_inst = src_inst.resolveFull(ip).?;
+            const zf = zcu.fileByIndex(resolved_src_inst.file);
             const target = &zf.mod.?.resolved_target.result;
-            const decl = zf.zir.?.getDeclaration(inst_info.inst);
-            const di_nw = &debug.info_writer;
-            const di_w = &di_nw.interface;
-            const parent_ty: Type = .fromInterned(ip.namespacePtr(switch (func.generic_owner) {
-                else => |generic_owner| ip.getNav(zcu.funcInfo(generic_owner).owner_nav),
+            const decl = zf.zir.?.getDeclaration(resolved_src_inst.inst);
+            const parent_ty: Type = .fromInterned(ip.namespacePtr(switch (generic_owner) {
+                else => ip.getNav(zcu.funcInfo(generic_owner).owner_nav),
                 .none => nav,
             }.analysis.?.namespace).owner_type);
-            if (func.generic_owner != .none or parent_ty.getCaptures(zcu).len > 0) {
+            const di_nw = &debug.info_writer;
+            dwarf.resetNodeRelocs(di_nw.node);
+            const di_w = &di_nw.interface;
+            if (generic_owner != .none or parent_ty.getCaptures(zcu).len > 0) {
                 debug.empty_abbrev_code = .decl_instance_empty_func;
                 try dwarf.abbrevCode(di_nw, .decl_instance_func);
-                try dwarf.refType(pt, di_nw, parent_ty);
-                try dwarf.secOffset(di_nw, try dwarf.getConstDecl(pt, debug.wip_func.func), 0);
+                try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                try dwarf.ref(di_nw, try dwarf.getConstDecl(pt, resolved.value), .zero);
             } else {
                 debug.empty_abbrev_code = .decl_empty_func;
                 try dwarf.abbrevCode(di_nw, .decl_func);
-                try dwarf.refType(pt, di_nw, parent_ty);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
-                try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                try dwarf.declCommon(di_nw, src_inst, &decl);
                 try dwarf.strx(di_nw, nav.name.toSlice(ip));
             }
             try dwarf.strx(di_nw, switch (decl.linkage) {
                 .normal => nav.fqn,
                 .@"extern", .@"export" => nav.name,
             }.toSlice(ip));
-            try dwarf.refType(pt, di_nw, .fromInterned(func_type.return_type));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(func_type.return_type));
             try dwarf.addrxSym(di_w, debug.wip_func.func_si);
             debug.info_func_length_offset = di_w.end;
             try di_w.writeInt(u32, undefined, dwarf.endian);
@@ -812,17 +996,19 @@ pub const WipFunc = struct {
             const dwarf = debug.wip_func.dwarf;
             const zcu = debug.pt.zcu;
             const ip = &zcu.intern_pool;
-            const func = zcu.funcInfo(debug.wip_func.func);
-            const inst_info = ip.getNav(func.owner_nav).srcInst(ip).resolveFull(ip).?;
-            const zf = zcu.fileByIndex(inst_info.file);
-            const decl = zf.zir.?.getDeclaration(inst_info.inst);
+            const nav = ip.getNav(debug.wip_func.func.nav(dwarf));
+            const func = zcu.funcInfo(nav.resolved.?.value);
+            const resolved_src_inst = nav.srcInst(ip).resolveFull(ip).?;
+            const zf = zcu.fileByIndex(resolved_src_inst.file);
+            const decl = zf.zir.?.getDeclaration(resolved_src_inst.inst);
             const dl_nw = &debug.line_writer;
+            dwarf.resetNodeRelocs(dl_nw.node);
             const dl_w = &dl_nw.interface;
             try dl_w.writeByte(DW.LNS.extended_op);
             if (zcu.comp.config.incremental) {
-                try dl_w.writeUleb128(1 + dwarf.secOffsetSize());
+                try dl_w.writeUleb128(1 + dwarf.refSize());
                 try dl_w.writeByte(DW.LNE.ZIG_set_decl);
-                try dwarf.secOffset(dl_nw, debug.info_writer.ni, 0);
+                try dwarf.ref(dl_nw, debug.info_writer.node, .zero);
 
                 try dl_w.writeByte(DW.LNS.set_column);
                 try dl_w.writeUleb128(func.lbrace_column + 1);
@@ -833,8 +1019,7 @@ pub const WipFunc = struct {
                 try dl_w.writeByte(DW.LNE.set_address);
                 try dwarf.addrSym(dl_nw, debug.wip_func.func_si, 0);
 
-                const ui = dwarf.getUnit(zf.mod.?);
-                _, const fi = try ui.get(dwarf).getFile(zcu.gpa, ui, inst_info.file);
+                const fi = dwarf.getFileIfExists(resolved_src_inst.file).?;
                 try dl_w.writeByte(DW.LNS.set_file);
                 try dl_w.writeUleb128(@backingInt(fi));
 
@@ -845,18 +1030,14 @@ pub const WipFunc = struct {
             }
         }
 
-        pub fn finish(debug: *Debug, func_length: u64) link.Error!void {
+        pub fn finishDebugInfo(debug: *Debug, func_length: u64) link.Error!void {
             const di_nw = &debug.info_writer;
-            debug.finishDebugInfo(func_length) catch |err| switch (err) {
-                else => |e| return e,
-                error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(di_nw),
-            };
-            debug.finishDebugLine() catch |err| switch (err) {
+            debug.finishDebugInfoInner(func_length) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(di_nw),
             };
         }
-        fn finishDebugInfo(debug: *Debug, func_length: u64) link.EmitError!void {
+        fn finishDebugInfoInner(debug: *Debug, func_length: u64) link.EmitError!void {
             const dwarf = debug.wip_func.dwarf;
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
@@ -866,16 +1047,13 @@ pub const WipFunc = struct {
                 @intCast(func_length),
                 dwarf.endian,
             );
-            if (debug.is_empty) std.leb.writeUnsignedFixed(
+            if (debug.is_empty) std.leb.writeFixed(
                 AbbrevCode.decl_size,
                 di_w.buffered()[0..AbbrevCode.decl_size],
+                .unsigned,
                 @intCast(try dwarf.refAbbrevCode(di_nw.mf, debug.empty_abbrev_code)),
             ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
-            try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
-        }
-        fn finishDebugLine(debug: *Debug) link.EmitError!void {
-            const dl_w = &debug.line_writer.interface;
-            try genDebugLinePadding(dl_w, dl_w.unusedCapacityLen());
+            debug.wip_func.func.ptr(dwarf).debug_info_size = di_w.end;
         }
 
         pub const LocalVarTag = enum { arg, local_var };
@@ -886,8 +1064,8 @@ pub const WipFunc = struct {
             ty: Type,
             loc: Loc,
         ) link.Error!void {
-            return debug.genLocalVarDebugInfoInner(tag, opt_name, ty, loc) catch |err| switch (err) {
-                else => |e| e,
+            debug.genLocalVarDebugInfoInner(tag, opt_name, ty, loc) catch |err| switch (err) {
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -905,7 +1083,7 @@ pub const WipFunc = struct {
                 .local_var => if (opt_name) |_| .local_var else unreachable,
             });
             if (opt_name) |name| try dwarf.strx(di_nw, name);
-            try dwarf.refType(debug.pt, di_nw, ty);
+            try dwarf.refType(debug.pt, di_nw, .{}, ty);
             try dwarf.exprLoc(di_nw, loc);
             debug.is_empty = false;
         }
@@ -917,8 +1095,8 @@ pub const WipFunc = struct {
             opt_name: ?[]const u8,
             val: Value,
         ) link.Error!void {
-            return debug.genLocalConstDebugInfoInner(tag, opt_name, val) catch |err| switch (err) {
-                else => |e| e,
+            debug.genLocalConstDebugInfoInner(tag, opt_name, val) catch |err| switch (err) {
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -957,15 +1135,15 @@ pub const WipFunc = struct {
                 } else unreachable,
             });
             if (opt_name) |name| try dwarf.strx(di_nw, name);
-            try dwarf.refType(pt, di_nw, ty);
+            try dwarf.refType(pt, di_nw, .{}, ty);
             if (ty_class.hasRuntimeBits()) try dwarf.blockConst(pt, di_nw, val);
             if (ty_class.comptimeOnly()) try dwarf.refConst(pt, di_nw, val);
             debug.is_empty = false;
         }
 
         pub fn genVarArgsDebugInfo(debug: *Debug) link.Error!void {
-            return debug.genVarArgsDebugInfoInner() catch |err| switch (err) {
-                else => |e| e,
+            debug.genVarArgsDebugInfoInner() catch |err| switch (err) {
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -980,7 +1158,7 @@ pub const WipFunc = struct {
             delta_pc: u64,
             end: bool,
         ) link.Error!void {
-            return debug.advanceLineAndPcInner(delta_line, delta_pc, end) catch |err| switch (err) {
+            debug.advanceLineAndPcInner(delta_line, delta_pc, end) catch |err| switch (err) {
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.line_writer),
             };
         }
@@ -1035,7 +1213,7 @@ pub const WipFunc = struct {
         }
 
         pub fn setColumn(debug: *Debug, column: u32) link.Error!void {
-            return debug.setColumnInner(column) catch |err| switch (err) {
+            debug.setColumnInner(column) catch |err| switch (err) {
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.line_writer),
             };
         }
@@ -1046,7 +1224,7 @@ pub const WipFunc = struct {
         }
 
         pub fn negateStmt(debug: *Debug) link.Error!void {
-            return debug.negateStmtInner() catch |err| switch (err) {
+            debug.negateStmtInner() catch |err| switch (err) {
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.line_writer),
             };
         }
@@ -1055,7 +1233,7 @@ pub const WipFunc = struct {
         }
 
         pub fn setPrologueEnd(debug: *Debug) link.Error!void {
-            return debug.setPrologueEndInner() catch |err| switch (err) {
+            debug.setPrologueEndInner() catch |err| switch (err) {
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.line_writer),
             };
         }
@@ -1064,7 +1242,7 @@ pub const WipFunc = struct {
         }
 
         pub fn setEpilogueBegin(debug: *Debug) link.Error!void {
-            return debug.setEpilogueBeginInner() catch |err| switch (err) {
+            debug.setEpilogueBeginInner() catch |err| switch (err) {
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.line_writer),
             };
         }
@@ -1073,8 +1251,8 @@ pub const WipFunc = struct {
         }
 
         pub fn enterBlock(debug: *Debug, code_offset: usize) link.Error!void {
-            return debug.enterBlockInner(code_offset) catch |err| switch (err) {
-                else => |e| e,
+            debug.enterBlockInner(code_offset) catch |err| switch (err) {
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -1094,8 +1272,8 @@ pub const WipFunc = struct {
         }
 
         pub fn leaveBlock(debug: *Debug, code_offset: usize) link.Error!void {
-            return debug.leaveBlockInner(code_offset) catch |err| switch (err) {
-                else => |e| e,
+            debug.leaveBlockInner(code_offset) catch |err| switch (err) {
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -1105,10 +1283,11 @@ pub const WipFunc = struct {
 
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
-            const block_size = comptime uleb128Size(@backingInt(AbbrevCode.block));
-            if (debug.is_empty) std.leb.writeUnsignedFixed(
+            const block_size = comptime std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.block));
+            if (debug.is_empty) std.leb.writeFixed(
                 block_size,
                 di_w.buffered()[block.abbrev_code_offset..][0..block_size],
+                .unsigned,
                 @intCast(try dwarf.refAbbrevCode(di_nw.mf, .empty_block)),
             ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             std.mem.writeInt(
@@ -1126,14 +1305,14 @@ pub const WipFunc = struct {
             code_offset: usize,
             line: u32,
             column: u32,
-        ) link.Error!void {
+        ) link.Error!bool {
             return debug.enterInlineFuncInner(
                 func,
                 code_offset,
                 line,
                 column,
             ) catch |err| switch (err) {
-                else => |e| e,
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -1143,7 +1322,7 @@ pub const WipFunc = struct {
             code_offset: usize,
             line: u32,
             column: u32,
-        ) link.EmitError!void {
+        ) link.EmitError!bool {
             const dwarf = debug.wip_func.dwarf;
             const pt = debug.pt;
             const zcu = pt.zcu;
@@ -1157,23 +1336,23 @@ pub const WipFunc = struct {
             try di_w.writeUleb128((if (zcu.comp.config.incremental)
                 0
             else
-                zcu.navSrcLine(zcu.funcInfo(debug.wip_func.func).owner_nav) + 1) + line);
+                zcu.navSrcLine(debug.wip_func.func.nav(dwarf)) + 1) + line);
             try di_w.writeUleb128(column + 1);
             block.low_pc = code_offset;
             try dwarf.addrSym(di_nw, debug.wip_func.func_si, code_offset);
             block.high_pc_offset = di_w.end;
             try di_w.writeInt(u32, 0, dwarf.endian);
-            try debug.setInlineFunc(func);
             debug.is_empty = true;
+            return debug.setInlineFunc(func);
         }
 
         pub fn leaveInlineFunc(
             debug: *Debug,
             func: InternPool.Index,
             code_offset: usize,
-        ) link.Error!void {
+        ) link.Error!bool {
             return debug.leaveInlineFuncInner(func, code_offset) catch |err| switch (err) {
-                else => |e| e,
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
             };
         }
@@ -1181,16 +1360,18 @@ pub const WipFunc = struct {
             debug: *Debug,
             func: InternPool.Index,
             code_offset: usize,
-        ) link.EmitError!void {
+        ) link.EmitError!bool {
             const dwarf = debug.wip_func.dwarf;
             const block = debug.blocks.pop().?;
 
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
-            const inlined_func_size = comptime uleb128Size(@backingInt(AbbrevCode.inlined_func));
-            if (debug.is_empty) std.leb.writeUnsignedFixed(
+            const inlined_func_size =
+                comptime std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.inlined_func));
+            if (debug.is_empty) std.leb.writeFixed(
                 inlined_func_size,
                 di_w.buffered()[block.abbrev_code_offset..][0..inlined_func_size],
+                .unsigned,
                 @intCast(try dwarf.refAbbrevCode(di_nw.mf, .empty_inlined_func)),
             ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             std.mem.writeInt(
@@ -1199,56 +1380,53 @@ pub const WipFunc = struct {
                 @intCast(code_offset - block.low_pc),
                 dwarf.endian,
             );
-            try debug.setInlineFunc(func);
             debug.is_empty = false;
+            return debug.setInlineFunc(func);
         }
 
-        pub fn setInlineFunc(debug: *Debug, func: InternPool.Index) link.Error!void {
+        fn setInlineFunc(debug: *Debug, func: InternPool.Index) link.Error!bool {
             return debug.setInlineFuncInner(func) catch |err| switch (err) {
-                else => |e| e,
+                else => |e| return e,
                 error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.line_writer),
             };
         }
-        fn setInlineFuncInner(debug: *Debug, func: InternPool.Index) link.EmitError!void {
+        fn setInlineFuncInner(debug: *Debug, func: InternPool.Index) link.EmitError!bool {
             const zcu = debug.pt.zcu;
             const ip = &zcu.intern_pool;
             const dwarf = debug.wip_func.dwarf;
-            if (debug.wip_func.func == func) return;
+            const old_owner_nav = debug.wip_func.func.nav(dwarf);
+            const new_owner_nav = zcu.funcInfo(func).owner_nav;
+            if (old_owner_nav == new_owner_nav) return false;
+            debug.wip_func.func = try dwarf.getFunc(new_owner_nav);
 
             const dl_nw = &debug.line_writer;
             const dl_w = &dl_nw.interface;
-            const new_owner_nav = zcu.funcInfo(func).owner_nav;
             if (zcu.comp.config.incremental) {
-                const new_func = try dwarf.getFunc(new_owner_nav);
                 try dl_w.writeByte(DW.LNS.extended_op);
-                try dl_w.writeUleb128(1 + dwarf.secOffsetSize());
-                try dl_w.writeByte(DW.LNE.ZIG_set_decl);
-                try dwarf.secOffset(dl_nw, new_func.get(dwarf).debug_info_ni.unwrap().?, 0);
-                return;
+                try dl_w.writeUleb128(1 + dwarf.refSize());
+                try dl_w.writeByte(DW.LNE.ZIG_set_source_decl);
+                try dwarf.ref(dl_nw, debug.wip_func.func.ptr(dwarf).debug_info_ni.unwrap().?, .zero);
+                return true;
             }
 
-            const old_owner_nav = zcu.funcInfo(debug.wip_func.func).owner_nav;
-            const old_inst_info = ip.getNav(old_owner_nav).srcInst(ip).resolveFull(ip).?;
-            const old_zf = zcu.fileByIndex(old_inst_info.file);
-            const new_inst_info = ip.getNav(new_owner_nav).srcInst(ip).resolveFull(ip).?;
-            const new_zf = zcu.fileByIndex(new_inst_info.file);
-            if (old_inst_info.file != new_inst_info.file) {
-                const new_ui = dwarf.getUnit(new_zf.mod.?);
-                _, const new_fi =
-                    try debug.wip_func.unit.get(dwarf).getFile(zcu.gpa, new_ui, new_inst_info.file);
+            const old_resolved_src_inst = ip.getNav(old_owner_nav).srcInst(ip).resolveFull(ip).?;
+            const new_resolved_src_inst = ip.getNav(new_owner_nav).srcInst(ip).resolveFull(ip).?;
+            if (old_resolved_src_inst.file != new_resolved_src_inst.file) {
+                const new_fi = dwarf.getFileIfExists(new_resolved_src_inst.file).?;
 
                 try dl_w.writeByte(DW.LNS.set_file);
                 try dl_w.writeUleb128(@backingInt(new_fi));
             }
 
-            const old_src_line: i33 = old_zf.zir.?.getDeclaration(old_inst_info.inst).src_line;
-            const new_src_line: i33 = new_zf.zir.?.getDeclaration(new_inst_info.inst).src_line;
+            const old_src_line: i33 = zcu.fileByIndex(old_resolved_src_inst.file).zir.?
+                .getDeclaration(old_resolved_src_inst.inst).src_line;
+            const new_src_line: i33 = zcu.fileByIndex(new_resolved_src_inst.file).zir.?
+                .getDeclaration(new_resolved_src_inst.inst).src_line;
             if (new_src_line != old_src_line) {
                 try dl_w.writeByte(DW.LNS.advance_line);
                 try dl_w.writeSleb128(new_src_line - old_src_line);
             }
-
-            debug.wip_func.func = func;
+            return false;
         }
     };
 
@@ -1257,27 +1435,40 @@ pub const WipFunc = struct {
         wip_func.* = undefined;
     }
 
-    pub fn genDebugFrameHeader(wip_func: *WipFunc) link.Error!void {
-        wip_func.genDebugFrameHeaderInner() catch |err| switch (err) {
+    pub fn startFde(wip_func: *WipFunc) link.Error!void {
+        wip_func.startFdeInner() catch |err| switch (err) {
             else => |e| return e,
             error.WriteFailed => return wip_func.dwarf.reportWriteError(&wip_func.fde_writer),
         };
     }
-    fn genDebugFrameHeaderInner(wip_func: *WipFunc) link.EmitError!void {
+    fn startFdeInner(wip_func: *WipFunc) link.EmitError!void {
         const dwarf = wip_func.dwarf;
         const df_nw = &wip_func.fde_writer;
         const df_w = &df_nw.interface;
         try dwarf.genUnitLength(df_w);
         switch (wip_func.frame_format) {
             .eh_frame => {
-                try df_w.writeInt(u32, undefined, dwarf.endian);
+                try dwarf.relocs.ensureUnusedCapacity(dwarf.lf.comp.gpa, 1);
+                {
+                    const offset = df_w.end;
+                    @memset(try df_w.writableArray(4), undefined);
+                    dwarf.addRelocAssumeCapacity(
+                        df_nw.mf,
+                        .@"32",
+                        df_nw.node,
+                        offset,
+                        .eh_frame_cie,
+                        df_nw.node,
+                        .offset,
+                    );
+                }
                 {
                     const offset = df_w.end;
                     try df_w.writeInt(u32, 0, dwarf.endian);
                     if (dwarf.lf.cast(.elf2)) |elf| try elf.addReloc(
-                        @bitCast(df_nw.ni),
+                        df_nw.node,
                         offset,
-                        wip_func.func_si,
+                        .{ .symbol = .fromTypeErased(wip_func.func_si) },
                         0,
                         .rel32(elf),
                     ) else unreachable;
@@ -1287,7 +1478,7 @@ pub const WipFunc = struct {
                 try df_w.writeUleb128(0);
             },
             .debug_frame => {
-                try dwarf.secOffset(df_nw, wip_func.unit.get(dwarf).cie_ni.unwrap().?, 0);
+                try dwarf.secOffset(df_nw, dwarf.frame.debug_cie_ni.unwrap().?, 0);
                 try dwarf.addrSym(df_nw, wip_func.func_si, 0);
                 wip_func.frame_func_length = .{ .offset = df_w.end, .size = dwarf.address_size };
                 try dwarf.addrPlaceholder(df_w);
@@ -1295,42 +1486,35 @@ pub const WipFunc = struct {
         }
     }
 
-    pub fn genDebugFrame(wip_func: *WipFunc, loc: u32, cfa: Cfa) link.Error!void {
-        return wip_func.genDebugFrameInner(loc, cfa) catch |err| switch (err) {
+    pub fn genCfa(wip_func: *WipFunc, loc: u32, cfa: Cfa) link.Error!void {
+        return wip_func.genCfaInner(loc, cfa) catch |err| switch (err) {
             else => |e| return e,
             error.WriteFailed => return wip_func.dwarf.reportWriteError(&wip_func.fde_writer),
         };
     }
-    fn genDebugFrameInner(wip_func: *WipFunc, loc: u32, cfa: Cfa) link.EmitError!void {
+    fn genCfaInner(wip_func: *WipFunc, loc: u32, cfa: Cfa) link.EmitError!void {
         const loc_cfa: Cfa = .{ .advance_loc = loc };
         try loc_cfa.write(wip_func);
         try cfa.write(wip_func);
     }
 
-    pub fn finishDebugFrameFde(wip_func: *WipFunc, func_length: u64) void {
+    pub fn finishFde(wip_func: *WipFunc, func_length: u64) void {
         const dwarf = wip_func.dwarf;
         const df_w = &wip_func.fde_writer.interface;
+        const func_length_buf = df_w.buffered()[wip_func.frame_func_length.offset..];
         switch (wip_func.frame_func_length.size) {
             _ => unreachable,
-            .@"32" => std.mem.writeInt(
-                u32,
-                df_w.buffered()[wip_func.frame_func_length.offset..][0..4],
-                @intCast(func_length),
-                dwarf.endian,
-            ),
-            .@"64" => std.mem.writeInt(
-                u64,
-                df_w.buffered()[wip_func.frame_func_length.offset..][0..8],
-                func_length,
-                dwarf.endian,
-            ),
+            .@"32" => std.mem.writeInt(u32, func_length_buf[0..4], @intCast(func_length), dwarf.endian),
+            .@"64" => std.mem.writeInt(u64, func_length_buf[0..8], func_length, dwarf.endian),
         }
-        @memset(df_w.unusedCapacitySlice(), DW.CFA.nop);
+        const size = std.mem.alignForward(usize, df_w.end, @backingInt(dwarf.address_size));
+        genFramePadding(df_w.buffer[df_w.end..size]);
+        wip_func.func.ptr(dwarf).fde_size = size;
     }
 };
 
 pub fn init(lf: *link.File, format: DW.Format) Dwarf {
-    const target = &lf.comp.root_mod.resolved_target.result;
+    const target = lf.comp.getTarget();
     return .{
         .lf = lf,
         .format = format,
@@ -1342,7 +1526,14 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .endian = target.cpu.arch.endian(),
         .const_pool = .empty,
 
-        .units = &.{},
+        .relocs = .empty,
+        .overflowed_reloc_count = 0,
+
+        .modules = &.{},
+        .dirs = .empty,
+        .files = .empty,
+        .qualified_types = .empty,
+        .pending_qualified_type = 0,
         .consts = .empty,
         .globals = .empty,
         .funcs = .empty,
@@ -1378,8 +1569,15 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .return_address_register = undefined,
                 .initial_instructions = &.{},
             },
+            .eh_cie_ni = .none,
+            .eh_cie_size = 0,
+            .debug_cie_ni = .none,
+            .debug_cie_size = 0,
         },
-        .debug_info = .{},
+        .debug_info = .{
+            .header_ni = .none,
+            .header_size = 0,
+        },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
                 .x86_64, .aarch64 => .{
@@ -1399,17 +1597,16 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                     .opcode_base = DW.LNS.set_isa + 1,
                 },
             },
+            .header_ni = .none,
+            .header_size = 0,
         },
-        .debug_line_str = .{
-            .ni = .none,
-            .end = 0,
-            .map = .empty,
-        },
-        .debug_rnglists = .{},
-        .debug_str = .{
-            .ni = .none,
-            .end = 0,
-            .map = .empty,
+        .debug_rnglists = .{
+            .header_ni = .none,
+            .header_first_reloc = .none,
+            .header_size = 0,
+            .compile_unit_ni = .none,
+            .compile_unit_first_target_reloc = .none,
+            .compile_unit_end = 0,
         },
         .debug_str_offsets = .{
             .ni = .none,
@@ -1421,65 +1618,123 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
 
 pub fn deinit(dwarf: *Dwarf) void {
     const gpa = dwarf.lf.comp.gpa;
+
+    dwarf.relocs.deinit(gpa);
     dwarf.const_pool.deinit(gpa);
-    for (dwarf.units) |*unit| unit.deinit(gpa);
-    gpa.free(dwarf.units);
+
+    gpa.free(dwarf.modules);
+    dwarf.dirs.deinit(gpa);
+    dwarf.files.deinit(gpa);
+    dwarf.qualified_types.deinit(gpa);
     dwarf.consts.deinit(gpa);
     dwarf.globals.deinit(gpa);
     dwarf.funcs.deinit(gpa);
     dwarf.decls.deinit(gpa);
     dwarf.debug_addr.map.deinit(gpa);
-    dwarf.debug_line_str.map.deinit(gpa);
-    dwarf.debug_str.map.deinit(gpa);
     dwarf.debug_str_offsets.map.deinit(gpa);
+
     dwarf.* = undefined;
 }
 
-pub fn initUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.mem.Allocator.Error!void {
-    assert(dwarf.units.len == 0);
-    dwarf.units = try gpa.alloc(Unit, units_len);
-    @memset(dwarf.units, .{
+pub fn initDebugInfo(dwarf: *Dwarf, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+    const comp = dwarf.lf.comp;
+    try dwarf.dirs.ensureUnusedCapacity(comp.gpa, 1);
+    const comp_dir: Compilation.Path = try .fromRoot(arena, &comp.dirs, .build_root, "");
+    const di, _ = dwarf.getDirAssumeCapacity(comp_dir);
+    assert(.comp == di);
+}
+
+pub fn initModules(
+    dwarf: *Dwarf,
+    gpa: std.mem.Allocator,
+    modules_len: usize,
+) std.mem.Allocator.Error!void {
+    assert(dwarf.modules.len == 0);
+    dwarf.modules = try gpa.alloc(Module, modules_len);
+    @memset(dwarf.modules, .{
         .alive = false,
-        .dirs = .empty,
-        .files = .empty,
-        .frame_ni = .none,
-        .cie_ni = .none,
+        .dir = undefined,
         .debug_info_ni = .none,
-        .debug_info_header_ni = .none,
-        .debug_info_footer_ni = .none,
+        .debug_info_first_target_reloc = .none,
+        .debug_info_header_first_reloc = .none,
+        .debug_info_header_size = 0,
         .debug_line_ni = .none,
-        .debug_line_header_ni = .none,
-        .debug_line_header_changed = false,
         .debug_rnglists_ni = .none,
-        .debug_rnglists_offsets_table_offset = undefined,
-        .debug_rnglists_end = undefined,
+        .debug_rnglists_first_target_reloc = .none,
+        .debug_rnglists_end = 0,
     });
 }
-pub fn updateUnits(dwarf: *Dwarf, zcu: *Zcu) std.mem.Allocator.Error!bool {
-    var units_changed = false;
-    for (zcu.module_roots.values(), dwarf.units, 0..) |root, *unit, ui| {
+pub const UpdateModulesResult = bitpack struct {
+    modules_changed: bool,
+    files_changed: bool,
+
+    pub const nothing_changed: UpdateModulesResult = .{
+        .modules_changed = false,
+        .files_changed = false,
+    };
+};
+pub fn updateModules(dwarf: *Dwarf, zcu: *const Zcu) std.mem.Allocator.Error!UpdateModulesResult {
+    const gpa = dwarf.lf.comp.gpa;
+    try dwarf.dirs.ensureTotalCapacity(gpa, 1 + zcu.module_roots.count());
+    try dwarf.files.ensureTotalCapacity(gpa, zcu.import_table.count());
+
+    var result: UpdateModulesResult = .nothing_changed;
+    for (
+        zcu.module_roots.keys(),
+        zcu.module_roots.values(),
+        dwarf.modules,
+    ) |zig_module, root, *module| {
         const root_zfi = root.unwrap() orelse continue; // non-zig
         const alive = zcu.alive_files.contains(root_zfi);
-        if (unit.alive == alive) continue; // unchanged
-        unit.alive = alive;
-        units_changed = true;
+        if (module.alive == alive) continue; // unchanged
+        result.modules_changed = true;
+        module.alive = alive;
         if (!alive) continue; // unreferenced
         assert(zcu.fileByIndex(root_zfi).mod != null);
-        const root_di, const root_fi = try unit.getFile(
-            zcu.gpa,
-            @fromBackingInt(@intCast(ui)),
-            root_zfi,
-        );
-        assert(root_di == .root and root_fi == .root);
+        module.dir, const dir_changed = dwarf.getDirAssumeCapacity(zig_module.root);
+        result.files_changed |= dir_changed;
     }
-    return units_changed;
+
+    {
+        const fi, const file_changed =
+            dwarf.getFileAssumeCapacity(zcu, dwarf.getModule(zcu.main_mod).zigRootFile(dwarf));
+        assert(.main_root == fi);
+        result.files_changed |= file_changed;
+    }
+    for (zcu.alive_files.keys()) |zfi| {
+        _, const file_changed = dwarf.getFileAssumeCapacity(zcu, zfi);
+        result.files_changed |= file_changed;
+    }
+    return result;
 }
 
-pub fn getUnit(dwarf: *Dwarf, mod: *Module) Unit.Index {
-    return @fromBackingInt(@intCast(dwarf.lf.comp.zcu.?.module_roots.getIndex(mod).?));
+pub fn getModule(dwarf: *const Dwarf, zig_module: *ZigModule) Module.Index {
+    return @fromBackingInt(@intCast(dwarf.lf.comp.zcu.?.module_roots.getIndex(zig_module).?));
 }
 
-pub fn getConst(dwarf: *Dwarf, pt: Zcu.PerThread, val: Value) link.Error!link.ConstPool.Index {
+fn getDirAssumeCapacity(dwarf: *Dwarf, path: Compilation.Path) struct { Dir.Index, bool } {
+    const dir_gop = dwarf.dirs.getOrPutAssumeCapacity(path);
+    if (!dir_gop.found_existing) dir_gop.value_ptr.* = .{};
+    return .{ @fromBackingInt(@intCast(dir_gop.index)), !dir_gop.found_existing };
+}
+
+fn getFileAssumeCapacity(
+    dwarf: *Dwarf,
+    zcu: *const Zcu,
+    zfi: Zcu.File.Index,
+) struct { File.Index, bool } {
+    const module = dwarf.getModule(zcu.fileByIndex(zfi).mod.?).ptr(dwarf);
+    assert(module.alive);
+    const file_gop = dwarf.files.getOrPutAssumeCapacity(zfi);
+    const file_changed = !file_gop.found_existing or file_gop.value_ptr.dir != module.dir;
+    file_gop.value_ptr.* = .{ .dir = module.dir };
+    return .{ @fromBackingInt(@intCast(file_gop.index)), file_changed };
+}
+fn getFileIfExists(dwarf: *Dwarf, zfi: Zcu.File.Index) ?File.Index {
+    return @fromBackingInt(@intCast(dwarf.files.getIndex(zfi) orelse return null));
+}
+
+fn getConst(dwarf: *Dwarf, pt: Zcu.PerThread, val: Value) link.Error!link.ConstPool.Index {
     assert(val.typeOf(pt.zcu).comptimeOnly(pt.zcu));
     return dwarf.const_pool.get(pt, dwarf.constPoolUser(), val.toIntern());
 }
@@ -1489,6 +1744,9 @@ pub fn getGlobal(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Global.Ind
     const global_gop = try dwarf.globals.getOrPut(comp.gpa, nav);
     if (!global_gop.found_existing) global_gop.value_ptr.* = .{
         .debug_info_ni = .none,
+        .debug_info_first_target_reloc = .none,
+        .debug_info_first_reloc = .none,
+        .debug_info_size = 0,
     };
     const gi: Global.Index = @fromBackingInt(@intCast(global_gop.index));
     if (global_gop.value_ptr.debug_info_ni != .none) return gi;
@@ -1496,14 +1754,13 @@ pub fn getGlobal(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Global.Ind
     assert(!mod.strip);
     if (dwarf.lf.cast(.elf2)) |elf| {
         try elf.nodes.ensureUnusedCapacity(comp.gpa, 1);
-        try elf.dwarf_globals.append(comp.gpa, .{
+        try elf.debug_globals.append(comp.gpa, .{
             .debug_info_first_target_reloc = .none,
-            .debug_info_first_node_reloc = .none,
-            .debug_info_first_symbol_reloc = .none,
+            .debug_info_first_reloc = .none,
         });
-        const unit = dwarf.getUnit(mod).get(dwarf);
+        const module = dwarf.getModule(mod).ptr(dwarf);
         global_gop.value_ptr.debug_info_ni = .wrap(elf.addNodeAssumeCapacity(
-            unit.debug_info_ni.unwrap().?.addFloatingChild(comp.gpa, &elf.mf, .{
+            module.debug_info_ni.unwrap().?.addFloatingChild(comp.gpa, &elf.mf, .{
                 .enable_next_moved = true,
             }) catch |err| switch (err) {
                 else => |e| return e,
@@ -1511,12 +1768,12 @@ pub fn getGlobal(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Global.Ind
                     elf.mf.io_err.?,
                 }),
             },
-            .{ .global_debug_info = gi },
+            .{ .debug_info_global = gi },
         ));
     } else unreachable;
     return gi;
 }
-pub fn getGlobalIfExists(dwarf: *Dwarf, nav: InternPool.Nav.Index) ?Global.Index {
+fn getGlobalIfExists(dwarf: *const Dwarf, nav: InternPool.Nav.Index) ?Global.Index {
     return @fromBackingInt(@intCast(dwarf.globals.getIndex(nav) orelse return null));
 }
 
@@ -1527,27 +1784,46 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
     if (!func_gop.found_existing) func_gop.value_ptr.* = .{
         .state = .unresolved,
         .fde_ni = .none,
+        .fde = undefined,
+        .fde_size = 0,
         .debug_info_ni = .none,
+        .debug_info_first_target_reloc = .none,
+        .debug_info_first_reloc = .none,
+        .debug_info_size = 0,
         .debug_line_ni = .none,
+        .debug_line_first_reloc = .none,
+        .debug_line_size = 0,
+        .debug_rnglists_offset = 0,
+        .debug_rnglists_size = 0,
     };
     const fi: Func.Index = @fromBackingInt(@intCast(func_gop.index));
     if (func_gop.value_ptr.debug_info_ni != .none) return fi;
     const mod = comp.zcu.?.navFileScope(nav).mod.?;
+    func_gop.value_ptr.fde = switch (mod.unwind_tables) {
+        .none => .{ .debug_frame = {} },
+        .sync, .async => .{ .eh_frame = .{
+            .first_target_reloc = .none,
+        } },
+    };
     if (dwarf.lf.cast(.elf2)) |elf| {
         try elf.nodes.ensureUnusedCapacity(gpa, 1);
-        try elf.dwarf_funcs.append(gpa, .{
-            .frame_fde_first_symbol_reloc = .none,
-            .frame_fde_first_node_reloc = .none,
-            .debug_info_first_target_reloc = .none,
-            .debug_info_first_symbol_reloc = .none,
-            .debug_info_first_node_reloc = .none,
-            .debug_line_first_symbol_reloc = .none,
-            .debug_line_first_node_reloc = .none,
+        try elf.debug_funcs.append(gpa, .{
+            .fde = switch (mod.unwind_tables) {
+                .none => .{ .debug_frame = .{
+                    .first_reloc = .none,
+                } },
+                .sync, .async => .{ .eh_frame = .{
+                    .first_target_reloc = .none,
+                    .first_reloc = .none,
+                } },
+            },
+            .debug_info_first_reloc = .none,
+            .debug_line_first_reloc = .none,
         });
         if (mod.strip) return fi;
-        const unit = dwarf.getUnit(mod).get(dwarf);
+        const module = dwarf.getModule(mod).ptr(dwarf);
         func_gop.value_ptr.debug_info_ni = .wrap(elf.addNodeAssumeCapacity(
-            unit.debug_info_ni.unwrap().?.addFloatingChild(gpa, &elf.mf, .{
+            module.debug_info_ni.unwrap().?.addFloatingChild(gpa, &elf.mf, .{
                 .enable_next_moved = true,
             }) catch |err| switch (err) {
                 else => |e| return e,
@@ -1555,16 +1831,16 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
                     elf.mf.io_err.?,
                 }),
             },
-            .{ .func_debug_info = fi },
+            .{ .debug_info_func = fi },
         ));
     } else unreachable;
     return fi;
 }
-pub fn getFuncIfExists(dwarf: *Dwarf, nav: InternPool.Nav.Index) ?Func.Index {
+pub fn getFuncIfExists(dwarf: *const Dwarf, nav: InternPool.Nav.Index) ?Func.Index {
     return @fromBackingInt(@intCast(dwarf.funcs.getIndex(nav) orelse return null));
 }
 
-fn getConstDeclInst(dwarf: *Dwarf, @"const": InternPool.Index) union(enum) {
+fn getConstDeclInst(dwarf: *const Dwarf, @"const": InternPool.Index) union(enum) {
     @"const": InternPool.Index,
     src_inst: InternPool.TrackedInst.Index,
 } {
@@ -1572,38 +1848,38 @@ fn getConstDeclInst(dwarf: *Dwarf, @"const": InternPool.Index) union(enum) {
     const ip = &zcu.intern_pool;
     switch (ip.indexToKey(@"const")) {
         else => unreachable,
-        .struct_type, .union_type, .enum_type, .opaque_type => |container, tag| switch (container) {
-            .declared => |declared| switch (declared.captures.owned.len) {
-                0 => return .{ .@"const" = @"const" },
-                else => return .{ .src_inst = src_inst: switch (tag) {
-                    else => unreachable,
-                    .struct_type => {
-                        const loaded_struct = ip.loadStructType(@"const");
-                        break :src_inst ip.getNav(loaded_struct.name_nav.unwrap() orelse
-                            break :src_inst loaded_struct.zir_index).srcInst(ip);
-                    },
-                    .union_type => {
-                        const loaded_union = ip.loadUnionType(@"const");
-                        break :src_inst ip.getNav(loaded_union.name_nav.unwrap() orelse
-                            break :src_inst loaded_union.zir_index).srcInst(ip);
-                    },
-                    .enum_type => {
-                        const loaded_enum = ip.loadEnumType(@"const");
-                        break :src_inst ip.getNav(loaded_enum.name_nav.unwrap() orelse
-                            break :src_inst loaded_enum.zir_index.unwrap().?).srcInst(ip);
-                    },
-                    .opaque_type => {
-                        const loaded_opaque = ip.loadOpaqueType(@"const");
-                        break :src_inst ip.getNav(loaded_opaque.name_nav.unwrap() orelse
-                            break :src_inst loaded_opaque.zir_index).srcInst(ip);
-                    },
-                } },
-            },
-            .reified => |reified| {
-                assert(reified.zir_index.resolve(ip).? != .main_struct_inst);
-                return .{ .src_inst = reified.zir_index };
-            },
-            .generated_union_tag => unreachable,
+        .struct_type, .union_type, .enum_type, .opaque_type => |container, tag| {
+            switch (container) {
+                .declared => |declared| switch (declared.captures.owned.len) {
+                    else => {},
+                    0 => return .{ .@"const" = @"const" },
+                },
+                .reified => {},
+                .generated_union_tag => unreachable,
+            }
+            return .{ .src_inst = src_inst: switch (tag) {
+                else => unreachable,
+                .struct_type => {
+                    const loaded_struct = ip.loadStructType(@"const");
+                    break :src_inst ip.getNav(loaded_struct.name_nav.unwrap() orelse
+                        break :src_inst loaded_struct.zir_index).srcInst(ip);
+                },
+                .union_type => {
+                    const loaded_union = ip.loadUnionType(@"const");
+                    break :src_inst ip.getNav(loaded_union.name_nav.unwrap() orelse
+                        break :src_inst loaded_union.zir_index).srcInst(ip);
+                },
+                .enum_type => {
+                    const loaded_enum = ip.loadEnumType(@"const");
+                    break :src_inst ip.getNav(loaded_enum.name_nav.unwrap() orelse
+                        break :src_inst loaded_enum.zir_index.unwrap().?).srcInst(ip);
+                },
+                .opaque_type => {
+                    const loaded_opaque = ip.loadOpaqueType(@"const");
+                    break :src_inst ip.getNav(loaded_opaque.name_nav.unwrap() orelse
+                        break :src_inst loaded_opaque.zir_index).srcInst(ip);
+                },
+            } };
         },
         .func => |func| switch (func.generic_owner) {
             else => |generic_owner| return .{ .@"const" = generic_owner },
@@ -1619,7 +1895,7 @@ fn getConstDeclInst(dwarf: *Dwarf, @"const": InternPool.Index) union(enum) {
         },
     }
 }
-pub fn getConstDecl(
+fn getConstDecl(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     instance_const: InternPool.Index,
@@ -1627,12 +1903,12 @@ pub fn getConstDecl(
     switch (dwarf.getConstDeclInst(instance_const)) {
         .@"const" => |@"const"| {
             const cpi = try dwarf.getConst(pt, .fromInterned(@"const"));
-            return Const.get(cpi, dwarf).debug_info_ni.unwrap().?;
+            return Const.ptr(cpi, dwarf).debug_info_ni.unwrap().?;
         },
         .src_inst => |src_inst| return dwarf.getDecl(pt, src_inst, .{ .@"const" = instance_const }),
     }
 }
-pub fn getGlobalDecl(
+fn getGlobalDecl(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     instance_global: InternPool.Nav.Index,
@@ -1643,29 +1919,32 @@ pub fn getGlobalDecl(
 fn getDecl(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
-    inst: InternPool.TrackedInst.Index,
+    src_inst: InternPool.TrackedInst.Index,
     instance: Decl.Instance,
 ) link.Error!link.MappedFile.Node.Index {
     const comp = dwarf.lf.comp;
     const gpa = comp.gpa;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const decl_gop = try dwarf.decls.getOrPut(gpa, inst);
+    const decl_gop = try dwarf.decls.getOrPut(gpa, src_inst);
     if (!decl_gop.found_existing) decl_gop.value_ptr.* = .{
         .debug_info_ni = .none,
+        .debug_info_first_target_reloc = .none,
+        .debug_info_first_reloc = .none,
+        .debug_info_size = 0,
     };
     const di: Decl.Index = @fromBackingInt(@intCast(decl_gop.index));
     if (decl_gop.value_ptr.debug_info_ni.unwrap()) |debug_info_ni| return debug_info_ni;
     dwarf.pending_decl = .{ .di = di, .instance = instance };
     const debug_info_ni = if (dwarf.lf.cast(.elf2)) |elf| debug_info_ni: {
         try elf.nodes.ensureUnusedCapacity(gpa, 1);
-        try elf.dwarf_decls.putNoClobber(gpa, di, .{
-            .debug_info_first_target_reloc = .none,
-            .debug_info_first_node_reloc = .none,
+        try elf.debug_decls.putNoClobber(gpa, di, .{
+            .debug_info_first_reloc = .none,
         });
-        const unit = dwarf.getUnit(zcu.fileByIndex(di.srcInst(dwarf).resolveFile(ip)).mod.?).get(dwarf);
+        const module =
+            dwarf.getModule(zcu.fileByIndex(di.srcInst(dwarf).resolveFile(ip)).mod.?).ptr(dwarf);
         const debug_info_ni = elf.addNodeAssumeCapacity(
-            unit.debug_info_ni.unwrap().?.addFloatingChild(gpa, &elf.mf, .{
+            module.debug_info_ni.unwrap().?.addFloatingChild(gpa, &elf.mf, .{
                 .enable_next_moved = true,
             }) catch |err| switch (err) {
                 else => |e| return e,
@@ -1673,24 +1952,24 @@ fn getDecl(
                     elf.mf.io_err.?,
                 }),
             },
-            .{ .decl_debug_info = di },
+            .{ .debug_info_decl = di },
         );
         break :debug_info_ni debug_info_ni;
     } else unreachable;
     decl_gop.value_ptr.debug_info_ni = .wrap(debug_info_ni);
     return debug_info_ni;
 }
-pub fn getDeclIfExists(dwarf: *Dwarf, inst: InternPool.TrackedInst.Index) ?Decl.Index {
-    return @fromBackingInt(@intCast(dwarf.decls.getIndex(inst) orelse return null));
+pub fn getDeclIfExists(dwarf: *const Dwarf, src_inst: InternPool.TrackedInst.Index) ?Decl.Index {
+    return @fromBackingInt(@intCast(dwarf.decls.getIndex(src_inst) orelse return null));
 }
 
-pub fn unitLengthSize(dwarf: *Dwarf) usize {
+fn unitLengthSize(dwarf: *const Dwarf) usize {
     return switch (dwarf.format) {
         .@"32" => 4,
         .@"64" => 4 + 8,
     };
 }
-fn genUnitLength(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+fn genUnitLength(dwarf: *const Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (dwarf.format) {
         .@"32" => try w.writeInt(u32, undefined, dwarf.endian),
         .@"64" => {
@@ -1699,19 +1978,19 @@ fn genUnitLength(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
         },
     }
 }
-pub fn updateUnitLength(dwarf: *Dwarf, header: []u8, unit_length: u64) void {
+pub fn updateUnitLength(dwarf: *const Dwarf, header: []u8, unit_length: u64) void {
     switch (dwarf.format) {
         .@"32" => std.mem.writeInt(u32, header[0..4], @intCast(unit_length - 4), dwarf.endian),
         .@"64" => std.mem.writeInt(u64, header[4..12], unit_length - 12, dwarf.endian),
     }
 }
 
-pub fn genUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+fn genUnitPadding(dwarf: *const Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try dwarf.genUnitLength(w);
     try w.writeInt(u16, 0, dwarf.endian);
 }
 
-pub fn genDebugAddrHeader(dwarf: *Dwarf, dah_w: *std.Io.Writer) std.Io.Writer.Error!void {
+pub fn genDebugAddrHeader(dwarf: *const Dwarf, dah_w: *std.Io.Writer) std.Io.Writer.Error!void {
     try dwarf.genUnitLength(dah_w);
     try dah_w.writeInt(u16, 5, dwarf.endian);
     try dah_w.writeAll(&.{ @backingInt(dwarf.address_size), 0 });
@@ -1735,34 +2014,21 @@ pub const EhFrameHdr = extern struct {
     fde_count_enc: std.dwarf.EH.PE,
     table_enc: std.dwarf.EH.PE,
     eh_frame_ptr: u32,
-};
-pub fn genEhFrameHdr(
-    dwarf: *Dwarf,
-    eh_frame_hdr_ai: link.File.AtomId,
-    eh_frame_hdr: *EhFrameHdr,
-    eh_frame_si: link.File.SymbolId,
-) link.Error!void {
-    eh_frame_hdr.* = .{
+
+    pub const omit_table: EhFrameHdr = .{
         .version = 1,
         .eh_frame_ptr_enc = .{ .type = .sdata4, .rel = .pcrel },
         .fde_count_enc = .omit,
         .table_enc = .omit,
         .eh_frame_ptr = undefined,
     };
-    if (dwarf.lf.cast(.elf2)) |elf| try elf.addReloc(
-        eh_frame_hdr_ai,
-        @offsetOf(EhFrameHdr, "eh_frame_ptr"),
-        eh_frame_si,
-        0,
-        .rel32(elf),
-    ) else unreachable;
-}
+};
 
-pub fn genDebugFrameCie(
+pub fn genCie(
     dwarf: *Dwarf,
     df_w: *std.Io.Writer,
     /// `null` means to generate an architecture-agnostic padding cie
-    arch: ?std.Target.Cpu.Arch,
+    maybe_arch: ?std.Target.Cpu.Arch,
     format: Frame.Format,
 ) std.Io.Writer.Error!void {
     try dwarf.genUnitLength(df_w);
@@ -1773,138 +2039,184 @@ pub fn genDebugFrameCie(
             .@"64" => try df_w.writeInt(u64, std.math.maxInt(u64), dwarf.endian),
         },
     }
-    try df_w.writeByte(if (arch) |_| switch (format) {
-        .eh_frame => 1,
-        .debug_frame => 4,
-    } else 0);
-    switch (arch orelse return) {
-        else => unreachable,
-        .x86_64 => {
-            dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
-            const Register = @import("../codegen/x86_64/bits.zig").Register;
-            switch (format) {
-                .eh_frame => try df_w.writeAll("zR\x00"),
-                .debug_frame => try df_w.writeAll("\x00" ++ .{ @backingInt(dwarf.address_size), 0 }),
-            }
-            try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
-            try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
-            switch (format) {
-                .eh_frame => try df_w.writeByte(@intCast(dwarf.frame.header.return_address_register)),
-                .debug_frame => try df_w.writeUleb128(dwarf.frame.header.return_address_register),
-            }
-            switch (format) {
-                .eh_frame => {
-                    try df_w.writeUleb128(1);
-                    try df_w.writeByte(@bitCast(@as(DW.EH.PE, .{ .type = .sdata4, .rel = .pcrel })));
-                },
-                .debug_frame => {},
-            }
-            try df_w.writeByte(DW.CFA.def_cfa_sf);
-            try df_w.writeUleb128(Register.rsp.dwarfNum());
-            try df_w.writeSleb128(-1);
-            try df_w.writeByte(@as(u8, DW.CFA.offset) + Register.rip.dwarfNum());
-            try df_w.writeUleb128(1);
-        },
-    }
-    @memset(df_w.unusedCapacitySlice(), DW.CFA.nop);
+    if (maybe_arch) |arch| {
+        try df_w.writeByte(switch (format) {
+            .eh_frame => 1,
+            .debug_frame => 4,
+        });
+        switch (arch) {
+            else => unreachable,
+            .x86_64 => {
+                dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                const Register = @import("../codegen/x86_64/bits.zig").Register;
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                switch (format) {
+                    .eh_frame => try df_w.writeByte(
+                        @intCast(dwarf.frame.header.return_address_register),
+                    ),
+                    .debug_frame => try df_w.writeUleb128(dwarf.frame.header.return_address_register),
+                }
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                try df_w.writeByte(DW.CFA.def_cfa_sf);
+                try df_w.writeUleb128(Register.rsp.dwarfNum());
+                try df_w.writeSleb128(-1);
+                try df_w.writeByte(@as(u8, DW.CFA.offset) + Register.rip.dwarfNum());
+                try df_w.writeUleb128(1);
+            },
+        }
+        switch (format) {
+            .eh_frame => dwarf.frame.eh_cie_size = df_w.end,
+            .debug_frame => dwarf.frame.debug_cie_size = df_w.end,
+        }
+    } else try df_w.writeByte(0);
 }
 
-pub fn updateEhFrameFde(dwarf: *Dwarf, fde: []u8, fde_offset: u64) void {
-    const cie_pointer_offset = dwarf.unitLengthSize();
-    std.mem.writeInt(
-        u32,
-        fde[cie_pointer_offset..][0..4],
-        @intCast(fde_offset + cie_pointer_offset),
-        dwarf.endian,
-    );
+pub fn genFramePadding(padding: []u8) void {
+    assert(padding.len < 4 + 8 + 2); // therefore, no need to call link.MappedFile.zeroRange
+    @memset(padding, DW.CFA.nop);
 }
 
-pub fn genDebugInfoHeader(
-    dwarf: *Dwarf,
-    zcu: *Zcu,
-    mod: *Module,
-    unit: *Unit,
-    dih_nw: *link.MappedFile.Node.Writer,
-) link.EmitError!void {
-    const comp = zcu.comp;
+pub fn genDebugInfoHeader(dwarf: *Dwarf, dih_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
+    const comp = dwarf.lf.comp;
+
+    // `genDebugInfoPadding` needs to be able to emit these abbrevs non-deterministically.
+    for ([2]AbbrevCode{ .pad_1, .pad_n }) |pad| _ = try dwarf.refAbbrevCode(dih_nw.mf, pad);
+
     const dih_w = &dih_nw.interface;
-    if (!unit.alive) return dwarf.genUnitPadding(dih_w);
     try dwarf.genUnitLength(dih_w);
     try dih_w.writeInt(u16, 5, dwarf.endian);
     try dih_w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });
     try dwarf.secOffset(dih_nw, dwarf.debug_abbrev.ni.unwrap().?, 0);
-    const compile_unit_offset = dih_w.end;
+
     try dwarf.abbrevCode(dih_nw, .compile_unit);
     try dih_w.writeByte(DW.LANG.Zig);
-    try dwarf.secOffset(
-        dih_nw,
-        dwarf.getUnit(zcu.root_mod).get(dwarf).debug_info_header_ni.unwrap().?,
-        compile_unit_offset,
-    );
-    try dwarf.secOffset(dih_nw, unit.debug_line_header_ni.unwrap().?, 0);
+    try dwarf.secOffset(dih_nw, dwarf.debug_line.header_ni.unwrap().?, 0);
     try dwarf.secOffset(dih_nw, dwarf.debug_addr.ni.unwrap().?, Addr.tableOffset(dwarf));
-    try dwarf.secOffset(dih_nw, unit.debug_rnglists_ni.unwrap().?, Rnglists.tableOffset(dwarf));
+    try dwarf.secOffset(dih_nw, dwarf.debug_rnglists.header_ni.unwrap().?, Rnglists.arrayOffset(dwarf));
     try dwarf.secOffset(dih_nw, dwarf.debug_str_offsets.ni.unwrap().?, StrOffsets.tableOffset(dwarf));
     try dwarf.strx1(dih_nw, "zig " ++ @import("build_options").version);
-    const root_dir_path = try mod.root.toAbsolute(&comp.dirs, comp.gpa);
-    defer comp.gpa.free(root_dir_path);
-    try dwarf.strp(&dwarf.debug_line_str, dih_nw, root_dir_path);
-    try dwarf.strp(&dwarf.debug_line_str, dih_nw, mod.root_src_path);
-    try dih_w.writeUleb128(0);
-    const module_offset = dih_w.end;
-    try dwarf.abbrevCode(dih_nw, .module);
-    try dwarf.strx(dih_nw, mod.fully_qualified_name);
-    try dih_w.writeUleb128(0);
-    if (zcu.builtin_modules.get(mod.getBuiltinOptions(comp.config).hash())) |builtin_mod| {
-        try dwarf.genModuleDependency(dih_nw, "builtin", builtin_mod, module_offset);
+    {
+        const comp_dir_path = try Dir.Index.comp.path(dwarf).toAbsolute(&comp.dirs, comp.gpa);
+        defer comp.gpa.free(comp_dir_path);
+        try dwarf.strp(.debug_line_str, dih_nw, comp_dir_path);
     }
-    try dwarf.genModuleDependency(dih_nw, "root", zcu.root_mod, module_offset);
-    try dwarf.genModuleDependency(dih_nw, "std", zcu.std_mod, module_offset);
-    for (mod.deps.keys(), mod.deps.values()) |name, dep|
-        try dwarf.genModuleDependency(dih_nw, name, dep, module_offset);
-    for ([2]AbbrevCode{ .pad_1, .pad_n }) |pad| _ = try dwarf.refAbbrevCode(dih_nw.mf, pad);
-    try dwarf.genDebugInfoPadding(dih_w, dih_w.unusedCapacityLen());
+    try dwarf.strx1(dih_nw, comp.root_name);
+    try dih_w.writeUleb128(0);
+    dwarf.debug_info.header_size = dih_w.end;
+}
+
+pub fn genDebugInfoModule(
+    dwarf: *Dwarf,
+    pt: Zcu.PerThread,
+    mi: Module.Index,
+    dim_nw: *link.MappedFile.Node.Writer,
+) link.EmitError!void {
+    const zcu = pt.zcu;
+    const zig_module = mi.zigModule(dwarf);
+    const module = mi.ptr(dwarf);
+
+    dwarf.resetNodeRelocs(dim_nw.node);
+    const dim_w = &dim_nw.interface;
+    if (!module.alive) return dwarf.genUnitPadding(dim_w);
+
+    try dwarf.abbrevCode(dim_nw, .module);
+    try dwarf.strx(dim_nw, zig_module.fully_qualified_name);
+    try dwarf.refType(pt, dim_nw, .{}, .fromInterned(zcu.fileRootType(mi.zigRootFile(dwarf))));
+    try dim_w.writeUleb128(1 + @backingInt(mi));
+    if (zcu.builtin_modules.get(zig_module.getBuiltinOptions(zcu.comp.config).hash())) |builtin_mod| {
+        try dwarf.genModuleDependency(dim_nw, "builtin", builtin_mod);
+    }
+    try dwarf.genModuleDependency(dim_nw, "root", zcu.root_mod);
+    try dwarf.genModuleDependency(dim_nw, "std", zcu.std_mod);
+    for (zig_module.deps.keys(), zig_module.deps.values()) |name, dep|
+        try dwarf.genModuleDependency(dim_nw, name, dep);
+    module.debug_info_header_size = dim_w.end;
 }
 
 fn genModuleDependency(
     dwarf: *Dwarf,
     di_nw: *link.MappedFile.Node.Writer,
     name: []const u8,
-    dep: *Module,
-    module_offset: usize,
+    dep: *ZigModule,
 ) link.EmitError!void {
-    const dep_unit = dwarf.getUnit(dep).get(dwarf);
-    if (!dep_unit.alive) return;
+    const dep_module = dwarf.getModule(dep).ptr(dwarf);
+    if (!dep_module.alive) return;
     try dwarf.abbrevCode(di_nw, .module_dependency);
     try dwarf.strx(di_nw, name);
-    try dwarf.secOffset(di_nw, dep_unit.debug_info_header_ni.unwrap().?, module_offset);
+    try dwarf.ref(di_nw, dep_module.debug_info_ni.unwrap().?, .zero);
 }
 
-pub fn genDebugInfoPadding(dwarf: *Dwarf, di_w: *std.Io.Writer, size: u64) std.Io.Writer.Error!void {
-    switch (size) {
-        0 => {},
-        1 => try di_w.writeUleb128(dwarf.refAbbrevCodeIfExists(.pad_1).?),
+pub fn genDebugInfoQualifiedType(
+    dwarf: *Dwarf,
+    pt: Zcu.PerThread,
+    di_nw: *link.MappedFile.Node.Writer,
+    qti: QualifiedType.Index,
+) link.Error!void {
+    dwarf.genDebugInfoQualifiedTypeInner(pt, di_nw, qti) catch |err| switch (err) {
+        else => |e| return e,
+        error.WriteFailed => return dwarf.reportWriteError(di_nw),
+    };
+}
+fn genDebugInfoQualifiedTypeInner(
+    dwarf: *Dwarf,
+    pt: Zcu.PerThread,
+    di_nw: *link.MappedFile.Node.Writer,
+    qti: QualifiedType.Index,
+) link.EmitError!void {
+    var qualifiers = qti.key(dwarf);
+    dwarf.resetNodeRelocs(di_nw.node);
+    const di_w = &di_nw.interface;
+    if (qualifiers.@"align".toByteUnits()) |a| {
+        qualifiers.@"align" = .none;
+        try dwarf.abbrevCode(di_nw, .aligned_type);
+        try di_w.writeUleb128(a);
+    } else if (qualifiers.@"const") {
+        qualifiers.@"const" = false;
+        try dwarf.abbrevCode(di_nw, .const_type);
+    } else if (qualifiers.@"volatile") {
+        qualifiers.@"volatile" = false;
+        try dwarf.abbrevCode(di_nw, .volatile_type);
+    }
+    try dwarf.refType(pt, di_nw, qualifiers, .fromInterned(qti.ptr(dwarf).type));
+    qti.ptr(dwarf).debug_info_size = di_nw.interface.end;
+}
+
+pub fn genDebugInfoPadding(
+    dwarf: *const Dwarf,
+    mf: *link.MappedFile,
+    file_offset: u64,
+    size: u64,
+) link.Error!void {
+    const padding = mf.memory_map.memory[@intCast(file_offset)..][0..@intCast(size)];
+    switch (padding.len) {
+        0 => @memcpy(padding, &[0]u8{}),
+        1 => std.leb.writeExtended(padding, .unsigned, dwarf.refAbbrevCodeIfExists(.pad_1).?),
         else => {
-            const abbrev_code_offset = di_w.end;
-            try di_w.writeUleb128(dwarf.refAbbrevCodeIfExists(.pad_n).?);
-            const abbrev_code_size = di_w.end - abbrev_code_offset;
-            var block_len_size: u5 = 1;
-            while (true) switch (std.math.order(
-                size - abbrev_code_size - block_len_size,
-                @as(u64, 1) << 7 * block_len_size,
-            )) {
-                .lt => break try di_w.writeUleb128(size - abbrev_code_size - block_len_size),
-                .eq => {
-                    // no length will ever work, so undercount and futz with
-                    // the leb encoding to make up the missing byte
-                    block_len_size += 1;
-                    std.leb.writeUnsignedExtended(
-                        try di_w.writableSlice(block_len_size),
-                        size - abbrev_code_size - block_len_size,
-                    );
-                    break;
-                },
-                .gt => block_len_size += 1,
+            std.leb.writeExtended(padding[0..1], .unsigned, dwarf.refAbbrevCodeIfExists(.pad_n).?);
+            const length = padding[1..];
+            var length_size: u6 = 1;
+            while (length.len - length_size >= @as(u64, 1) << (7 * length_size)) length_size += 1;
+            std.leb.writeExtended(length[0..length_size], .unsigned, length.len - length_size);
+            const rest = length[length_size..];
+            mf.zeroRange(rest.ptr - padding.ptr + file_offset, rest.len) catch |err| switch (err) {
+                else => |e| return e,
+                error.MappedFileIo => return dwarf.lf.comp.link_diags.fail(
+                    "failed to write output file: {t}",
+                    .{mf.io_err.?},
+                ),
             };
         },
     }
@@ -1912,9 +2224,8 @@ pub fn genDebugInfoPadding(dwarf: *Dwarf, di_w: *std.Io.Writer, size: u64) std.I
 
 pub fn genDebugLineHeader(
     dwarf: *Dwarf,
-    unit: *Unit,
     dlh_nw: *link.MappedFile.Node.Writer,
-    zcu: *Zcu,
+    zcu: *const Zcu,
 ) link.EmitError!void {
     const comp = zcu.comp;
     const dlh_w = &dlh_nw.interface;
@@ -1954,7 +2265,7 @@ pub fn genDebugLineHeader(
     try dlh_w.writeByte(1);
     try dlh_w.writeUleb128(DW.LNCT.path);
     try dlh_w.writeUleb128(DW.FORM.line_strp);
-    const dir_count = unit.dirs.count();
+    const dir_count = dwarf.dirs.count();
     const directory_index_form: DeclValEnum(DW.FORM) = if (dir_count <= 1 << 8)
         .data1
     else if (dir_count <= 1 << 16)
@@ -1962,10 +2273,10 @@ pub fn genDebugLineHeader(
     else
         .udata;
     try dlh_w.writeUleb128(dir_count);
-    for (unit.dirs.keys()) |ui| {
-        const root_dir_path = try ui.mod(dwarf).root.toAbsolute(&zcu.comp.dirs, comp.gpa);
+    for (dwarf.dirs.keys()) |root_dir| {
+        const root_dir_path = try root_dir.toAbsolute(&comp.dirs, comp.gpa);
         defer comp.gpa.free(root_dir_path);
-        try dwarf.strp(&dwarf.debug_line_str, dlh_nw, root_dir_path);
+        try dwarf.strp(.debug_line_str, dlh_nw, root_dir_path);
     }
     try dlh_w.writeByte(5);
     try dlh_w.writeUleb128(DW.LNCT.path);
@@ -1978,104 +2289,213 @@ pub fn genDebugLineHeader(
     try dlh_w.writeUleb128(DW.FORM.data8);
     try dlh_w.writeUleb128(DW.LNCT.LLVM_source);
     try dlh_w.writeUleb128(DW.FORM.line_strp);
-    try dlh_w.writeUleb128(unit.files.count());
-    for (unit.files.keys()) |zfi| {
+    try dlh_w.writeUleb128(dwarf.files.count());
+    for (dwarf.files.keys(), dwarf.files.values()) |zfi, file| {
         const zf = zcu.fileByIndex(zfi);
-        try dwarf.strp(&dwarf.debug_line_str, dlh_nw, zf.sub_file_path);
-        const di =
-            if (zcu.alive_files.contains(zfi)) unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)).? else 0;
+        try dwarf.strp(.debug_line_str, dlh_nw, zf.sub_file_path);
         switch (directory_index_form) {
             else => unreachable,
-            .data1 => try dlh_w.writeByte(@intCast(di)),
-            .data2 => try dlh_w.writeInt(u16, @intCast(di), dwarf.endian),
-            .udata => try dlh_w.writeUleb128(di),
+            .data1 => try dlh_w.writeByte(@intCast(@backingInt(file.dir))),
+            .data2 => try dlh_w.writeInt(u16, @intCast(@backingInt(file.dir)), dwarf.endian),
+            .udata => try dlh_w.writeUleb128(@backingInt(file.dir)),
         }
         try dlh_w.writeInt(i64, @truncate(zf.stat.mtime.nanoseconds), dwarf.endian);
         try dlh_w.writeInt(u64, zf.stat.size, dwarf.endian);
-        try dwarf.strp(&dwarf.debug_line_str, dlh_nw, if (zf.is_builtin) zf.source.? else "");
+        try dwarf.strp(.debug_line_str, dlh_nw, if (zf.is_builtin) zf.source.? else "");
     }
+    const header_length = dlh_w.end - header_start;
     switch (dwarf.format) {
         .@"32" => std.mem.writeInt(
             u32,
             dlh_w.buffer[header_length_offset..][0..4],
-            @intCast(dlh_w.end - header_start),
+            @intCast(header_length),
             dwarf.endian,
         ),
         .@"64" => std.mem.writeInt(
             u64,
             dlh_w.buffer[header_length_offset..][0..8],
-            dlh_w.end - header_start,
+            header_length,
             dwarf.endian,
         ),
     }
-    try genDebugLinePadding(dlh_w, dlh_w.unusedCapacityLen());
+    dwarf.debug_line.header_size = dlh_w.end;
 }
 
-pub fn genDebugLinePadding(dl_w: *std.Io.Writer, size: u64) std.Io.Writer.Error!void {
-    switch (size) {
-        0 => {},
-        1 => try dl_w.writeByte(DW.LNS.const_add_pc),
-        2 => try dl_w.writeAll(&.{ DW.LNS.negate_stmt, DW.LNS.negate_stmt }),
+pub fn genDebugLinePadding(
+    dwarf: *const Dwarf,
+    mf: *link.MappedFile,
+    file_offset: u64,
+    size: u64,
+) link.Error!void {
+    const padding = mf.memory_map.memory[@intCast(file_offset)..][0..@intCast(size)];
+    switch (padding.len) {
+        0 => @memcpy(padding, &[0]u8{}),
+        1 => @memcpy(padding, &[1]u8{DW.LNS.const_add_pc}),
+        2 => @memcpy(padding, &[2]u8{ DW.LNS.negate_stmt, DW.LNS.negate_stmt }),
         else => {
-            const extended_op_offset = dl_w.end;
-            try dl_w.writeByte(DW.LNS.extended_op);
-            const extended_op_size = dl_w.end - extended_op_offset;
-            var op_len_size: u5 = 1;
-            while (true) switch (std.math.order(
-                size - extended_op_size - op_len_size,
-                @as(u64, 1) << 7 * op_len_size,
-            )) {
-                .lt => break try dl_w.writeUleb128(size - extended_op_size - op_len_size),
-                .eq => {
-                    // no length will ever work, so undercount and futz with
-                    // the leb encoding to make up the missing byte
-                    op_len_size += 1;
-                    std.leb.writeUnsignedExtended(
-                        try dl_w.writableSlice(op_len_size),
-                        size - extended_op_size - op_len_size,
-                    );
-                    break;
-                },
-                .gt => op_len_size += 1,
+            padding[0] = DW.LNS.extended_op;
+            const length = padding[1..];
+            var length_size: u6 = 1;
+            while (length.len - length_size >= @as(u64, 1) << (7 * length_size)) length_size += 1;
+            std.leb.writeExtended(length[0..length_size], .unsigned, length.len - length_size);
+            length[length_size] = DW.LNE.padding;
+            const rest = length[length_size + 1 ..];
+            mf.zeroRange(rest.ptr - padding.ptr + file_offset, rest.len) catch |err| switch (err) {
+                else => |e| return e,
+                error.MappedFileIo => return dwarf.lf.comp.link_diags.fail(
+                    "failed to write output file: {t}",
+                    .{mf.io_err.?},
+                ),
             };
-            try dl_w.writeByte(DW.LNE.padding);
         },
     }
 }
 
-pub fn genDebugRnglistsHeader(
-    dwarf: *Dwarf,
-    unit: *Unit,
-    drh_nw: *link.MappedFile.Node.Writer,
-) std.Io.Writer.Error!void {
+pub fn genDebugRnglistsHeader(dwarf: *Dwarf, drh_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
+    const offset_entry_count = 1 + dwarf.modules.len;
+    try dwarf.relocs.ensureUnusedCapacity(dwarf.lf.comp.gpa, offset_entry_count);
+    dwarf.resetNodeRelocs(drh_nw.node);
     const drh_w = &drh_nw.interface;
     try dwarf.genUnitLength(drh_w);
     try drh_w.writeInt(u16, 5, dwarf.endian);
     try drh_w.writeAll(&.{ @backingInt(dwarf.address_size), 0 });
-    try drh_w.writeInt(u32, 1, dwarf.endian);
-    assert(drh_w.end == Rnglists.tableOffset(dwarf));
-    switch (dwarf.format) {
-        .@"32" => try drh_w.writeInt(u32, 4, dwarf.endian),
-        .@"64" => try drh_w.writeInt(u64, 8, dwarf.endian),
+    try drh_w.writeInt(u32, @intCast(offset_entry_count), dwarf.endian);
+    assert(drh_w.end == Rnglists.arrayOffset(dwarf));
+    {
+        const offset = drh_w.end;
+        @memset(try drh_w.writableSlice(dwarf.refSize()), undefined);
+        dwarf.addRelocAssumeCapacity(
+            drh_nw.mf,
+            dwarf.format,
+            drh_nw.node,
+            offset,
+            .debug_rnglists_header,
+            dwarf.debug_rnglists.compile_unit_ni.unwrap().?,
+            .sub_debug_rnglists_array_offset,
+        );
     }
-    unit.debug_rnglists_end = drh_w.end;
-    try drh_w.writeByte(DW.RLE.end_of_list);
+    for (dwarf.modules) |*module| if (module.alive) {
+        const offset = drh_w.end;
+        @memset(try drh_w.writableSlice(dwarf.refSize()), undefined);
+        dwarf.addRelocAssumeCapacity(
+            drh_nw.mf,
+            dwarf.format,
+            drh_nw.node,
+            offset,
+            .debug_rnglists_header,
+            module.debug_rnglists_ni.unwrap().?,
+            .sub_debug_rnglists_array_offset,
+        );
+    } else @memset(try drh_w.writableSlice(dwarf.refSize()), std.math.maxInt(u8));
+    dwarf.debug_rnglists.header_size = drh_w.end;
 }
 
-pub fn genDebugRnglistsRange(
+pub fn genDebugRnglistsCompileUnitRange(
     dwarf: *Dwarf,
-    unit: *Unit,
+    dr_nw: *link.MappedFile.Node.Writer,
+    start_ni: link.MappedFile.Node.Index,
+    end_ni: link.MappedFile.Node.Index,
+) link.EmitError!void {
+    const dr_w = &dr_nw.interface;
+    dr_w.end = dwarf.debug_rnglists.compile_unit_end;
+    try dr_w.writeByte(DW.RLE.start_end);
+    for ([2]link.MappedFile.Node.Index{
+        start_ni, end_ni,
+    }) |target_node| if (dwarf.lf.cast(.elf2)) |elf| {
+        const offset = dr_w.end;
+        try dwarf.addrPlaceholder(dr_w);
+        try elf.addReloc(
+            dr_nw.node,
+            offset,
+            .{ .node = target_node },
+            0,
+            .absAddr(elf),
+        );
+    } else unreachable;
+    dwarf.debug_rnglists.compile_unit_end = dr_w.end;
+    try dr_w.writeByte(DW.RLE.end_of_list);
+}
+
+pub fn genDebugRnglistsModuleRange(
+    dwarf: *Dwarf,
+    module: *Module,
+    func: *Func,
     dr_nw: *link.MappedFile.Node.Writer,
     func_si: link.File.SymbolId,
     func_length: u64,
 ) link.EmitError!void {
-    const dr_w = &dr_nw.interface;
-    dr_w.end = unit.debug_rnglists_end;
+    size: switch (func.debug_rnglists_size) {
+        0 => {
+            const dr_w = &dr_nw.interface;
+            dr_w.end = module.debug_rnglists_end;
+            func.debug_rnglists_offset = dr_w.end;
+            try dwarf.genDebugRnglistsModuleRangeInner(dr_w, func_si, func_length, .minimal);
+            module.debug_rnglists_end = dr_w.end;
+            func.debug_rnglists_size = @intCast(dr_w.end - func.debug_rnglists_offset);
+            try dr_w.writeByte(DW.RLE.end_of_list);
+        },
+        else => |debug_rnglists_size| {
+            var dr_w: std.Io.Writer =
+                .fixed(dr_nw.interface.buffer[func.debug_rnglists_offset..][0..debug_rnglists_size]);
+            dwarf.genDebugRnglistsModuleRangeInner(
+                &dr_w,
+                func_si,
+                func_length,
+                .greedy,
+            ) catch |err| switch (err) {
+                else => |e| return e,
+                error.WriteFailed => {
+                    dr_w.end = 0;
+                    dwarf.genDebugRnglistsModuleRangeInner(
+                        &dr_w,
+                        func_si,
+                        0,
+                        .greedy,
+                    ) catch |retry_err| switch (retry_err) {
+                        else => |e| return e,
+                        error.WriteFailed => unreachable, // 0 length always fits
+                    };
+                    continue :size 0;
+                },
+            };
+        },
+    }
+}
+fn genDebugRnglistsModuleRangeInner(
+    dwarf: *Dwarf,
+    dr_w: *std.Io.Writer,
+    func_si: link.File.SymbolId,
+    func_length: u64,
+    writer_usage: enum { minimal, greedy },
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try dr_w.writeByte(DW.RLE.startx_length);
     try dwarf.addrxSym(dr_w, func_si);
-    try dr_w.writeUleb128(func_length);
-    unit.debug_rnglists_end = dr_w.end;
-    try dr_w.writeByte(DW.RLE.end_of_list);
+    switch (writer_usage) {
+        .minimal => try dr_w.writeUleb128(func_length),
+        .greedy => {
+            const func_length_slice =
+                try dr_w.writableSliceGreedy(std.leb.neededBytes(.unsigned, func_length));
+            std.leb.writeExtended(func_length_slice, .unsigned, func_length);
+            dr_w.advance(func_length_slice.len);
+            assert(dr_w.unusedCapacityLen() == 0);
+        },
+    }
+}
+
+pub fn genDebugRnglistsPadding(
+    dwarf: *const Dwarf,
+    mf: *link.MappedFile,
+    file_offset: u64,
+    size: u64,
+) link.Error!void {
+    comptime assert(DW.RLE.end_of_list == 0);
+    mf.zeroRange(file_offset, size) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return dwarf.lf.comp.link_diags.fail(
+            "failed to write output file: {t}",
+            .{mf.io_err.?},
+        ),
+    };
 }
 
 pub fn genDebugStrOffsetsHeader(dwarf: *Dwarf, dsoh_w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2085,8 +2505,11 @@ pub fn genDebugStrOffsetsHeader(dwarf: *Dwarf, dsoh_w: *std.Io.Writer) std.Io.Wr
     assert(dsoh_w.end == StrOffsets.tableOffset(dwarf));
 }
 
-pub fn genPendingDebugStrOffsets(dwarf: *Dwarf, dso_nw: *link.MappedFile.Node.Writer) link.Error!void {
-    const debug_str_ni = dwarf.debug_str.ni.unwrap().?;
+pub fn genPendingDebugStrOffsets(
+    dwarf: *Dwarf,
+    debug_str_ni: link.MappedFile.Node.Index,
+    dso_nw: *link.MappedFile.Node.Writer,
+) link.Error!void {
     dso_nw.interface.end = dwarf.debug_str_offsets.size(dwarf);
     for (dwarf.debug_str_offsets.map.keys()[dwarf.debug_str_offsets.pending_index..]) |offset| {
         dwarf.secOffset(dso_nw, debug_str_ni, offset) catch |err| switch (err) {
@@ -2101,11 +2524,9 @@ pub fn updateExtern(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     di_nw: *link.MappedFile.Node.Writer,
-    arch: std.Target.Cpu.Arch,
-    si: link.File.SymbolId,
     global: InternPool.Nav.Index,
 ) link.Error!void {
-    dwarf.updateExternInner(pt, di_nw, arch, si, global) catch |err| switch (err) {
+    dwarf.updateExternInner(pt, di_nw, global) catch |err| switch (err) {
         else => |e| return e,
         error.WriteFailed => return dwarf.reportWriteError(di_nw),
     };
@@ -2114,27 +2535,25 @@ fn updateExternInner(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     di_nw: *link.MappedFile.Node.Writer,
-    arch: std.Target.Cpu.Arch,
-    si: link.File.SymbolId,
     global: InternPool.Nav.Index,
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(global);
     log.debug("updateExtern({f})", .{nav.fqn.fmt(ip)});
-    const nav_align, const nav_const, const nav_threadlocal, const nav_extern = nav_resolved: {
+    const nav_align, const nav_const, const nav_extern = nav_resolved: {
         const nav_resolved = nav.resolved.?;
         break :nav_resolved .{
             nav_resolved.@"align",
             nav_resolved.@"const",
-            nav_resolved.@"threadlocal",
             ip.indexToKey(nav_resolved.value).@"extern",
         };
     };
-    const inst_info = nav.srcInst(ip).resolveFull(ip).?;
+    const src_inst = nav.srcInst(ip);
+    const resolved_src_inst = src_inst.resolveFull(ip).?;
     const decl = switch (nav_extern.source) {
-        .builtin => undefined,
-        .syntax => zcu.fileByIndex(inst_info.file).zir.?.getDeclaration(inst_info.inst),
+        .builtin, .coercion => undefined,
+        .syntax => zcu.fileByIndex(resolved_src_inst.file).zir.?.getDeclaration(resolved_src_inst.inst),
     };
     const maybe_func_type = switch (ip.indexToKey(nav_extern.ty)) {
         .func_type => |func_type| func_type,
@@ -2142,70 +2561,41 @@ fn updateExternInner(
     };
     const is_empty = if (maybe_func_type) |func_type| func_type.param_types.len == 0 and
         !func_type.is_var_args else undefined;
+    dwarf.resetNodeRelocs(di_nw.node);
     const di_w = &di_nw.interface;
     switch (nav_extern.source) {
-        .builtin => {
+        .builtin, .coercion => {
             try dwarf.abbrevCode(di_nw, if (maybe_func_type) |_|
                 if (is_empty) .builtin_extern_empty_func else .builtin_extern_func
             else
                 .builtin_extern_var);
-            try dwarf.refType(pt, di_nw, .fromInterned(zcu.fileRootType(inst_info.file)));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(zcu.fileRootType(resolved_src_inst.file)));
         },
-        .syntax => if (maybe_func_type) |_| {
-            try dwarf.abbrevCode(
-                di_nw,
-                if (is_empty) .decl_extern_empty_func else .decl_extern_func,
-            );
-            try dwarf.refType(pt, di_nw, .fromInterned(zcu.fileRootType(inst_info.file)));
-            try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-            try di_w.writeUleb128(decl.src_column + 1);
-            try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
-            try dwarf.strx(di_nw, nav.name.toSlice(ip));
-        } else {
-            try dwarf.abbrevCode(di_nw, .decl_var);
-            try dwarf.refType(pt, di_nw, .fromInterned(zcu.fileRootType(inst_info.file)));
-            try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-            try di_w.writeUleb128(decl.src_column + 1);
-            try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+        .syntax => {
+            try dwarf.abbrevCode(di_nw, if (maybe_func_type) |_|
+                if (is_empty) .decl_extern_empty_func else .decl_extern_func
+            else
+                .decl_extern_var);
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(zcu.fileRootType(resolved_src_inst.file)));
+            try dwarf.declCommon(di_nw, src_inst, &decl);
             try dwarf.strx(di_nw, nav.name.toSlice(ip));
         },
     }
     try dwarf.strx(di_nw, nav_extern.name.toSlice(ip));
     if (maybe_func_type) |func_type| {
-        try dwarf.refType(pt, di_nw, .fromInterned(func_type.return_type));
-        try dwarf.addrSym(di_nw, si, 0);
+        try dwarf.refType(pt, di_nw, .{}, .fromInterned(func_type.return_type));
         try di_w.writeByte(@intFromBool(Type.fromInterned(func_type.return_type).isNoReturn(zcu)));
         for (func_type.param_types.get(ip)) |param_type| {
             try dwarf.abbrevCode(di_nw, .extern_param);
-            try dwarf.refType(pt, di_nw, .fromInterned(param_type));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(param_type));
         }
         if (func_type.is_var_args) try dwarf.abbrevCode(di_nw, .is_var_args);
         if (!is_empty) try di_w.writeUleb128(@backingInt(AbbrevCode.null));
     } else {
-        const addr: Loc = .{ .addr_sym = .{ .si = si } };
-        const loc: Loc = if (nav_threadlocal) switch (arch) {
-            .x86_64 => .{ .form_tls_address = &addr },
-            else => unreachable,
-        } else addr;
-        const type_offset = di_w.end;
-        if (nav_const)
-            try dwarf.secOffsetPlaceholder(di_w)
-        else
-            try dwarf.refType(pt, di_nw, .fromInterned(nav_extern.ty));
-        try dwarf.exprLoc(di_nw, loc);
+        try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, .fromInterned(nav_extern.ty));
         try di_w.writeUleb128(nav_align.toByteUnits() orelse
             Type.fromInterned(nav_extern.ty).abiAlignment(zcu).toByteUnits().?);
-        switch (nav_extern.source) {
-            .builtin => {},
-            .syntax => try di_w.writeByte(@intFromBool(decl.linkage != .normal)),
-        }
-        if (nav_const) {
-            try dwarf.secOffsetFinish(di_nw, type_offset, di_nw.ni, di_w.end);
-            try dwarf.abbrevCode(di_nw, .is_const);
-            try dwarf.refType(pt, di_nw, .fromInterned(nav_extern.ty));
-        }
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
 pub fn updateGlobal(
@@ -2243,26 +2633,26 @@ fn updateGlobalInner(
             nav_resolved.@"threadlocal",
         };
     };
-    const inst_info = nav.srcInst(ip).resolveFull(ip).?;
-    const decl = zcu.fileByIndex(inst_info.file).zir.?.getDeclaration(inst_info.inst);
+    const src_inst = nav.srcInst(ip);
+    const resolved_src_inst = src_inst.resolveFull(ip).?;
+    const decl = zcu.fileByIndex(resolved_src_inst.file).zir.?.getDeclaration(resolved_src_inst.inst);
     switch (decl.kind) {
         .unnamed_test, .@"test", .decltest, .@"comptime" => unreachable,
         .@"const" => assert(nav_const),
         .@"var" => assert(!nav_const),
     }
     const parent_ty: Type = .fromInterned(ip.namespacePtr(nav.analysis.?.namespace).owner_type);
+    dwarf.resetNodeRelocs(di_nw.node);
     const di_w = &di_nw.interface;
     if (parent_ty.getCaptures(zcu).len > 0) {
         try dwarf.abbrevCode(di_nw, .decl_instance_var);
-        try dwarf.refType(pt, di_nw, parent_ty);
-        try dwarf.secOffset(di_nw, try dwarf.getGlobalDecl(pt, global), 0);
+        try dwarf.refType(pt, di_nw, .{}, parent_ty);
+        try dwarf.ref(di_nw, try dwarf.getGlobalDecl(pt, global), .zero);
     } else {
         const parent_ni = try dwarf.getConstDecl(pt, parent_ty.toIntern());
         try dwarf.abbrevCode(di_nw, .decl_var);
-        try dwarf.secOffset(di_nw, parent_ni, 0);
-        try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-        try di_w.writeUleb128(decl.src_column + 1);
-        try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+        try dwarf.ref(di_nw, parent_ni, .zero);
+        try dwarf.declCommon(di_nw, src_inst, &decl);
         try dwarf.strx(di_nw, nav.name.toSlice(ip));
     }
     try dwarf.strx(di_nw, switch (decl.linkage) {
@@ -2275,17 +2665,10 @@ fn updateGlobalInner(
         .x86_64 => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
-    const type_offset = di_w.end;
-    if (nav_const) try dwarf.secOffsetPlaceholder(di_w) else try dwarf.refType(pt, di_nw, nav_ty);
+    try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);
     try dwarf.exprLoc(di_nw, loc);
     try di_w.writeUleb128(nav_align.toByteUnits() orelse nav_ty.abiAlignment(zcu).toByteUnits().?);
     try di_w.writeByte(@intFromBool(decl.linkage != .normal));
-    if (nav_const) {
-        try dwarf.secOffsetFinish(di_nw, type_offset, di_nw.ni, di_w.end);
-        try dwarf.abbrevCode(di_nw, .is_const);
-        try dwarf.refType(pt, di_nw, nav_ty);
-    }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
 pub fn updateComptimeGlobal(
@@ -2297,9 +2680,10 @@ pub fn updateComptimeGlobal(
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(global);
     log.debug("updateComptimeGlobal({f})", .{nav.fqn.fmt(ip)});
-    const inst_info = nav.srcInst(ip).resolveFull(ip).?;
+    const src_inst = nav.srcInst(ip);
+    const resolved_src_inst = src_inst.resolveFull(ip).?;
     const nav_val: Value = .fromInterned(nav.resolved.?.value);
-    const decl = zcu.fileByIndex(inst_info.file).zir.?.getDeclaration(inst_info.inst);
+    const decl = zcu.fileByIndex(resolved_src_inst.file).zir.?.getDeclaration(resolved_src_inst.inst);
     switch (decl.kind) {
         .unnamed_test, .@"test", .decltest => return,
         .@"comptime", .@"const", .@"var" => {},
@@ -2331,36 +2715,36 @@ pub fn updateComptimeGlobal(
         .opt,
         .aggregate,
         .un,
-        .bitpack,
-        => try dwarf.genComptimeGlobal(pt, global, &decl),
+        .@"bitpack",
+        => try dwarf.genComptimeGlobal(pt, global, src_inst, &decl),
         .struct_type => {
             const loaded_struct = ip.loadStructType(nav_val.toIntern());
             if (loaded_struct.name_nav == global.toOptional()) {
                 _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
-            } else try dwarf.genComptimeGlobal(pt, global, &decl);
+            } else try dwarf.genComptimeGlobal(pt, global, src_inst, &decl);
         },
         .enum_type => {
             const loaded_enum = ip.loadEnumType(nav_val.toIntern());
             if (loaded_enum.name_nav == global.toOptional()) {
                 _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
-            } else try dwarf.genComptimeGlobal(pt, global, &decl);
+            } else try dwarf.genComptimeGlobal(pt, global, src_inst, &decl);
         },
         .union_type => {
             const loaded_union = ip.loadUnionType(nav_val.toIntern());
             if (loaded_union.name_nav == global.toOptional()) {
                 _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
-            } else try dwarf.genComptimeGlobal(pt, global, &decl);
+            } else try dwarf.genComptimeGlobal(pt, global, src_inst, &decl);
         },
         .opaque_type => {
             const loaded_opaque = ip.loadOpaqueType(nav_val.toIntern());
             if (loaded_opaque.name_nav == global.toOptional()) {
                 _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
-            } else try dwarf.genComptimeGlobal(pt, global, &decl);
+            } else try dwarf.genComptimeGlobal(pt, global, src_inst, &decl);
         },
         .@"extern" => unreachable,
         .func => |func| if (func.owner_nav == global) {
             _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
-        } else try dwarf.genComptimeGlobal(pt, global, &decl),
+        } else try dwarf.genComptimeGlobal(pt, global, src_inst, &decl),
         .memoized_call => unreachable, // not a value
     }
 }
@@ -2368,28 +2752,31 @@ fn genComptimeGlobal(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     global: InternPool.Nav.Index,
+    src_inst: InternPool.TrackedInst.Index,
     decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
 ) link.Error!void {
     const gpa = pt.zcu.gpa;
     const gi = try dwarf.getGlobal(global);
-    const debug_info_ni = gi.get(dwarf).debug_info_ni.unwrap().?;
+    const debug_info_ni = gi.ptr(dwarf).debug_info_ni.unwrap().?;
     var di_nw: link.MappedFile.Node.Writer = undefined;
     if (dwarf.lf.cast(.elf2)) |elf| {
-        try debug_info_ni.moved(gpa, &elf.mf);
+        try debug_info_ni.nextMoved(gpa, &elf.mf);
         debug_info_ni.writer(gpa, &elf.mf, &di_nw);
         elf.resetNodeRelocs(debug_info_ni);
     } else unreachable;
     defer di_nw.deinit();
-    dwarf.genComptimeGlobalInner(pt, &di_nw, global, decl) catch |err| switch (err) {
+    dwarf.genComptimeGlobalInner(pt, &di_nw, global, src_inst, decl) catch |err| switch (err) {
         else => |e| return e,
         error.WriteFailed => return dwarf.reportWriteError(&di_nw),
     };
+    gi.ptr(dwarf).debug_info_size = di_nw.interface.end;
 }
 fn genComptimeGlobalInner(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     di_nw: *link.MappedFile.Node.Writer,
     global: InternPool.Nav.Index,
+    src_inst: InternPool.TrackedInst.Index,
     decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
 ) link.EmitError!void {
     const zcu = pt.zcu;
@@ -2406,6 +2793,7 @@ fn genComptimeGlobalInner(
     };
     const nav_class = nav_ty.classify(zcu);
     const parent_ty: Type = .fromInterned(ip.namespacePtr(nav.analysis.?.namespace).owner_type);
+    dwarf.resetNodeRelocs(di_nw.node);
     const di_w = &di_nw.interface;
     if (parent_ty.getCaptures(zcu).len > 0) {
         try dwarf.abbrevCode(di_nw, switch (nav_ty.toIntern()) {
@@ -2417,8 +2805,8 @@ fn genComptimeGlobalInner(
                 .fully_comptime => .decl_instance_const_fully_comptime,
             },
         });
-        try dwarf.refType(pt, di_nw, parent_ty);
-        try dwarf.secOffset(di_nw, try dwarf.getGlobalDecl(pt, global), 0);
+        try dwarf.refType(pt, di_nw, .{}, parent_ty);
+        try dwarf.ref(di_nw, try dwarf.getGlobalDecl(pt, global), .zero);
     } else {
         const parent_ni = try dwarf.getConstDecl(pt, parent_ty.toIntern());
         try dwarf.abbrevCode(di_nw, switch (nav_ty.toIntern()) {
@@ -2430,10 +2818,8 @@ fn genComptimeGlobalInner(
                 .fully_comptime => .decl_const_fully_comptime,
             },
         });
-        try dwarf.secOffset(di_nw, parent_ni, 0);
-        try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-        try di_w.writeUleb128(decl.src_column + 1);
-        try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+        try dwarf.ref(di_nw, parent_ni, .zero);
+        try dwarf.declCommon(di_nw, src_inst, decl);
         try dwarf.strx(di_nw, nav.name.toSlice(ip));
     }
     switch (nav_ty.toIntern()) {
@@ -2443,24 +2829,14 @@ fn genComptimeGlobalInner(
                 .normal => nav.fqn,
                 .@"extern", .@"export" => nav.name,
             }.toSlice(ip));
-            const type_offset = di_w.end;
-            if (nav_const)
-                try dwarf.secOffsetPlaceholder(di_w)
-            else
-                try dwarf.refType(pt, di_nw, nav_ty);
+            try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);
             try di_w.writeUleb128(nav_align.toByteUnits() orelse
                 nav_ty.abiAlignment(zcu).toByteUnits().?);
             try di_w.writeByte(@intFromBool(decl.linkage != .normal));
             if (nav_class.hasRuntimeBits()) try dwarf.blockConst(pt, di_nw, nav_val);
             if (nav_class.comptimeOnly()) try dwarf.refConst(pt, di_nw, nav_val);
-            if (nav_const) {
-                try dwarf.secOffsetFinish(di_nw, type_offset, di_nw.ni, di_w.end);
-                try dwarf.abbrevCode(di_nw, .is_const);
-                try dwarf.refType(pt, di_nw, nav_ty);
-            }
         },
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
 pub fn addConst(
@@ -2469,7 +2845,7 @@ pub fn addConst(
     val: InternPool.Index,
     addConstNode: *const fn (
         lf: *link.File,
-        ui: Unit.Index,
+        parent: ?Module.Index,
         cpi: link.ConstPool.Index,
     ) link.Error!link.MappedFile.Node.Index,
 ) link.Error!void {
@@ -2477,35 +2853,42 @@ pub fn addConst(
     const ip = &zcu.intern_pool;
     assert(@backingInt(cpi) == dwarf.consts.items.len);
     dwarf.consts.appendAssumeCapacity(.{
-        .debug_info_ni = debug_info_ni: switch (ip.indexToKey(val)) {
-            else => try addConstNode(dwarf.lf, dwarf.getUnit(zcu.root_mod), cpi),
-            .func => |func| {
-                const fi = try dwarf.getFunc(func.owner_nav);
-                break :debug_info_ni fi.get(dwarf).debug_info_ni.unwrap().?;
-            },
-            .@"extern" => |@"extern"| {
-                const gi = try dwarf.getGlobal(@"extern".owner_nav);
-                break :debug_info_ni gi.get(dwarf).debug_info_ni.unwrap().?;
-            },
-            .struct_type, .union_type, .enum_type, .opaque_type => |_, tag| {
-                if (switch (tag) {
-                    else => unreachable,
-                    .struct_type => ip.loadStructType(val).name_nav,
-                    .union_type => ip.loadUnionType(val).name_nav,
-                    .enum_type => ip.loadEnumType(val).name_nav,
-                    .opaque_type => ip.loadOpaqueType(val).name_nav,
-                }.unwrap()) |name_nav| {
-                    const name_gi = try dwarf.getGlobal(name_nav);
-                    break :debug_info_ni name_gi.get(dwarf).debug_info_ni.unwrap().?;
-                }
-                const mod = zcu.fileByIndex(
-                    Type.fromInterned(val).typeDeclInstAllowGeneratedTag(zcu).?.resolveFile(ip),
-                ).mod.?;
-                assert(!mod.strip);
-                break :debug_info_ni try addConstNode(dwarf.lf, dwarf.getUnit(mod), cpi);
-            },
-        }.toOptional(),
+        .debug_info_ni = .none,
+        .debug_info_first_target_reloc = .none,
+        .debug_info_first_reloc = .none,
+        .debug_info_size = 0,
     });
+    const debug_info_ni = switch (ip.indexToKey(val)) {
+        else => try addConstNode(dwarf.lf, null, cpi),
+        .func => |func| debug_info_ni: {
+            const fi = try dwarf.getFunc(func.owner_nav);
+            break :debug_info_ni fi.ptr(dwarf).debug_info_ni.unwrap().?;
+        },
+        .@"extern" => |@"extern"| debug_info_ni: {
+            const gi = try dwarf.getGlobal(@"extern".owner_nav);
+            break :debug_info_ni gi.ptr(dwarf).debug_info_ni.unwrap().?;
+        },
+        .struct_type, .union_type, .enum_type, .opaque_type => |_, tag| debug_info_ni: {
+            if (switch (tag) {
+                else => unreachable,
+                .struct_type => ip.loadStructType(val).name_nav,
+                .union_type => ip.loadUnionType(val).name_nav,
+                .enum_type => ip.loadEnumType(val).name_nav,
+                .opaque_type => ip.loadOpaqueType(val).name_nav,
+            }.unwrap()) |name_nav| {
+                const name_gi = try dwarf.getGlobal(name_nav);
+                break :debug_info_ni name_gi.ptr(dwarf).debug_info_ni.unwrap().?;
+            }
+            const zig_module = zcu.fileByIndex(
+                Type.fromInterned(val).typeDeclInstAllowGeneratedTag(zcu).?.resolveFile(ip),
+            ).mod.?;
+            assert(!zig_module.strip);
+            break :debug_info_ni try addConstNode(dwarf.lf, dwarf.getModule(zig_module), cpi);
+        },
+    };
+    const const_ptr = Const.ptr(cpi, dwarf);
+    assert(const_ptr.debug_info_ni == .none);
+    const_ptr.debug_info_ni = .wrap(debug_info_ni);
 }
 
 pub fn updateConst(
@@ -2531,6 +2914,7 @@ fn updateConstInner(
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
+    dwarf.resetNodeRelocs(di_nw.node);
     const di_w = &di_nw.interface;
     switch (ip.indexToKey(@"const")) {
         .int_type => |int_type| {
@@ -2549,85 +2933,64 @@ fn updateConstInner(
             try di_w.writeUleb128(ty.abiAlignment(zcu).toByteUnits().?);
         },
         .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
-            .one, .many, .c => {
-                const name = try zcu.gpa.print("{f}", .{Type.fromInterned(@"const").fmt(zcu)});
-                defer zcu.gpa.free(name);
+            .one, .many, .c => |ptr_size| {
                 try dwarf.abbrevCode(di_nw, switch (ptr_type.sentinel) {
                     .none => .ptr_type,
                     else => .ptr_sentinel_type,
                 });
-                try dwarf.strx(di_nw, name);
+                try di_w.writeByte(@backingInt(ptr_size));
                 switch (ptr_type.sentinel) {
                     .none => {},
                     else => |sentinel| try dwarf.blockConst(pt, di_nw, .fromInterned(sentinel)),
                 }
-                try di_w.writeByte(@backingInt(ptr_type.flags.address_space));
-                if (ptr_type.flags.alignment.toByteUnits()) |a| {
-                    const type_offset = di_w.end;
-                    try dwarf.secOffsetPlaceholder(di_w);
-                    try dwarf.secOffsetFinish(di_nw, type_offset, di_nw.ni, di_w.end);
-                    try dwarf.abbrevCode(di_nw, .is_aligned);
-                    try di_w.writeUleb128(a);
-                }
-                if (ptr_type.flags.is_const) {
-                    const type_offset = di_w.end;
-                    try dwarf.secOffsetPlaceholder(di_w);
-                    try dwarf.secOffsetFinish(di_nw, type_offset, di_nw.ni, di_w.end);
-                    try dwarf.abbrevCode(di_nw, .is_const);
-                }
-                if (ptr_type.flags.is_volatile) {
-                    const type_offset = di_w.end;
-                    try dwarf.secOffsetPlaceholder(di_w);
-                    try dwarf.secOffsetFinish(di_nw, type_offset, di_nw.ni, di_w.end);
-                    try dwarf.abbrevCode(di_nw, .is_volatile);
-                }
-                try dwarf.refType(pt, di_nw, .fromInterned(ptr_type.child));
+                try di_w.writeAll(&.{
+                    @backingInt(ptr_type.flags.address_space),
+                    @intFromBool(ptr_type.flags.is_allowzero),
+                });
+                try dwarf.refType(pt, di_nw, .{
+                    .@"align" = ptr_type.flags.alignment,
+                    .@"const" = ptr_type.flags.is_const,
+                    .@"volatile" = ptr_type.flags.is_volatile,
+                }, .fromInterned(ptr_type.child));
             },
             .slice => {
                 const ty: Type = .fromInterned(@"const");
-                const name = try zcu.gpa.print("{f}", .{ty.fmt(zcu)});
-                defer zcu.gpa.free(name);
                 try dwarf.abbrevCode(di_nw, .generated_struct_type);
-                try dwarf.strx(di_nw, name);
                 try di_w.writeUleb128(ty.abiSize(zcu));
                 try di_w.writeUleb128(ty.abiAlignment(zcu).toByteUnits().?);
                 try dwarf.abbrevCode(di_nw, .generated_field);
                 try dwarf.strx(di_nw, "ptr");
                 const ptr_field_ty = ty.slicePtrFieldType(zcu);
-                try dwarf.refType(pt, di_nw, ptr_field_ty);
+                try dwarf.refType(pt, di_nw, .{}, ptr_field_ty);
                 try di_w.writeUleb128(0);
                 try dwarf.abbrevCode(di_nw, .generated_field);
                 try dwarf.strx(di_nw, "len");
                 const len_field_ty: Type = .usize;
-                try dwarf.refType(pt, di_nw, len_field_ty);
-                try di_w.writeUleb128(len_field_ty.abiAlignment(zcu).forward(ptr_field_ty.abiSize(zcu)));
+                try dwarf.refType(pt, di_nw, .{}, len_field_ty);
+                try di_w.writeUleb128(
+                    len_field_ty.abiAlignment(zcu).forward(ptr_field_ty.abiSize(zcu)),
+                );
                 try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             },
         },
         .array_type => |array_type| {
-            const name = try zcu.gpa.print("{f}", .{Type.fromInterned(@"const").fmt(zcu)});
-            defer zcu.gpa.free(name);
             try dwarf.abbrevCode(
                 di_nw,
                 if (array_type.sentinel == .none) .array_type else .array_sentinel_type,
             );
-            try dwarf.strx(di_nw, name);
             if (array_type.sentinel != .none)
                 try dwarf.blockConst(pt, di_nw, .fromInterned(array_type.sentinel));
-            try dwarf.refType(pt, di_nw, .fromInterned(array_type.child));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(array_type.child));
             try dwarf.abbrevCode(di_nw, .array_len);
-            try dwarf.refType(pt, di_nw, .usize);
+            try dwarf.refType(pt, di_nw, .{}, .usize);
             try di_w.writeUleb128(array_type.len);
             try di_w.writeUleb128(@backingInt(AbbrevCode.null));
         },
         .vector_type => |vector_type| {
-            const name = try zcu.gpa.print("{f}", .{Type.fromInterned(@"const").fmt(zcu)});
-            defer zcu.gpa.free(name);
             try dwarf.abbrevCode(di_nw, .vector_type);
-            try dwarf.strx(di_nw, name);
-            try dwarf.refType(pt, di_nw, .fromInterned(vector_type.child));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(vector_type.child));
             try dwarf.abbrevCode(di_nw, .array_len);
-            try dwarf.refType(pt, di_nw, .usize);
+            try dwarf.refType(pt, di_nw, .{}, .usize);
             try di_w.writeUleb128(vector_type.len);
             try di_w.writeUleb128(@backingInt(AbbrevCode.null));
         },
@@ -2635,45 +2998,40 @@ fn updateConstInner(
             const opt_ty: Type = .fromInterned(@"const");
             const opt_child_ty: Type = .fromInterned(opt_child_type_index);
             const opt_repr = optRepr(opt_child_ty, zcu);
-            const name = try zcu.gpa.print("{f}", .{opt_ty.fmt(zcu)});
-            defer zcu.gpa.free(name);
             try dwarf.abbrevCode(di_nw, .generated_union_type);
-            try dwarf.strx(di_nw, name);
             try di_w.writeUleb128(opt_ty.abiSize(zcu));
             try di_w.writeUleb128(opt_ty.abiAlignment(zcu).toByteUnits().?);
             switch (opt_repr) {
                 .opv_null => {
                     try dwarf.abbrevCode(di_nw, .generated_field);
                     try dwarf.strx(di_nw, "null");
-                    try dwarf.refType(pt, di_nw, .null);
+                    try dwarf.refType(pt, di_nw, .{}, .null);
                     try di_w.writeUleb128(0);
                 },
                 .unpacked, .error_set, .pointer => {
                     try dwarf.abbrevCode(di_nw, .tagged_union);
-                    const discr_offset = di_w.end;
-                    try dwarf.secOffsetPlaceholder(di_w);
+                    try dwarf.ref(di_nw, di_nw.node, .offset_plus_ref_size);
                     {
-                        try dwarf.secOffsetFinish(di_nw, discr_offset, di_nw.ni, di_w.end);
                         try dwarf.abbrevCode(di_nw, .generated_field);
                         try dwarf.strx(di_nw, "has_value");
                         switch (opt_repr) {
                             .opv_null => unreachable,
                             .unpacked => {
-                                try dwarf.refType(pt, di_nw, .bool);
+                                try dwarf.refType(pt, di_nw, .{}, .bool);
                                 try di_w.writeUleb128(if (opt_child_ty.hasRuntimeBits(zcu))
                                     opt_child_ty.abiSize(zcu)
                                 else
                                     0);
                             },
                             .error_set => {
-                                try dwarf.refType(pt, di_nw, try pt.intType(
+                                try dwarf.refType(pt, di_nw, .{}, try pt.intType(
                                     .unsigned,
                                     zcu.errorSetBits(),
                                 ));
                                 try di_w.writeUleb128(0);
                             },
                             .pointer => {
-                                try dwarf.refType(pt, di_nw, .usize);
+                                try dwarf.refType(pt, di_nw, .{}, .usize);
                                 try di_w.writeUleb128(0);
                             },
                         }
@@ -2684,7 +3042,7 @@ fn updateConstInner(
                         {
                             try dwarf.abbrevCode(di_nw, .generated_field);
                             try dwarf.strx(di_nw, "null");
-                            try dwarf.refType(pt, di_nw, .null);
+                            try dwarf.refType(pt, di_nw, .{}, .null);
                             try di_w.writeUleb128(0);
                         }
                         try di_w.writeUleb128(@backingInt(AbbrevCode.null));
@@ -2693,7 +3051,7 @@ fn updateConstInner(
                         {
                             try dwarf.abbrevCode(di_nw, .generated_field);
                             try dwarf.strx(di_nw, "?");
-                            try dwarf.refType(pt, di_nw, opt_child_ty);
+                            try dwarf.refType(pt, di_nw, .{}, opt_child_ty);
                             try di_w.writeUleb128(0);
                         }
                         try di_w.writeUleb128(@backingInt(AbbrevCode.null));
@@ -2715,11 +3073,7 @@ fn updateConstInner(
                     codegen.errUnionPayloadOffset(eu_payload_ty, zcu),
                 },
             };
-            const name = try zcu.gpa.print("{f}", .{eu_ty.fmt(zcu)});
-            defer zcu.gpa.free(name);
-
             try dwarf.abbrevCode(di_nw, .generated_union_type);
-            try dwarf.strx(di_nw, name);
             if (error_union_type.error_set_type != .generic_poison_type and
                 error_union_type.payload_type != .generic_poison_type)
             {
@@ -2731,13 +3085,11 @@ fn updateConstInner(
             }
             {
                 try dwarf.abbrevCode(di_nw, .tagged_union);
-                const discr_offset = di_w.end;
-                try dwarf.secOffsetPlaceholder(di_w);
+                try dwarf.ref(di_nw, di_nw.node, .offset_plus_ref_size);
                 {
-                    try dwarf.secOffsetFinish(di_nw, discr_offset, di_nw.ni, di_w.end);
                     try dwarf.abbrevCode(di_nw, .generated_field);
                     try dwarf.strx(di_nw, "is_error");
-                    try dwarf.refType(pt, di_nw, try pt.intType(.unsigned, zcu.errorSetBits()));
+                    try dwarf.refType(pt, di_nw, .{}, try pt.intType(.unsigned, zcu.errorSetBits()));
                     try di_w.writeUleb128(eu_error_set_offset);
 
                     try dwarf.abbrevCode(di_nw, .tagged_union_field);
@@ -2746,7 +3098,7 @@ fn updateConstInner(
                     {
                         try dwarf.abbrevCode(di_nw, .generated_field);
                         try dwarf.strx(di_nw, "value");
-                        try dwarf.refType(pt, di_nw, eu_payload_ty);
+                        try dwarf.refType(pt, di_nw, .{}, eu_payload_ty);
                         try di_w.writeUleb128(eu_payload_offset);
                     }
                     try di_w.writeUleb128(@backingInt(AbbrevCode.null));
@@ -2755,7 +3107,7 @@ fn updateConstInner(
                     {
                         try dwarf.abbrevCode(di_nw, .generated_field);
                         try dwarf.strx(di_nw, "error");
-                        try dwarf.refType(pt, di_nw, eu_error_set_ty);
+                        try dwarf.refType(pt, di_nw, .{}, eu_error_set_ty);
                         try di_w.writeUleb128(eu_error_set_offset);
                     }
                     try di_w.writeUleb128(@backingInt(AbbrevCode.null));
@@ -2829,7 +3181,7 @@ fn updateConstInner(
                 else
                     .generated_empty_enum_type);
                 try dwarf.strx(di_nw, "anyerror");
-                try dwarf.refType(pt, di_nw, try pt.intType(.unsigned, zcu.errorSetBits()));
+                try dwarf.refType(pt, di_nw, .{}, try pt.intType(.unsigned, zcu.errorSetBits()));
                 for (global_error_set_names, 1..) |err_name, err_value| {
                     try dwarf.abbrevCode(di_nw, .enum_field);
                     try di_w.writeUleb128(DW.FORM.udata);
@@ -2842,15 +3194,11 @@ fn updateConstInner(
         },
         .tuple_type => |tuple_type| {
             const ty: Type = .fromInterned(@"const");
-            const name = try zcu.gpa.print("{f}", .{ty.fmt(zcu)});
-            defer zcu.gpa.free(name);
             if (tuple_type.types.len == 0) {
                 try dwarf.abbrevCode(di_nw, .generated_empty_struct_type);
-                try dwarf.strx(di_nw, name);
                 try di_w.writeByte(@intFromBool(false));
             } else {
                 try dwarf.abbrevCode(di_nw, .generated_struct_type);
-                try dwarf.strx(di_nw, name);
                 try di_w.writeUleb128(ty.abiSize(zcu));
                 try di_w.writeUleb128(ty.abiAlignment(zcu).toByteUnits().?);
                 var field_byte_offset: u64 = 0;
@@ -2874,7 +3222,7 @@ fn updateConstInner(
                     try dwarf.strx(di_nw, std.mem.print(&field_name_buf, "{d}", .{
                         field_index,
                     }) catch unreachable);
-                    try dwarf.refType(pt, di_nw, field_ty);
+                    try dwarf.refType(pt, di_nw, .{}, field_ty);
                     if (comptime_value == .none) {
                         const field_align = field_ty.abiAlignment(zcu);
                         field_byte_offset = field_align.forward(field_byte_offset);
@@ -2892,16 +3240,15 @@ fn updateConstInner(
         },
         .struct_type => {
             const loaded_struct = ip.loadStructType(@"const");
-            const src_inst = loaded_struct.zir_index.resolveFull(ip).?;
-            const zf = zcu.fileByIndex(src_inst.file);
+            const resolved_src_inst = loaded_struct.zir_index.resolveFull(ip).?;
+            const zf = zcu.fileByIndex(resolved_src_inst.file);
             const is_empty = loaded_struct.captures.len == 0 and loaded_struct.field_types.len == 0;
-            if (src_inst.inst == .main_struct_inst) {
+            if (resolved_src_inst.inst == .main_struct_inst) {
                 assert(loaded_struct.captures.len == 0);
-                const ui = dwarf.getUnit(zf.mod.?);
-                _, const fi = try ui.get(dwarf).getFile(zcu.gpa, ui, src_inst.file);
+                const fi = dwarf.getFileIfExists(resolved_src_inst.file).?;
                 try dwarf.abbrevCode(di_nw, switch (loaded_struct.layout) {
                     .auto => if (is_empty) .empty_file else .file,
-                    .@"extern", .@"packed" => unreachable,
+                    .@"extern", .@"bitpack" => unreachable,
                 });
                 try di_w.writeUleb128(@backingInt(fi));
                 try dwarf.strx(di_nw, loaded_struct.name.toSlice(ip));
@@ -2909,58 +3256,55 @@ fn updateConstInner(
                 try dwarf.abbrevCode(di_nw, switch (loaded_struct.name_nav) {
                     else => if (is_empty) switch (loaded_struct.layout) {
                         .auto, .@"extern" => .decl_instance_empty_struct,
-                        .@"packed" => .decl_instance_empty_packed_struct,
+                        .@"bitpack" => .decl_instance_empty_bitpack_struct,
                     } else switch (loaded_struct.layout) {
                         .auto, .@"extern" => .decl_instance_struct,
-                        .@"packed" => .decl_instance_packed_struct,
+                        .@"bitpack" => .decl_instance_bitpack_struct,
                     },
                     .none => if (is_empty) switch (loaded_struct.layout) {
                         .auto, .@"extern" => .type_decl_instance_empty_struct,
-                        .@"packed" => .type_decl_instance_empty_packed_struct,
+                        .@"bitpack" => .type_decl_instance_empty_bitpack_struct,
                     } else switch (loaded_struct.layout) {
                         .auto, .@"extern" => .type_decl_instance_struct,
-                        .@"packed" => .type_decl_instance_packed_struct,
+                        .@"bitpack" => .type_decl_instance_bitpack_struct,
                     },
                 });
-                try dwarf.refType(pt, di_nw, .fromInterned(ip.namespacePtr(
+                try dwarf.refType(pt, di_nw, .{}, .fromInterned(ip.namespacePtr(
                     ip.namespacePtr(loaded_struct.namespace).parent.unwrap().?,
                 ).owner_type));
-                try dwarf.secOffset(di_nw, try dwarf.getConstDecl(pt, @"const"), 0);
+                try dwarf.ref(di_nw, try dwarf.getConstDecl(pt, @"const"), .zero);
                 if (loaded_struct.name_nav == .none)
                     try dwarf.strx(di_nw, loaded_struct.name.toSlice(ip));
             } else if (loaded_struct.name_nav.unwrap()) |name_ni| {
                 const name_nav = ip.getNav(name_ni);
-                const decl = zf.zir.?.getDeclaration(name_nav.srcInst(ip).resolve(ip).?);
-                const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
-                    name_nav.analysis.?.namespace,
-                ).owner_type);
+                const name_src_inst = name_nav.srcInst(ip);
+                const decl = zf.zir.?.getDeclaration(name_src_inst.resolve(ip).?);
+                const parent_ty: Type =
+                    .fromInterned(ip.namespacePtr(name_nav.analysis.?.namespace).owner_type);
                 try dwarf.abbrevCode(di_nw, if (is_empty) switch (loaded_struct.layout) {
                     .auto, .@"extern" => .decl_empty_struct,
-                    .@"packed" => .decl_empty_packed_struct,
+                    .@"bitpack" => .decl_empty_bitpack_struct,
                 } else switch (loaded_struct.layout) {
                     .auto, .@"extern" => .decl_struct,
-                    .@"packed" => .decl_packed_struct,
+                    .@"bitpack" => .decl_bitpack_struct,
                 });
-                try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
-                try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                try dwarf.declCommon(di_nw, name_src_inst, &decl);
                 try dwarf.strx(di_nw, name_nav.name.toSlice(ip));
             } else {
-                const decl = zf.zir.?.getStructDecl(src_inst.inst);
+                const decl = zf.zir.?.getStructDecl(resolved_src_inst.inst);
                 const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
                     ip.namespacePtr(loaded_struct.namespace).parent.unwrap().?,
                 ).owner_type);
                 try dwarf.abbrevCode(di_nw, if (is_empty) switch (loaded_struct.layout) {
                     .auto, .@"extern" => .type_decl_empty_struct,
-                    .@"packed" => .type_decl_empty_packed_struct,
+                    .@"bitpack" => .type_decl_empty_bitpack_struct,
                 } else switch (loaded_struct.layout) {
                     .auto, .@"extern" => .type_decl_struct,
-                    .@"packed" => .type_decl_packed_struct,
+                    .@"bitpack" => .type_decl_bitpack_struct,
                 });
-                try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
+                try dwarf.ref(di_nw, parent_ni, .zero);
+                try dwarf.declSrcLoc(di_nw, loaded_struct.zir_index, decl.src_line, decl.src_column);
                 try dwarf.strx(di_nw, loaded_struct.name.toSlice(ip));
             }
             switch (loaded_struct.layout) {
@@ -3005,7 +3349,7 @@ fn updateConstInner(
                             di_nw,
                             loaded_struct.field_names.get(ip)[field_index].toSlice(ip),
                         );
-                        try dwarf.refType(pt, di_nw, field_ty);
+                        try dwarf.refType(pt, di_nw, .{}, field_ty);
                         if (!is_comptime) {
                             try di_w.writeUleb128(loaded_struct.field_offsets.get(ip)[field_index]);
                             try di_w.writeUleb128(loaded_struct.field_aligns.getOrNone(
@@ -3019,8 +3363,10 @@ fn updateConstInner(
                             try dwarf.refConst(pt, di_nw, .fromInterned(field_default));
                     }
                 },
-                .@"packed" => {
-                    try dwarf.refType(pt, di_nw, .fromInterned(loaded_struct.packed_backing_int_type));
+                .@"bitpack" => {
+                    try dwarf.refType(pt, di_nw, .{}, .fromInterned(
+                        loaded_struct.bitpack_backing_int_type,
+                    ));
                     try dwarf.genCaptures(pt, di_nw, loaded_struct.captures);
                     var field_bit_offset: u16 = 0;
                     for (0..loaded_struct.field_types.len) |field_index| {
@@ -3031,7 +3377,7 @@ fn updateConstInner(
                         );
                         const field_ty: Type =
                             .fromInterned(loaded_struct.field_types.get(ip)[field_index]);
-                        try dwarf.refType(pt, di_nw, field_ty);
+                        try dwarf.refType(pt, di_nw, .{}, field_ty);
                         try di_w.writeUleb128(field_bit_offset);
                         field_bit_offset += @intCast(field_ty.bitSize(zcu));
                     }
@@ -3049,42 +3395,40 @@ fn updateConstInner(
                 try dwarf.abbrevCode(di_nw, switch (loaded_union.name_nav) {
                     else => if (is_empty) switch (loaded_union.layout) {
                         .auto, .@"extern" => .decl_instance_empty_union,
-                        .@"packed" => .decl_instance_empty_packed_union,
+                        .@"bitpack" => .decl_instance_empty_bitpack_union,
                     } else switch (loaded_union.layout) {
                         .auto, .@"extern" => .decl_instance_union,
-                        .@"packed" => .decl_instance_packed_union,
+                        .@"bitpack" => .decl_instance_bitpack_union,
                     },
                     .none => if (is_empty) switch (loaded_union.layout) {
                         .auto, .@"extern" => .type_decl_instance_empty_union,
-                        .@"packed" => .type_decl_instance_empty_packed_union,
+                        .@"bitpack" => .type_decl_instance_empty_bitpack_union,
                     } else switch (loaded_union.layout) {
                         .auto, .@"extern" => .type_decl_instance_union,
-                        .@"packed" => .type_decl_instance_packed_union,
+                        .@"bitpack" => .type_decl_instance_bitpack_union,
                     },
                 });
-                try dwarf.refType(pt, di_nw, .fromInterned(ip.namespacePtr(
+                try dwarf.refType(pt, di_nw, .{}, .fromInterned(ip.namespacePtr(
                     ip.namespacePtr(loaded_union.namespace).parent.unwrap().?,
                 ).owner_type));
-                try dwarf.secOffset(di_nw, try dwarf.getConstDecl(pt, @"const"), 0);
+                try dwarf.ref(di_nw, try dwarf.getConstDecl(pt, @"const"), .zero);
                 if (loaded_union.name_nav == .none)
                     try dwarf.strx(di_nw, loaded_union.name.toSlice(ip));
             } else if (loaded_union.name_nav.unwrap()) |name_ni| {
                 const name_nav = ip.getNav(name_ni);
-                const decl = zf.zir.?.getDeclaration(name_nav.srcInst(ip).resolve(ip).?);
-                const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
-                    name_nav.analysis.?.namespace,
-                ).owner_type);
+                const name_src_inst = name_nav.srcInst(ip);
+                const decl = zf.zir.?.getDeclaration(name_src_inst.resolve(ip).?);
+                const parent_ty: Type =
+                    .fromInterned(ip.namespacePtr(name_nav.analysis.?.namespace).owner_type);
                 try dwarf.abbrevCode(di_nw, if (is_empty) switch (loaded_union.layout) {
                     .auto, .@"extern" => .decl_empty_union,
-                    .@"packed" => .decl_empty_packed_union,
+                    .@"bitpack" => .decl_empty_bitpack_union,
                 } else switch (loaded_union.layout) {
                     .auto, .@"extern" => .decl_union,
-                    .@"packed" => .decl_packed_union,
+                    .@"bitpack" => .decl_bitpack_union,
                 });
-                try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
-                try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                try dwarf.declCommon(di_nw, name_src_inst, &decl);
                 try dwarf.strx(di_nw, name_nav.name.toSlice(ip));
             } else {
                 const decl = zf.zir.?.getUnionDecl(loaded_union.zir_index.resolve(ip).?);
@@ -3093,14 +3437,13 @@ fn updateConstInner(
                 ).owner_type);
                 try dwarf.abbrevCode(di_nw, if (is_empty) switch (loaded_union.layout) {
                     .auto, .@"extern" => .type_decl_empty_union,
-                    .@"packed" => .type_decl_empty_packed_union,
+                    .@"bitpack" => .type_decl_empty_bitpack_union,
                 } else switch (loaded_union.layout) {
                     .auto, .@"extern" => .type_decl_union,
-                    .@"packed" => .type_decl_packed_union,
+                    .@"bitpack" => .type_decl_bitpack_union,
                 });
-                try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
+                try dwarf.ref(di_nw, parent_ni, .zero);
+                try dwarf.declSrcLoc(di_nw, loaded_union.zir_index, decl.src_line, decl.src_column);
                 try dwarf.strx(di_nw, loaded_union.name.toSlice(ip));
             }
             switch (loaded_union.layout) {
@@ -3111,13 +3454,13 @@ fn updateConstInner(
                     try dwarf.genCaptures(pt, di_nw, loaded_union.captures);
                     if (loaded_union.has_runtime_tag) {
                         try dwarf.abbrevCode(di_nw, .tagged_union);
-                        const discr_offset = di_w.end;
-                        try dwarf.secOffsetPlaceholder(di_w);
+                        try dwarf.ref(di_nw, di_nw.node, .offset_plus_ref_size);
                         {
-                            try dwarf.secOffsetFinish(di_nw, discr_offset, di_nw.ni, di_w.end);
                             try dwarf.abbrevCode(di_nw, .generated_field);
                             try dwarf.strx(di_nw, "tag");
-                            try dwarf.refType(pt, di_nw, .fromInterned(loaded_union.enum_tag_type));
+                            try dwarf.refType(pt, di_nw, .{}, .fromInterned(
+                                loaded_union.enum_tag_type,
+                            ));
                             try di_w.writeUleb128(union_layout.tagOffset());
 
                             for (0..loaded_union.field_types.len) |field_index| {
@@ -3131,7 +3474,7 @@ fn updateConstInner(
                                     );
                                     const field_ty: Type =
                                         .fromInterned(loaded_union.field_types.get(ip)[field_index]);
-                                    try dwarf.refType(pt, di_nw, field_ty);
+                                    try dwarf.refType(pt, di_nw, .{}, field_ty);
                                     try di_w.writeUleb128(union_layout.payloadOffset());
                                     try di_w.writeUleb128(loaded_union.field_aligns.getOrNone(
                                         ip,
@@ -3153,7 +3496,7 @@ fn updateConstInner(
                         );
                         const field_ty: Type =
                             .fromInterned(loaded_union.field_types.get(ip)[field_index]);
-                        try dwarf.refType(pt, di_nw, field_ty);
+                        try dwarf.refType(pt, di_nw, .{}, field_ty);
                         try di_w.writeUleb128(0);
                         try di_w.writeUleb128(loaded_union.field_aligns.getOrNone(
                             ip,
@@ -3164,15 +3507,17 @@ fn updateConstInner(
                             field_ty.abiAlignment(zcu).toByteUnits().?);
                     }
                 },
-                .@"packed" => {
-                    try dwarf.refType(pt, di_nw, .fromInterned(loaded_union.packed_backing_int_type));
+                .@"bitpack" => {
+                    try dwarf.refType(pt, di_nw, .{}, .fromInterned(
+                        loaded_union.bitpack_backing_int_type,
+                    ));
                     for (0..loaded_union.field_types.len) |field_index| {
                         try dwarf.abbrevCode(di_nw, .packed_field);
                         try dwarf.strx(
                             di_nw,
                             loaded_tag.field_names.get(ip)[field_index].toSlice(ip),
                         );
-                        try dwarf.refType(pt, di_nw, .fromInterned(
+                        try dwarf.refType(pt, di_nw, .{}, .fromInterned(
                             loaded_union.field_types.get(ip)[field_index],
                         ));
                         try di_w.writeUleb128(0);
@@ -3186,7 +3531,8 @@ fn updateConstInner(
             const is_empty = loaded_enum.captures.len == 0 and loaded_enum.field_names.len == 0;
             switch (loaded_enum.owner_union) {
                 .none => {
-                    const zfi = loaded_enum.zir_index.unwrap().?.resolveFile(ip);
+                    const src_inst = loaded_enum.zir_index.unwrap().?;
+                    const zfi = src_inst.resolveFile(ip);
                     const zf = zcu.fileByIndex(zfi);
                     const zir = &zf.zir.?;
                     if (loaded_enum.captures.len > 0 or loaded_enum.is_reified) {
@@ -3197,29 +3543,27 @@ fn updateConstInner(
                             else
                                 .type_decl_instance_enum,
                         });
-                        try dwarf.refType(pt, di_nw, .fromInterned(ip.namespacePtr(
+                        try dwarf.refType(pt, di_nw, .{}, .fromInterned(ip.namespacePtr(
                             ip.namespacePtr(loaded_enum.namespace).parent.unwrap().?,
                         ).owner_type));
-                        try dwarf.secOffset(di_nw, try dwarf.getConstDecl(pt, @"const"), 0);
+                        try dwarf.ref(di_nw, try dwarf.getConstDecl(pt, @"const"), .zero);
                         if (loaded_enum.name_nav == .none)
                             try dwarf.strx(di_nw, loaded_enum.name.toSlice(ip));
                     } else if (loaded_enum.name_nav.unwrap()) |name_ni| {
                         const name_nav = ip.getNav(name_ni);
-                        const decl = zir.getDeclaration(name_nav.srcInst(ip).resolve(ip).?);
-                        const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
-                            name_nav.analysis.?.namespace,
-                        ).owner_type);
+                        const name_src_inst = name_nav.srcInst(ip);
+                        const decl = zir.getDeclaration(name_src_inst.resolve(ip).?);
+                        const parent_ty: Type =
+                            .fromInterned(ip.namespacePtr(name_nav.analysis.?.namespace).owner_type);
                         try dwarf.abbrevCode(
                             di_nw,
                             if (is_empty) .decl_empty_enum else .decl_enum,
                         );
-                        try dwarf.secOffset(di_nw, parent_ni, 0);
-                        try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                        try di_w.writeUleb128(decl.src_column + 1);
-                        try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                        try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                        try dwarf.declCommon(di_nw, name_src_inst, &decl);
                         try dwarf.strx(di_nw, name_nav.name.toSlice(ip));
                     } else {
-                        const decl = zir.getEnumDecl(loaded_enum.zir_index.unwrap().?.resolve(ip).?);
+                        const decl = zir.getEnumDecl(src_inst.resolve(ip).?);
                         const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
                             ip.namespacePtr(loaded_enum.namespace).parent.unwrap().?,
                         ).owner_type);
@@ -3227,21 +3571,20 @@ fn updateConstInner(
                             di_nw,
                             if (is_empty) .type_decl_empty_enum else .type_decl_enum,
                         );
-                        try dwarf.secOffset(di_nw, parent_ni, 0);
-                        try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                        try di_w.writeUleb128(decl.src_column + 1);
+                        try dwarf.ref(di_nw, parent_ni, .zero);
+                        try dwarf.declSrcLoc(di_nw, src_inst, decl.src_line, decl.src_column);
                         try dwarf.strx(di_nw, loaded_enum.name.toSlice(ip));
                     }
                 },
-                else => {
+                else => |owner_union| {
                     try dwarf.abbrevCode(
                         di_nw,
-                        if (is_empty) .generated_empty_enum_type else .generated_enum_type,
+                        if (is_empty) .generated_empty_tag_type else .generated_tag_type,
                     );
-                    try dwarf.strx(di_nw, loaded_enum.fqn.toSlice(ip));
+                    try dwarf.refType(pt, di_nw, .{}, .fromInterned(owner_union));
                 },
             }
-            try dwarf.refType(pt, di_nw, .fromInterned(loaded_enum.int_tag_type));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(loaded_enum.int_tag_type));
             try dwarf.genCaptures(pt, di_nw, loaded_enum.captures);
             for (0..loaded_enum.field_names.len) |field_index| {
                 try dwarf.abbrevCode(di_nw, .enum_field);
@@ -3255,10 +3598,7 @@ fn updateConstInner(
         .spirv_type => unreachable,
         .func_type => |func_type| {
             const is_empty = func_type.param_types.len == 0 and !func_type.is_var_args;
-            const name = try zcu.gpa.print("{f}", .{Type.fromInterned(@"const").fmt(zcu)});
-            defer zcu.gpa.free(name);
             try dwarf.abbrevCode(di_nw, if (is_empty) .empty_func_type else .func_type);
-            try dwarf.strx(di_nw, name);
             const cc: DW.CC = cc: {
                 if (zcu.getTarget().cCallingConvention()) |cc| {
                     if (@as(std.lang.CallingConvention.Tag, cc) == func_type.cc) {
@@ -3276,6 +3616,7 @@ fn updateConstInner(
                     .x86_64_vectorcall => .LLVM_vectorcall,
                     .x86_sysv, .x86_win, .x86_mingw => .normal,
                     .x86_64_preserve_none => .LLVM_PreserveNone,
+                    .x86_64_preserve_most => .LLVM_PreserveMost,
                     .x86_stdcall => .BORLAND_stdcall,
                     .x86_fastcall => .BORLAND_msfastcall,
                     .x86_thiscall => .BORLAND_thiscall,
@@ -3290,6 +3631,7 @@ fn updateConstInner(
                     .aarch64_vfabi => .LLVM_AAPCS,
                     .aarch64_vfabi_sve => .LLVM_AAPCS,
                     .aarch64_preserve_none => .LLVM_PreserveNone,
+                    .aarch64_preserve_most => .LLVM_PreserveMost,
 
                     .arm_aapcs => .LLVM_AAPCS,
                     .arm_aapcs_vfp => .LLVM_AAPCS_VFP,
@@ -3329,10 +3671,10 @@ fn updateConstInner(
                 };
             };
             try di_w.writeByte(@backingInt(cc));
-            try dwarf.refType(pt, di_nw, .fromInterned(func_type.return_type));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(func_type.return_type));
             for (0..func_type.param_types.len) |param_index| {
                 try dwarf.abbrevCode(di_nw, .unnamed_param);
-                try dwarf.refType(pt, di_nw, .fromInterned(
+                try dwarf.refType(pt, di_nw, .{}, .fromInterned(
                     func_type.param_types.get(ip)[param_index],
                 ));
             }
@@ -3340,14 +3682,11 @@ fn updateConstInner(
             if (!is_empty) try di_w.writeUleb128(@backingInt(AbbrevCode.null));
         },
         .error_set_type => |error_set_type| {
-            const name = try zcu.gpa.print("{f}", .{Type.fromInterned(@"const").fmt(zcu)});
-            defer zcu.gpa.free(name);
-            try dwarf.abbrevCode(
-                di_nw,
-                if (error_set_type.names.len > 0) .generated_enum_type else .generated_empty_enum_type,
-            );
-            try dwarf.strx(di_nw, name);
-            try dwarf.refType(pt, di_nw, try pt.intType(.unsigned, zcu.errorSetBits()));
+            try dwarf.abbrevCode(di_nw, if (error_set_type.names.len > 0)
+                .generated_error_set_type
+            else
+                .generated_empty_error_set_type);
+            try dwarf.refType(pt, di_nw, .{}, try pt.intType(.unsigned, zcu.errorSetBits()));
             for (0..error_set_type.names.len) |field_index| {
                 const field_name = error_set_type.names.get(ip)[field_index];
                 try dwarf.abbrevCode(di_nw, .enum_field);
@@ -3358,14 +3697,11 @@ fn updateConstInner(
             if (error_set_type.names.len > 0) try di_w.writeUleb128(@backingInt(AbbrevCode.null));
         },
         .inferred_error_set_type => |func| {
-            const name = try zcu.gpa.print("{f}", .{Type.fromInterned(@"const").fmt(zcu)});
-            defer zcu.gpa.free(name);
             try dwarf.abbrevCode(di_nw, .inferred_error_set_type);
-            try dwarf.strx(di_nw, name);
-            try dwarf.refType(pt, di_nw, switch (ies: {
+            try dwarf.refType(pt, di_nw, .{}, switch (ies: {
                 const fi = dwarf.getFuncIfExists(ip.indexToKey(func).func.owner_nav) orelse
                     break :ies .none;
-                break :ies switch (fi.get(dwarf).state) {
+                break :ies switch (fi.ptr(dwarf).state) {
                     .unresolved => .none,
                     .resolved => ip.funcIesResolvedUnordered(func),
                 };
@@ -3377,25 +3713,25 @@ fn updateConstInner(
 
         .undef => |ty| {
             try dwarf.abbrevCode(di_nw, .undefined_comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(ty));
         },
         .simple_value => |simple_value| switch (simple_value) {
-            .void => unreachable, // opv state
+            .void => unreachable, // opv
+            .null => {
+                try dwarf.abbrevCode(di_nw, .undefined_comptime_value);
+                try dwarf.refType(pt, di_nw, .{}, .null);
+            },
             .true, .false => unreachable, // runtime bits
             .@"unreachable" => unreachable, // not a value
-            .null => {
-                // TODO: proper representation for this
-                try dwarf.abbrevCode(di_nw, .undefined_comptime_value);
-                try dwarf.refType(pt, di_nw, .null);
-            },
         },
         .@"extern" => unreachable,
         .func => |func| {
             const func_type = ip.indexToKey(func.ty).func_type;
             const nav = ip.getNav(func.owner_nav);
-            const inst_info = nav.srcInst(ip).resolveFull(ip).?;
-            const zir = &zcu.fileByIndex(inst_info.file).zir.?;
-            const decl = zir.getDeclaration(inst_info.inst);
+            const src_inst = nav.srcInst(ip);
+            const resolved_src_inst = src_inst.resolveFull(ip).?;
+            const zir = &zcu.fileByIndex(resolved_src_inst.file).zir.?;
+            const decl = zir.getDeclaration(resolved_src_inst.inst);
             const is_empty = func_type.param_types.len == 0 and !func_type.is_var_args;
             const parent_ty: Type = .fromInterned(ip.namespacePtr(nav.analysis.?.namespace).owner_type);
             if (func.generic_owner != .none or parent_ty.getCaptures(zcu).len > 0) {
@@ -3403,20 +3739,18 @@ fn updateConstInner(
                     di_nw,
                     if (is_empty) .decl_instance_empty_func_generic else .decl_instance_func_generic,
                 );
-                try dwarf.refType(pt, di_nw, parent_ty);
-                try dwarf.secOffset(di_nw, try dwarf.getConstDecl(pt, @"const"), 0);
+                try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                try dwarf.ref(di_nw, try dwarf.getConstDecl(pt, @"const"), .zero);
             } else {
                 try dwarf.abbrevCode(
                     di_nw,
                     if (is_empty) .decl_empty_func_generic else .decl_func_generic,
                 );
-                try dwarf.refType(pt, di_nw, parent_ty);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
-                try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                try dwarf.refType(pt, di_nw, .{}, parent_ty);
+                try dwarf.declCommon(di_nw, src_inst, &decl);
                 try dwarf.strx(di_nw, nav.name.toSlice(ip));
             }
-            try dwarf.refType(pt, di_nw, .fromInterned(func_type.return_type));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(func_type.return_type));
             for (
                 zir.getParamBody(func.zir_body_inst.resolve(ip).?)[0..func_type.param_types.len],
                 func_type.param_types.get(&zcu.intern_pool),
@@ -3428,7 +3762,7 @@ fn updateConstInner(
                         try dwarf.strx(di_nw, zir.nullTerminatedString(param_name));
                     },
                 }
-                try dwarf.refType(pt, di_nw, .fromInterned(param_ty));
+                try dwarf.refType(pt, di_nw, .{}, .fromInterned(param_ty));
             }
             if (func_type.is_var_args) try dwarf.abbrevCode(di_nw, .is_var_args);
             if (!is_empty) try di_w.writeUleb128(@backingInt(AbbrevCode.null));
@@ -3436,18 +3770,18 @@ fn updateConstInner(
         .int => |int| {
             var big_int_space: Value.BigIntSpace = undefined;
             try dwarf.abbrevCode(di_nw, .comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(int.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(int.ty));
             try dwarf.bigIntConstValue(
                 di_w,
                 .fromInterned(int.ty),
                 Value.fromInterned(@"const").toBigInt(&big_int_space, zcu),
             );
         },
-        .bitpack => |bitpack| {
+        .@"bitpack" => |@"bitpack"| {
             var big_int_space: Value.BigIntSpace = undefined;
-            const backing_int_val: Value = .fromInterned(bitpack.backing_int_val);
+            const backing_int_val: Value = .fromInterned(@"bitpack".backing_int_val);
             try dwarf.abbrevCode(di_nw, .comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(bitpack.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(@"bitpack".ty));
             try dwarf.bigIntConstValue(
                 di_w,
                 backing_int_val.typeOf(zcu),
@@ -3456,13 +3790,13 @@ fn updateConstInner(
         },
         .err => |err| {
             try dwarf.abbrevCode(di_nw, .comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(err.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(err.ty));
             try di_w.writeUleb128(DW.FORM.udata);
             try di_w.writeUleb128(try pt.getErrorValue(err.name));
         },
         .error_union => |error_union| {
             try dwarf.abbrevCode(di_nw, .aggregate_undefined_comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(error_union.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(error_union.ty));
             var err_buf: [4]u8 = undefined;
             const err_bytes = err_buf[0..@divCeil(zcu.errorSetBits(), 8)];
             const err_val = switch (error_union.val) {
@@ -3514,7 +3848,7 @@ fn updateConstInner(
         },
         .enum_literal => |enum_literal| {
             try dwarf.abbrevCode(di_nw, .comptime_value);
-            try dwarf.refType(pt, di_nw, .enum_literal);
+            try dwarf.refType(pt, di_nw, .{}, .enum_literal);
             try di_w.writeUleb128(DW.FORM.strx);
             try dwarf.strx(di_nw, enum_literal.toSlice(ip));
         },
@@ -3522,7 +3856,7 @@ fn updateConstInner(
             var big_int_space: Value.BigIntSpace = undefined;
             const int = ip.indexToKey(enum_tag.int).int;
             try dwarf.abbrevCode(di_nw, .comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(enum_tag.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(enum_tag.ty));
             try dwarf.bigIntConstValue(
                 di_w,
                 .fromInterned(int.ty),
@@ -3531,7 +3865,7 @@ fn updateConstInner(
         },
         .float => |float| {
             try dwarf.abbrevCode(di_nw, .comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(float.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(float.ty));
             switch (float.storage) {
                 .f16 => |f16_val| {
                     try di_w.writeUleb128(DW.FORM.data2);
@@ -3570,7 +3904,7 @@ fn updateConstInner(
                 var byte_offset = ptr.byte_offset;
                 const base_ni = while (true) {
                     const base_ptr, const access: Access = base_ptr_access: switch (base_addr) {
-                        .nav => |ni| break (try dwarf.getGlobal(ni)).get(dwarf).debug_info_ni,
+                        .nav => |ni| break (try dwarf.getGlobal(ni)).ptr(dwarf).debug_info_ni,
                         .comptime_alloc, .comptime_field => unreachable,
                         .uav => |uav| {
                             const uav_ty: Type = .fromInterned(ip.typeOf(uav.val));
@@ -3579,13 +3913,13 @@ fn updateConstInner(
                                     .aggregate_comptime_value
                                 else
                                     .comptime_value);
-                                try dwarf.refType(pt, di_nw, .fromInterned(ptr.ty));
+                                try dwarf.refType(pt, di_nw, .{}, .fromInterned(ptr.ty));
                                 try di_w.writeUleb128(DW.FORM.udata);
                                 try di_w.writeUleb128(ip.indexToKey(uav.orig_ty)
                                     .ptr_type.flags.alignment.toByteUnits() orelse
                                     uav_ty.abiAlignment(zcu).toByteUnits().?);
                                 break :location;
-                            } else break Const.get(try dwarf.getConst(pt, .fromInterned(
+                            } else break Const.ptr(try dwarf.getConst(pt, .fromInterned(
                                 uav.val,
                             )), dwarf).debug_info_ni;
                         },
@@ -3594,7 +3928,7 @@ fn updateConstInner(
                                 .aggregate_comptime_value
                             else
                                 .comptime_value);
-                            try dwarf.refType(pt, di_nw, .fromInterned(ptr.ty));
+                            try dwarf.refType(pt, di_nw, .{}, .fromInterned(ptr.ty));
                             try di_w.writeUleb128(DW.FORM.udata);
                             try di_w.writeUleb128(byte_offset);
                             break :location;
@@ -3646,7 +3980,7 @@ fn updateConstInner(
                     .aggregate_location_comptime_value
                 else
                     .location_comptime_value);
-                try dwarf.refType(pt, di_nw, .fromInterned(ptr.ty));
+                try dwarf.refType(pt, di_nw, .{}, .fromInterned(ptr.ty));
                 try dwarf.exprLoc(di_nw, .{ .implicit_pointer = .{
                     .node = base_ni.unwrap().?,
                     .offset = byte_offset,
@@ -3680,7 +4014,7 @@ fn updateConstInner(
         },
         .slice => |slice| {
             try dwarf.abbrevCode(di_nw, .aggregate_undefined_comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(slice.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(slice.ty));
             {
                 try dwarf.abbrevCode(di_nw, .comptime_value_field_comptime);
                 try dwarf.strx(di_nw, "ptr");
@@ -3696,7 +4030,7 @@ fn updateConstInner(
         .opt => |opt| {
             const opt_child_ty: Type = .fromInterned(ip.indexToKey(opt.ty).opt_type);
             try dwarf.abbrevCode(di_nw, .aggregate_undefined_comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(opt.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(opt.ty));
             {
                 try dwarf.abbrevCode(di_nw, .comptime_value_field_runtime);
                 try dwarf.strx(di_nw, "has_value");
@@ -3726,7 +4060,7 @@ fn updateConstInner(
         },
         .aggregate => |aggregate| {
             try dwarf.abbrevCode(di_nw, .aggregate_undefined_comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(aggregate.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(aggregate.ty));
             switch (ip.indexToKey(aggregate.ty)) {
                 .struct_type => {
                     const loaded_struct = ip.loadStructType(aggregate.ty);
@@ -3816,7 +4150,7 @@ fn updateConstInner(
         },
         .un => |un| {
             try dwarf.abbrevCode(di_nw, .aggregate_undefined_comptime_value);
-            try dwarf.refType(pt, di_nw, .fromInterned(un.ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(un.ty));
             {
                 const loaded_union = ip.loadUnionType(un.ty);
                 assert(loaded_union.layout == .auto);
@@ -3842,7 +4176,6 @@ fn updateConstInner(
 
         .memoized_call => unreachable, // not a value
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
 fn optRepr(opt_child_ty: Type, zcu: *const Zcu) enum { unpacked, opv_null, error_set, pointer } {
@@ -3877,20 +4210,30 @@ fn updateConstIncompleteInner(
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
+    dwarf.resetNodeRelocs(di_nw.node);
     const di_w = &di_nw.interface;
     done: {
-        const kind: enum { @"struct", @"union", @"enum" }, const zf, const src_line, const src_column, const is_reified, const captures, const name, const maybe_name_nav, const namespace = container: switch (ip.indexToKey(val)) {
+        const kind: enum { @"struct", @"union", @"enum" }, const src_inst, const zf, const src_line, const src_column, const is_reified, const captures, const name, const maybe_name_nav, const namespace = container: switch (ip.indexToKey(val)) {
+            else => |val_key| break :done switch (val_key.typeOf()) {
+                else => |ty| {
+                    try dwarf.abbrevCode(di_nw, .undefined_comptime_value);
+                    try dwarf.refType(pt, di_nw, .{}, .fromInterned(ty));
+                },
+                .type_type => {
+                    try dwarf.abbrevCode(di_nw, .generated_empty_struct_type);
+                    try di_w.writeByte(@intFromBool(true));
+                },
+            },
             .struct_type => {
                 const loaded_struct = ip.loadStructType(val);
-                const src_inst = loaded_struct.zir_index.resolveFull(ip) orelse {
+                const resolved_src_inst = loaded_struct.zir_index.resolveFull(ip) orelse {
                     try dwarf.lostTracking(di_nw);
                     break :done;
                 };
-                const zf = zcu.fileByIndex(src_inst.file);
-                switch (src_inst.inst) {
+                const zf = zcu.fileByIndex(resolved_src_inst.file);
+                switch (resolved_src_inst.inst) {
                     .main_struct_inst => {
-                        const ui = dwarf.getUnit(zf.mod.?);
-                        _, const fi = try ui.get(dwarf).getFile(zcu.gpa, ui, src_inst.file);
+                        const fi = dwarf.getFileIfExists(resolved_src_inst.file).?;
                         try dwarf.abbrevCode(di_nw, .empty_file);
                         try di_w.writeUleb128(@backingInt(fi));
                         try dwarf.strx(di_nw, loaded_struct.name.toSlice(ip));
@@ -3899,11 +4242,12 @@ fn updateConstIncompleteInner(
                     },
                     else => {
                         const zir = &zf.zir.?;
-                        const data = zir.instructions.items(.data)[@backingInt(src_inst.inst)].extended;
+                        const data =
+                            zir.instructions.items(.data)[@backingInt(resolved_src_inst.inst)].extended;
                         const src_line, const src_column = src_loc: switch (data.opcode) {
                             else => unreachable,
                             .struct_decl => {
-                                const decl = zir.getStructDecl(src_inst.inst);
+                                const decl = zir.getStructDecl(resolved_src_inst.inst);
                                 break :src_loc .{ decl.src_line, decl.src_column };
                             },
                             .reify_struct => {
@@ -3916,6 +4260,7 @@ fn updateConstIncompleteInner(
                         };
                         break :container .{
                             .@"struct",
+                            loaded_struct.zir_index,
                             zf,
                             src_line,
                             src_column,
@@ -3930,17 +4275,18 @@ fn updateConstIncompleteInner(
             },
             .union_type => {
                 const loaded_union = ip.loadUnionType(val);
-                const src_inst = loaded_union.zir_index.resolveFull(ip) orelse {
+                const resolved_src_inst = loaded_union.zir_index.resolveFull(ip) orelse {
                     try dwarf.lostTracking(di_nw);
                     break :done;
                 };
-                const zf = zcu.fileByIndex(src_inst.file);
+                const zf = zcu.fileByIndex(resolved_src_inst.file);
                 const zir = &zf.zir.?;
-                const data = zir.instructions.items(.data)[@backingInt(src_inst.inst)].extended;
+                const data =
+                    zir.instructions.items(.data)[@backingInt(resolved_src_inst.inst)].extended;
                 const src_line, const src_column = src_loc: switch (data.opcode) {
                     else => unreachable,
                     .union_decl => {
-                        const decl = zir.getUnionDecl(src_inst.inst);
+                        const decl = zir.getUnionDecl(resolved_src_inst.inst);
                         break :src_loc .{ decl.src_line, decl.src_column };
                     },
                     .reify_union => {
@@ -3950,6 +4296,7 @@ fn updateConstIncompleteInner(
                 };
                 break :container .{
                     .@"union",
+                    loaded_union.zir_index,
                     zf,
                     src_line,
                     src_column,
@@ -3962,23 +4309,24 @@ fn updateConstIncompleteInner(
             },
             .enum_type => {
                 const loaded_enum = ip.loadEnumType(val);
-                const zir_index = loaded_enum.zir_index.unwrap() orelse {
-                    try dwarf.abbrevCode(di_nw, .generated_empty_struct_type);
+                const src_inst = loaded_enum.zir_index.unwrap() orelse {
+                    try dwarf.abbrevCode(di_nw, .generated_empty_enum_type);
                     try dwarf.strx(di_nw, loaded_enum.name.toSlice(ip));
                     try di_w.writeByte(@intFromBool(true));
                     break :done;
                 };
-                const src_inst = zir_index.resolveFull(ip) orelse {
+                const resolved_src_inst = src_inst.resolveFull(ip) orelse {
                     try dwarf.lostTracking(di_nw);
                     break :done;
                 };
-                const zf = zcu.fileByIndex(src_inst.file);
+                const zf = zcu.fileByIndex(resolved_src_inst.file);
                 const zir = &zf.zir.?;
-                const data = zir.instructions.items(.data)[@backingInt(src_inst.inst)].extended;
+                const data =
+                    zir.instructions.items(.data)[@backingInt(resolved_src_inst.inst)].extended;
                 const src_line, const src_column = src_loc: switch (data.opcode) {
                     else => unreachable,
                     .enum_decl => {
-                        const decl = zir.getEnumDecl(src_inst.inst);
+                        const decl = zir.getEnumDecl(resolved_src_inst.inst);
                         break :src_loc .{ decl.src_line, decl.src_column };
                     },
                     .reify_enum => {
@@ -3988,6 +4336,7 @@ fn updateConstIncompleteInner(
                 };
                 break :container .{
                     .@"enum",
+                    src_inst,
                     zf,
                     src_line,
                     src_column,
@@ -4001,14 +4350,15 @@ fn updateConstIncompleteInner(
             // always complete, but forwarded from `updateConstInner`
             .opaque_type => {
                 const loaded_opaque = ip.loadOpaqueType(val);
-                const src_inst = loaded_opaque.zir_index.resolveFull(ip) orelse {
+                const resolved_src_inst = loaded_opaque.zir_index.resolveFull(ip) orelse {
                     try dwarf.lostTracking(di_nw);
                     break :done;
                 };
-                const zf = zcu.fileByIndex(src_inst.file);
-                const decl = zf.zir.?.getOpaqueDecl(src_inst.inst);
+                const zf = zcu.fileByIndex(resolved_src_inst.file);
+                const decl = zf.zir.?.getOpaqueDecl(resolved_src_inst.inst);
                 break :container .{
                     .@"struct",
+                    loaded_opaque.zir_index,
                     zf,
                     decl.src_line,
                     decl.src_column,
@@ -4018,19 +4368,6 @@ fn updateConstIncompleteInner(
                     loaded_opaque.name_nav,
                     loaded_opaque.namespace,
                 };
-            },
-            else => |val_key| break :done switch (val_key.typeOf()) {
-                .type_type => {
-                    const name = try zcu.gpa.print("{f}", .{Type.fromInterned(val).fmt(zcu)});
-                    defer zcu.gpa.free(name);
-                    try dwarf.abbrevCode(di_nw, .generated_empty_struct_type);
-                    try dwarf.strx(di_nw, name);
-                    try di_w.writeByte(@intFromBool(true));
-                },
-                else => |ty| {
-                    try dwarf.abbrevCode(di_nw, .undefined_comptime_value);
-                    try dwarf.refType(pt, di_nw, .fromInterned(ty));
-                },
             },
         };
         if (captures.len > 0 or is_reified) {
@@ -4043,13 +4380,14 @@ fn updateConstIncompleteInner(
                 .@"union" => .decl_instance_empty_incomplete_union,
                 .@"enum" => .decl_instance_empty_incomplete_enum,
             });
-            try dwarf.refType(pt, di_nw, .fromInterned(ip.namespacePtr(
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(ip.namespacePtr(
                 ip.namespacePtr(namespace).parent.unwrap().?,
             ).owner_type));
-            try dwarf.secOffset(di_nw, try dwarf.getConstDecl(pt, val), 0);
+            try dwarf.ref(di_nw, try dwarf.getConstDecl(pt, val), .zero);
         } else if (maybe_name_nav.unwrap()) |name_ni| {
             const name_nav = ip.getNav(name_ni);
-            const decl = zf.zir.?.getDeclaration(name_nav.srcInst(ip).resolve(ip).?);
+            const name_src_inst = name_nav.srcInst(ip);
+            const decl = zf.zir.?.getDeclaration(name_src_inst.resolve(ip).?);
             const parent_ni =
                 try dwarf.getConstDecl(pt, ip.namespacePtr(name_nav.analysis.?.namespace).owner_type);
             try dwarf.abbrevCode(di_nw, if (captures.len > 0) switch (kind) {
@@ -4061,10 +4399,8 @@ fn updateConstIncompleteInner(
                 .@"union" => .decl_empty_incomplete_union,
                 .@"enum" => .decl_empty_incomplete_enum,
             });
-            try dwarf.secOffset(di_nw, parent_ni, 0);
-            try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-            try di_w.writeUleb128(decl.src_column + 1);
-            try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+            try dwarf.ref(di_nw, parent_ni, .zero);
+            try dwarf.declCommon(di_nw, name_src_inst, &decl);
             try dwarf.strx(di_nw, name_nav.name.toSlice(ip));
         } else {
             const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
@@ -4079,15 +4415,13 @@ fn updateConstIncompleteInner(
                 .@"union" => .type_decl_empty_incomplete_union,
                 .@"enum" => .type_decl_empty_incomplete_enum,
             });
-            try dwarf.secOffset(di_nw, parent_ni, 0);
-            try di_w.writeInt(u32, src_line + 1, dwarf.endian);
-            try di_w.writeUleb128(src_column + 1);
+            try dwarf.ref(di_nw, parent_ni, .zero);
+            try dwarf.declSrcLoc(di_nw, src_inst, src_line, src_column);
             try dwarf.strx(di_nw, name.toSlice(ip));
         }
         try dwarf.genCaptures(pt, di_nw, captures);
         if (captures.len > 0) try di_w.writeByte(@backingInt(AbbrevCode.null));
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
 fn genCaptures(
@@ -4109,26 +4443,26 @@ fn genCaptures(
                 .partially_comptime => .comptime_capture_partially_comptime,
                 .fully_comptime => .comptime_capture_fully_comptime,
             });
-            try dwarf.refType(pt, di_nw, ty);
+            try dwarf.refType(pt, di_nw, .{}, ty);
             if (ty_class.hasRuntimeBits()) try dwarf.blockConst(pt, di_nw, .fromInterned(capture_val));
             if (ty_class.comptimeOnly()) try dwarf.refConst(pt, di_nw, .fromInterned(capture_val));
         },
         .runtime => |capture_ty| {
             try dwarf.abbrevCode(di_nw, .runtime_capture);
-            try dwarf.refType(pt, di_nw, .fromInterned(capture_ty));
+            try dwarf.refType(pt, di_nw, .{}, .fromInterned(capture_ty));
         },
         .nav_val => |capture_nav| {
             const gi = try dwarf.getGlobal(capture_nav);
             try dwarf.abbrevCode(di_nw, .nav_capture);
             try dwarf.exprLoc(di_nw, .{ .implicit_pointer = .{
-                .node = gi.get(dwarf).debug_info_ni.unwrap().?,
+                .node = gi.ptr(dwarf).debug_info_ni.unwrap().?,
             } });
         },
         .nav_ref => |capture_nav| {
             const gi = try dwarf.getGlobal(capture_nav);
             try dwarf.abbrevCode(di_nw, .nav_capture);
             try dwarf.exprLoc(di_nw, .{ .stack_value = &.{ .implicit_pointer = .{
-                .node = gi.get(dwarf).debug_info_ni.unwrap().?,
+                .node = gi.ptr(dwarf).debug_info_ni.unwrap().?,
             } } });
         },
     };
@@ -4143,7 +4477,9 @@ pub fn genDecl(
     const zcu = pt.zcu;
     switch (instance) {
         .none => unreachable,
-        .@"const" => |@"const"| log.debug("genDecl({f})", .{Value.fromInterned(@"const").fmtValue(zcu)}),
+        .@"const" => |@"const"| log.debug("genDecl({f})", .{
+            Value.fromInterned(@"const").fmtValue(zcu),
+        }),
         .global => |global| log.debug("genDecl({f})", .{
             zcu.intern_pool.getNav(global).fqn.fmt(&zcu.intern_pool),
         }),
@@ -4161,21 +4497,22 @@ fn genDeclInner(
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
+    dwarf.resetNodeRelocs(di_nw.node);
     const di_w = &di_nw.interface;
     done: switch (instance) {
         .none => unreachable,
         .@"const" => |@"const"| {
-            const kind: enum { @"struct", @"union", @"enum" }, const zf, const src_line, const src_column, const capture_names, const captures, const maybe_name_nav, const namespace = container: switch (ip.indexToKey(instance.@"const")) {
+            const kind: enum { @"struct", @"union", @"enum" }, const src_inst, const zf, const src_line, const src_column, const capture_names, const captures, const maybe_name_nav, const namespace = container: switch (ip.indexToKey(instance.@"const")) {
                 else => unreachable,
                 .struct_type => {
                     const loaded_struct = ip.loadStructType(@"const");
-                    const src_inst = loaded_struct.zir_index.resolveFull(ip) orelse {
+                    const resolved_src_inst = loaded_struct.zir_index.resolveFull(ip) orelse {
                         try dwarf.lostTracking(di_nw);
                         break :done;
                     };
-                    const zf = zcu.fileByIndex(src_inst.file);
+                    const zf = zcu.fileByIndex(resolved_src_inst.file);
                     const zir = &zf.zir.?;
-                    const inst = zir.instructions.get(@backingInt(src_inst.inst));
+                    const inst = zir.instructions.get(@backingInt(resolved_src_inst.inst));
                     const src_line, const src_column, const capture_names = decl: switch (inst.tag) {
                         else => unreachable,
                         .struct_init, .struct_init_ref => {
@@ -4195,7 +4532,7 @@ fn genDeclInner(
                         .extended => switch (inst.data.extended.opcode) {
                             else => unreachable,
                             .struct_decl => {
-                                const decl = zir.getStructDecl(src_inst.inst);
+                                const decl = zir.getStructDecl(resolved_src_inst.inst);
                                 break :decl .{ decl.src_line, decl.src_column, decl.capture_names };
                             },
                             .reify_struct => {
@@ -4209,6 +4546,7 @@ fn genDeclInner(
                     };
                     break :container .{
                         .@"struct",
+                        loaded_struct.zir_index,
                         zf,
                         src_line,
                         src_column,
@@ -4220,19 +4558,19 @@ fn genDeclInner(
                 },
                 .union_type => {
                     const loaded_union = ip.loadUnionType(@"const");
-                    const src_inst = loaded_union.zir_index.resolveFull(ip) orelse {
+                    const resolved_src_inst = loaded_union.zir_index.resolveFull(ip) orelse {
                         try dwarf.lostTracking(di_nw);
                         break :done;
                     };
-                    const zf = zcu.fileByIndex(src_inst.file);
+                    const zf = zcu.fileByIndex(resolved_src_inst.file);
                     const zir = &zf.zir.?;
-                    const inst = zir.instructions.get(@backingInt(src_inst.inst));
+                    const inst = zir.instructions.get(@backingInt(resolved_src_inst.inst));
                     const src_line, const src_column, const capture_names = decl: switch (inst.tag) {
                         else => unreachable,
                         .extended => switch (inst.data.extended.opcode) {
                             else => unreachable,
                             .union_decl => {
-                                const decl = zir.getUnionDecl(src_inst.inst);
+                                const decl = zir.getUnionDecl(resolved_src_inst.inst);
                                 break :decl .{ decl.src_line, decl.src_column, decl.capture_names };
                             },
                             .reify_union => {
@@ -4246,6 +4584,7 @@ fn genDeclInner(
                     };
                     break :container .{
                         .@"union",
+                        loaded_union.zir_index,
                         zf,
                         src_line,
                         src_column,
@@ -4257,19 +4596,20 @@ fn genDeclInner(
                 },
                 .enum_type => {
                     const loaded_enum = ip.loadEnumType(@"const");
-                    const src_inst = loaded_enum.zir_index.unwrap().?.resolveFull(ip) orelse {
+                    const src_inst = loaded_enum.zir_index.unwrap().?;
+                    const resolved_src_inst = src_inst.resolveFull(ip) orelse {
                         try dwarf.lostTracking(di_nw);
                         break :done;
                     };
-                    const zf = zcu.fileByIndex(src_inst.file);
+                    const zf = zcu.fileByIndex(resolved_src_inst.file);
                     const zir = &zf.zir.?;
-                    const inst = zir.instructions.get(@backingInt(src_inst.inst));
+                    const inst = zir.instructions.get(@backingInt(resolved_src_inst.inst));
                     const src_line, const src_column, const capture_names = decl: switch (inst.tag) {
                         else => unreachable,
                         .extended => switch (inst.data.extended.opcode) {
                             else => unreachable,
                             .enum_decl => {
-                                const decl = zir.getEnumDecl(src_inst.inst);
+                                const decl = zir.getEnumDecl(resolved_src_inst.inst);
                                 break :decl .{ decl.src_line, decl.src_column, decl.capture_names };
                             },
                             .reify_enum => {
@@ -4283,6 +4623,7 @@ fn genDeclInner(
                     };
                     break :container .{
                         .@"enum",
+                        src_inst,
                         zf,
                         src_line,
                         src_column,
@@ -4294,14 +4635,15 @@ fn genDeclInner(
                 },
                 .opaque_type => {
                     const loaded_opaque = ip.loadOpaqueType(@"const");
-                    const src_inst = loaded_opaque.zir_index.resolveFull(ip) orelse {
+                    const resolved_src_inst = loaded_opaque.zir_index.resolveFull(ip) orelse {
                         try dwarf.lostTracking(di_nw);
                         break :done;
                     };
-                    const zf = zcu.fileByIndex(src_inst.file);
-                    const decl = zf.zir.?.getOpaqueDecl(src_inst.inst);
+                    const zf = zcu.fileByIndex(resolved_src_inst.file);
+                    const decl = zf.zir.?.getOpaqueDecl(resolved_src_inst.inst);
                     break :container .{
                         .@"struct",
+                        loaded_opaque.zir_index,
                         zf,
                         decl.src_line,
                         decl.src_column,
@@ -4316,16 +4658,16 @@ fn genDeclInner(
                         else => |generic_owner| zcu.funcInfo(generic_owner).owner_nav,
                         .none => func.owner_nav,
                     });
-                    const inst_info = owner_nav.srcInst(ip).resolveFull(ip).?;
-                    const decl = zcu.fileByIndex(inst_info.file).zir.?.getDeclaration(inst_info.inst);
+                    const src_inst = owner_nav.srcInst(ip);
+                    const resolved_src_inst = src_inst.resolveFull(ip).?;
+                    const decl = zcu.fileByIndex(resolved_src_inst.file).zir.?
+                        .getDeclaration(resolved_src_inst.inst);
                     const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
                         owner_nav.analysis.?.namespace,
                     ).owner_type);
                     try dwarf.abbrevCode(di_nw, .decl_specification_func);
-                    try dwarf.secOffset(di_nw, parent_ni, 0);
-                    try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                    try di_w.writeUleb128(decl.src_column + 1);
-                    try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                    try dwarf.ref(di_nw, parent_ni, .zero);
+                    try dwarf.declCommon(di_nw, src_inst, &decl);
                     try dwarf.strx(di_nw, owner_nav.name.toSlice(ip));
                     break :done;
                 },
@@ -4333,7 +4675,8 @@ fn genDeclInner(
             const zir = &zf.zir.?;
             if (maybe_name_nav.unwrap()) |name_ni| {
                 const name_nav = ip.getNav(name_ni);
-                const decl = zir.getDeclaration(name_nav.srcInst(ip).resolve(ip).?);
+                const name_src_inst = name_nav.srcInst(ip);
+                const decl = zir.getDeclaration(name_src_inst.resolve(ip).?);
                 const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
                     name_nav.analysis.?.namespace,
                 ).owner_type);
@@ -4346,10 +4689,8 @@ fn genDeclInner(
                     .@"union" => .decl_specification_empty_union,
                     .@"enum" => .decl_specification_empty_enum,
                 });
-                try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(decl.src_column + 1);
-                try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+                try dwarf.ref(di_nw, parent_ni, .zero);
+                try dwarf.declCommon(di_nw, name_src_inst, &decl);
                 try dwarf.strx(di_nw, name_nav.name.toSlice(ip));
             } else {
                 const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
@@ -4364,9 +4705,8 @@ fn genDeclInner(
                     .@"union" => .type_decl_specification_empty_union,
                     .@"enum" => .type_decl_specification_empty_enum,
                 });
-                try dwarf.secOffset(di_nw, parent_ni, 0);
-                try di_w.writeInt(u32, src_line + 1, dwarf.endian);
-                try di_w.writeUleb128(src_column + 1);
+                try dwarf.ref(di_nw, parent_ni, .zero);
+                try dwarf.declSrcLoc(di_nw, src_inst, src_line, src_column);
             }
             for (capture_names, captures.get(ip)) |capture_name, capture| {
                 try dwarf.abbrevCode(di_nw, .capture_specification);
@@ -4391,8 +4731,10 @@ fn genDeclInner(
                 const nav_resolved = nav.resolved.?;
                 break :nav_resolved .{ nav_resolved.@"const", nav_resolved.type };
             };
-            const src_inst = nav.srcInst(ip).resolveFull(ip).?;
-            const decl = zcu.fileByIndex(src_inst.file).zir.?.getDeclaration(src_inst.inst);
+            const src_inst = nav.srcInst(ip);
+            const resolved_src_inst = src_inst.resolveFull(ip).?;
+            const decl = zcu.fileByIndex(resolved_src_inst.file).zir.?
+                .getDeclaration(resolved_src_inst.inst);
             const parent_ni = try dwarf.getConstDecl(pt, ip.namespacePtr(
                 nav.analysis.?.namespace,
             ).owner_type);
@@ -4400,33 +4742,58 @@ fn genDeclInner(
                 .type_type => .decl_specification_type,
                 else => if (nav_const) .decl_specification_const else .decl_specification_var,
             });
-            try dwarf.secOffset(di_nw, parent_ni, 0);
-            try di_w.writeInt(u32, decl.src_line + 1, dwarf.endian);
-            try di_w.writeUleb128(decl.src_column + 1);
-            try di_w.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+            try dwarf.ref(di_nw, parent_ni, .zero);
+            try dwarf.declCommon(di_nw, src_inst, &decl);
             try dwarf.strx(di_nw, nav.name.toSlice(ip));
         },
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
-pub fn updateLineNumber(
+fn declSrcLoc(
     dwarf: *Dwarf,
+    di_nw: *link.MappedFile.Node.Writer,
+    src_inst: InternPool.TrackedInst.Index,
+    src_line: u32,
+    src_column: u32,
+) link.EmitError!void {
+    try dwarf.decls.ensureUnusedCapacity(dwarf.lf.comp.gpa, 1);
+
+    const di_w = &di_nw.interface;
+    assert(di_w.end == Decl.lineOffset(dwarf));
+    try di_w.writeInt(u32, src_line + 1, dwarf.endian);
+    try di_w.writeUleb128(src_column + 1);
+
+    const decl_gop = dwarf.decls.getOrPutAssumeCapacity(src_inst);
+    if (!decl_gop.found_existing) decl_gop.value_ptr.* = .{
+        .debug_info_ni = .none,
+        .debug_info_first_target_reloc = .none,
+        .debug_info_first_reloc = .none,
+        .debug_info_size = 0,
+    };
+    if (decl_gop.value_ptr.debug_info_ni.unwrap()) |debug_info_ni| {
+        if (debug_info_ni == di_nw.node) return;
+        if (dwarf.lf.cast(.elf2)) |elf| try elf.deleteNode(debug_info_ni) else unreachable;
+    }
+    decl_gop.value_ptr.debug_info_ni = .wrap(di_nw.node);
+}
+fn declCommon(
+    dwarf: *Dwarf,
+    di_nw: *link.MappedFile.Node.Writer,
+    src_inst: InternPool.TrackedInst.Index,
+    decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
+) link.EmitError!void {
+    try dwarf.declSrcLoc(di_nw, src_inst, decl.src_line, decl.src_column);
+    try di_nw.interface.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
+}
+pub fn updateLineNumber(
+    dwarf: *const Dwarf,
     mf: *link.MappedFile,
-    inst: InternPool.TrackedInst.Index,
+    src_inst: InternPool.TrackedInst.Index,
     line: u32,
 ) void {
-    const di = dwarf.getDeclIfExists(inst) orelse return;
-    const decl_ni = di.get(dwarf).debug_info_ni.unwrap().?;
-    comptime assert(AbbrevCode.common_decl_attrs[0][1] == .ref_addr);
-    comptime assert(AbbrevCode.common_decl_attrs[1][0] == .decl_line);
-    comptime assert(AbbrevCode.common_decl_attrs[1][1] == .data4);
-    std.mem.writeInt(
-        u32,
-        decl_ni.slice(mf)[AbbrevCode.decl_size + dwarf.secOffsetSize() ..][0..4],
-        line + 1,
-        dwarf.endian,
-    );
+    const di = dwarf.getDeclIfExists(src_inst) orelse return;
+    const decl_ni = di.ptr(dwarf).debug_info_ni.unwrap().?;
+    std.mem.writeInt(u32, decl_ni.slice(mf)[Decl.lineOffset(dwarf)..][0..4], line + 1, dwarf.endian);
 }
 
 pub fn lostTracking(dwarf: *Dwarf, di_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
@@ -4434,7 +4801,7 @@ pub fn lostTracking(dwarf: *Dwarf, di_nw: *link.MappedFile.Node.Writer) link.Emi
 }
 
 fn refAbbrevCodeIfExists(
-    dwarf: *Dwarf,
+    dwarf: *const Dwarf,
     abbrev_code: AbbrevCode,
 ) ?@typeInfo(AbbrevCode).@"enum".tag_type {
     assert(abbrev_code != .null);
@@ -4451,15 +4818,17 @@ fn refAbbrevCode(
     }
     const gpa = dwarf.lf.comp.gpa;
     const debug_abbrev_ni = dwarf.debug_abbrev.ni.unwrap().?;
-    try debug_abbrev_ni.moved(gpa, mf);
-    var da_nw: link.MappedFile.Node.Writer = undefined;
-    debug_abbrev_ni.writer(gpa, mf, &da_nw);
-    defer da_nw.deinit();
-    dwarf.genDebugAbbrev(&da_nw, abbrev_code) catch |err| switch (err) {
-        else => |e| return e,
-        error.WriteFailed => return dwarf.reportWriteError(&da_nw),
-    };
-    dwarf.debug_abbrev.set.insert(abbrev_code);
+    {
+        try debug_abbrev_ni.resized(gpa, mf);
+        var da_nw: link.MappedFile.Node.Writer = undefined;
+        debug_abbrev_ni.writer(gpa, mf, &da_nw);
+        defer da_nw.deinit();
+        dwarf.genDebugAbbrev(&da_nw, abbrev_code) catch |err| switch (err) {
+            else => |e| return e,
+            error.WriteFailed => return dwarf.reportWriteError(&da_nw),
+        };
+        dwarf.debug_abbrev.set.insert(abbrev_code);
+    }
     return dwarf.refAbbrevCodeIfExists(abbrev_code).?;
 }
 fn abbrevCode(
@@ -4482,59 +4851,86 @@ fn genDebugAbbrev(
     try da_w.writeUleb128(@backingInt(abbrev.tag));
     try da_w.writeByte(if (abbrev.children) DW.CHILDREN.yes else DW.CHILDREN.no);
     for (abbrev.attrs) |*attr| {
-        try da_w.writeUleb128(@backingInt(switch (attr[0]) {
+        try da_w.writeUleb128(@backingInt(@as(DeclValEnum(DW.AT), switch (attr[0]) {
             else => |at| at,
-            .ZIG_call_line_relative => |at| if (dwarf.lf.comp.config.incremental) at else .call_line,
-        }));
-        try da_w.writeUleb128(@backingInt(attr[1]));
+            .ZIG_call_line_relative => if (dwarf.lf.comp.config.incremental)
+                .ZIG_call_line_relative
+            else
+                .call_line,
+        })));
+        try da_w.writeUleb128(@backingInt(@as(DeclValEnum(DW.FORM), switch (attr[1]) {
+            else => |form| form,
+            .ref8 => switch (dwarf.format) {
+                .@"32" => .ref4,
+                .@"64" => .ref8,
+            },
+        })));
     }
     for (0..2) |_| try da_w.writeUleb128(0);
     dwarf.debug_abbrev.end = da_w.end;
+    try da_w.writeUleb128(@backingInt(AbbrevCode.null));
 }
 
-fn secOffsetSize(dwarf: *Dwarf) usize {
+fn refSize(dwarf: *const Dwarf) usize {
+    return switch (dwarf.format) {
+        .@"32" => 4, // `DW.FORM.ref4`
+        .@"64" => 8, // `DW.FORM.ref8`
+    };
+}
+fn ref(
+    dwarf: *Dwarf,
+    nw: *link.MappedFile.Node.Writer,
+    target: link.MappedFile.Node.Index,
+    addend: Reloc.Addend,
+) link.EmitError!void {
+    try dwarf.relocs.ensureUnusedCapacity(dwarf.lf.comp.gpa, 1);
+    const offset = nw.interface.end;
+    @memset(try nw.interface.writableSlice(dwarf.refSize()), std.math.minInt(u8));
+    dwarf.addRelocAssumeCapacity(
+        nw.mf,
+        dwarf.format,
+        nw.node,
+        offset,
+        .debug_info_header,
+        target,
+        addend,
+    );
+}
+
+fn secOffsetSize(dwarf: *const Dwarf) usize {
     return switch (dwarf.format) {
         .@"32" => 4,
         .@"64" => 8,
     };
 }
 fn secOffset(
-    dwarf: *Dwarf,
+    dwarf: *const Dwarf,
     nw: *link.MappedFile.Node.Writer,
     target_ni: link.MappedFile.Node.Index,
     addend: usize,
 ) link.EmitError!void {
     const offset = nw.interface.end;
     try dwarf.secOffsetPlaceholder(&nw.interface);
-    try dwarf.secOffsetFinish(nw, offset, target_ni, addend);
-}
-fn secOffsetPlaceholder(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    @memset(try w.writableSlice(dwarf.secOffsetSize()), undefined);
-}
-fn secOffsetFinish(
-    dwarf: *Dwarf,
-    nw: *link.MappedFile.Node.Writer,
-    offset: usize,
-    target_ni: link.MappedFile.Node.Index,
-    addend: usize,
-) link.Error!void {
-    if (dwarf.lf.cast(.elf2)) |elf| try elf.addNodeReloc(
-        nw.ni,
+    if (dwarf.lf.cast(.elf2)) |elf| try elf.addReloc(
+        nw.node,
         offset,
-        target_ni,
+        .{ .node = target_ni },
         @bitCast(@as(u64, addend)),
         switch (dwarf.format) {
-            .@"32" => .abs32,
-            .@"64" => .abs64,
+            .@"32" => .abs32(elf),
+            .@"64" => .abs64(elf),
         },
     ) else unreachable;
 }
+fn secOffsetPlaceholder(dwarf: *const Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    @memset(try w.writableSlice(dwarf.secOffsetSize()), std.math.minInt(u8));
+}
 
-fn addrPlaceholder(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    @memset(try w.writableSlice(@backingInt(dwarf.address_size)), undefined);
+fn addrPlaceholder(dwarf: *const Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    @memset(try w.writableSlice(@backingInt(dwarf.address_size)), std.math.minInt(u8));
 }
 fn addrSym(
-    dwarf: *Dwarf,
+    dwarf: *const Dwarf,
     nw: *link.MappedFile.Node.Writer,
     target_si: link.File.SymbolId,
     addend: usize,
@@ -4542,26 +4938,46 @@ fn addrSym(
     const offset = nw.interface.end;
     try dwarf.addrPlaceholder(&nw.interface);
     if (dwarf.lf.cast(.elf2)) |elf| try elf.addReloc(
-        @bitCast(nw.ni),
+        nw.node,
         offset,
-        target_si,
+        .{ .symbol = .fromTypeErased(target_si) },
         @bitCast(@as(u64, addend)),
         .absAddr(elf),
     ) else unreachable;
 }
-fn addrxSym(dwarf: *Dwarf, w: *std.Io.Writer, si: link.File.SymbolId) link.EmitError!void {
+fn addrxSym(
+    dwarf: *Dwarf,
+    w: *std.Io.Writer,
+    si: link.File.SymbolId,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try w.writeUleb128(try dwarf.debug_addr.get(dwarf.lf.comp.gpa, si));
 }
-fn addrx1Sym(dwarf: *Dwarf, w: *std.Io.Writer, si: link.File.SymbolId) link.EmitError!void {
+fn addrx1Sym(
+    dwarf: *Dwarf,
+    w: *std.Io.Writer,
+    si: link.File.SymbolId,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try w.writeByte(@intCast(try dwarf.debug_addr.get(dwarf.lf.comp.gpa, si)));
 }
-fn addrx2Sym(dwarf: *Dwarf, w: *std.Io.Writer, si: link.File.SymbolId) link.EmitError!void {
+fn addrx2Sym(
+    dwarf: *Dwarf,
+    w: *std.Io.Writer,
+    si: link.File.SymbolId,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try w.writeInt(u16, @intCast(try dwarf.debug_addr.get(dwarf.lf.comp.gpa, si)), dwarf.endian);
 }
-fn addrx3Sym(dwarf: *Dwarf, w: *std.Io.Writer, si: link.File.SymbolId) link.EmitError!void {
+fn addrx3Sym(
+    dwarf: *Dwarf,
+    w: *std.Io.Writer,
+    si: link.File.SymbolId,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try w.writeInt(u24, @intCast(try dwarf.debug_addr.get(dwarf.lf.comp.gpa, si)), dwarf.endian);
 }
-fn addrx4Sym(dwarf: *Dwarf, w: *std.Io.Writer, si: link.File.SymbolId) link.EmitError!void {
+fn addrx4Sym(
+    dwarf: *Dwarf,
+    w: *std.Io.Writer,
+    si: link.File.SymbolId,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try w.writeInt(u32, @intCast(try dwarf.debug_addr.get(dwarf.lf.comp.gpa, si)), dwarf.endian);
 }
 
@@ -4576,7 +4992,7 @@ fn blockConst(
     try nw.interface.writeUleb128(size);
     const start = nw.interface.end;
     if (size > 0) try codegen.generateSymbol(dwarf.lf, pt, val, &nw.interface, .{
-        .atom_index = @bitCast(nw.ni),
+        .atom_index = @bitCast(nw.node),
     });
     assert(start + size == nw.interface.end);
 }
@@ -4585,9 +5001,42 @@ fn refType(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     nw: *link.MappedFile.Node.Writer,
+    qualifiers: QualifiedType.Key,
     ty: Type,
 ) link.EmitError!void {
-    return dwarf.refConst(pt, nw, ty.toValue());
+    if (qualifiers == QualifiedType.Key{}) return dwarf.refConst(pt, nw, ty.toValue());
+    const comp = dwarf.lf.comp;
+    const gpa = comp.gpa;
+    const qt_gop = try dwarf.qualified_types.getOrPutAdapted(gpa, qualifiers, QualifiedType.Adapter{
+        .dwarf = dwarf,
+        .type = ty.toIntern(),
+    });
+    if (!qt_gop.found_existing) {
+        qt_gop.key_ptr.* = qualifiers;
+        qt_gop.value_ptr.* = .{
+            .type = ty.toIntern(),
+            .debug_info_ni = .none,
+            .debug_info_first_target_reloc = .none,
+            .debug_info_first_reloc = .none,
+            .debug_info_size = 0,
+        };
+    }
+    const qti: QualifiedType.Index = @fromBackingInt(@intCast(qt_gop.index));
+    if (qt_gop.value_ptr.debug_info_ni == .none) if (dwarf.lf.cast(.elf2)) |elf| {
+        try elf.nodes.ensureUnusedCapacity(gpa, 1);
+        qt_gop.value_ptr.debug_info_ni = .wrap(elf.addNodeAssumeCapacity(
+            elf.shndx.debug_info.node(elf).addFloatingChild(gpa, &elf.mf, .{
+                .enable_next_moved = true,
+            }) catch |err| switch (err) {
+                else => |e| return e,
+                error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{
+                    elf.mf.io_err.?,
+                }),
+            },
+            .{ .debug_info_qualified_type = qti },
+        ));
+    } else unreachable;
+    try dwarf.ref(nw, qt_gop.value_ptr.debug_info_ni.unwrap().?, .zero);
 }
 fn refConst(
     dwarf: *Dwarf,
@@ -4595,7 +5044,7 @@ fn refConst(
     nw: *link.MappedFile.Node.Writer,
     val: Value,
 ) link.EmitError!void {
-    try dwarf.secOffset(nw, Const.get(try dwarf.getConst(pt, val), dwarf).debug_info_ni.unwrap().?, 0);
+    try dwarf.ref(nw, Const.ptr(try dwarf.getConst(pt, val), dwarf).debug_info_ni.unwrap().?, .zero);
 }
 
 fn bigIntConstValue(
@@ -4674,41 +5123,48 @@ fn exprLoc(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer, loc: Loc) link.EmitE
     try loc.write(.{ .mf = nw }, dwarf);
 }
 
-fn strp(dwarf: *Dwarf, s: *Str, nw: *link.MappedFile.Node.Writer, str: []const u8) link.EmitError!void {
+const StrSection = enum { debug_str, debug_line_str };
+fn strp(
+    dwarf: *Dwarf,
+    ss: StrSection,
+    nw: *link.MappedFile.Node.Writer,
+    str: []const u8,
+) link.EmitError!void {
     const comp = dwarf.lf.comp;
-    try dwarf.secOffset(nw, s.ni.unwrap().?, s.get(comp.gpa, nw.mf, str) catch |err| switch (err) {
-        else => |e| return e,
-        error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{
-            nw.mf.io_err.?,
-        }),
-    });
+    if (dwarf.lf.cast(.elf2)) |elf| {
+        const str_msi = switch (ss) {
+            .debug_str => elf.debug_str_msi,
+            .debug_line_str => elf.debug_line_str_msi,
+        };
+        str_msi.ensureAdditionalCapacity(.@"1", str.len, elf) catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{
+                nw.mf.io_err.?,
+            }),
+        };
+        try dwarf.secOffset(nw, str_msi.ptr(elf).node, @backingInt(
+            str_msi.getOrPutEntryAssumeCapacity(.@"1", str, elf),
+        ));
+    } else unreachable;
 }
 
 fn strx(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer, str: []const u8) link.EmitError!void {
-    try nw.interface.writeUleb128(try dwarf.debug_str_offsets.get(dwarf, &dwarf.debug_str, nw.mf, str));
+    try nw.interface.writeUleb128(try dwarf.debug_str_offsets.get(dwarf, str));
 }
 fn strx1(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer, str: []const u8) link.EmitError!void {
-    try nw.interface.writeByte(@intCast(
-        try dwarf.debug_str_offsets.get(dwarf, &dwarf.debug_str, nw.mf, str),
-    ));
+    try nw.interface.writeByte(@intCast(try dwarf.debug_str_offsets.get(dwarf, str)));
 }
 fn strx2(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer, str: []const u8) link.EmitError!void {
-    try nw.interface.writeInt(u16, @intCast(
-        try dwarf.debug_str_offsets.get(dwarf, &dwarf.debug_str, nw.mf, str),
-    ), dwarf.endian);
+    try nw.interface.writeInt(u16, @intCast(try dwarf.debug_str_offsets.get(dwarf, str)), dwarf.endian);
 }
 fn strx3(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer, str: []const u8) link.EmitError!void {
-    try nw.interface.writeInt(u24, @intCast(
-        try dwarf.debug_str_offsets.get(dwarf, &dwarf.debug_str, nw.mf, str),
-    ), dwarf.endian);
+    try nw.interface.writeInt(u24, @intCast(try dwarf.debug_str_offsets.get(dwarf, str)), dwarf.endian);
 }
 fn strx4(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer, str: []const u8) link.EmitError!void {
-    try nw.interface.writeInt(u32, @intCast(
-        try dwarf.debug_str_offsets.get(dwarf, &dwarf.debug_str, nw.mf, str),
-    ), dwarf.endian);
+    try nw.interface.writeInt(u32, @intCast(try dwarf.debug_str_offsets.get(dwarf, str)), dwarf.endian);
 }
 
-fn reportWriteError(dwarf: *Dwarf, nw: *const link.MappedFile.Node.Writer) link.Error {
+fn reportWriteError(dwarf: *const Dwarf, nw: *const link.MappedFile.Node.Writer) link.Error {
     switch (nw.err.?) {
         else => |e| return e,
         error.MappedFileIo => return dwarf.lf.comp.link_diags.fail(
@@ -4722,6 +5178,108 @@ fn constPoolUser(dwarf: *Dwarf) link.ConstPool.User {
     return if (dwarf.lf.cast(.elf2)) |elf| .{
         .elf2 = elf,
     } else unreachable;
+}
+
+pub fn resetNodeRelocs(dwarf: *Dwarf, node: link.MappedFile.Node.Index) void {
+    if (dwarf.lf.cast(.elf2)) |elf| {
+        const opts: struct {
+            first_reloc: *Reloc.Index,
+            skip_nodes: [1]link.MappedFile.Node.Index.Optional = @splat(.none),
+        } = switch (elf.getNode(node)) {
+            else => unreachable,
+            .debug_info_module_header => |mi| .{
+                .first_reloc = &mi.ptr(dwarf).debug_info_header_first_reloc,
+            },
+            .debug_info_qualified_type => |qti| .{
+                .first_reloc = &qti.ptr(dwarf).debug_info_first_reloc,
+            },
+            .debug_info_const => |cpi| .{
+                .first_reloc = &Const.ptr(cpi, dwarf).debug_info_first_reloc,
+            },
+            .debug_info_global => |gi| .{ .first_reloc = &gi.ptr(dwarf).debug_info_first_reloc },
+            .debug_info_func => |fi| opts: {
+                const func = fi.ptr(dwarf);
+                break :opts .{
+                    .first_reloc = &func.debug_info_first_reloc,
+                    .skip_nodes = .{func.debug_line_ni},
+                };
+            },
+            .debug_info_decl => |di| .{ .first_reloc = &di.ptr(dwarf).debug_info_first_reloc },
+            .debug_line_func => |fi| opts: {
+                const func = fi.ptr(dwarf);
+                break :opts .{
+                    .first_reloc = &func.debug_line_first_reloc,
+                    .skip_nodes = .{func.debug_info_ni},
+                };
+            },
+            .debug_rnglists_header => .{ .first_reloc = &dwarf.debug_rnglists.header_first_reloc },
+        };
+        switch (opts.first_reloc.*) {
+            .none => {},
+            _ => |first_ri| for (
+                dwarf.relocs.items[@backingInt(first_ri)..],
+                @backingInt(first_ri)..,
+            ) |*reloc, reloc_index| {
+                if (reloc.bits.deleted) continue;
+                if (reloc.node != node) {
+                    for (opts.skip_nodes) |skip_node| {
+                        if (reloc.node.toOptional() == skip_node) break;
+                    } else break;
+                    continue;
+                }
+                const ri: Reloc.Index = @fromBackingInt(@intCast(reloc_index));
+                ri.delete(dwarf);
+            },
+        }
+        opts.first_reloc.* = @fromBackingInt(@intCast(dwarf.relocs.items.len));
+    } else unreachable;
+}
+
+fn addRelocAssumeCapacity(
+    dwarf: *Dwarf,
+    mf: *const link.MappedFile,
+    format: DW.Format,
+    node: link.MappedFile.Node.Index,
+    offset: usize,
+    base: Reloc.Base,
+    target: link.MappedFile.Node.Index,
+    addend: Reloc.Addend,
+) void {
+    const ri: Reloc.Index = @fromBackingInt(@intCast(dwarf.relocs.items.len));
+    const first_target_reloc = Reloc.firstTarget(target, dwarf);
+    const next = first_target_reloc.*;
+    first_target_reloc.* = ri;
+    if (next != .none) next.ptr(dwarf).prev = ri;
+    dwarf.relocs.appendAssumeCapacity(.{
+        .node = node,
+        .offset = offset,
+        .target = target,
+        .bits = .{
+            .deleted = false,
+            .format = format,
+            .base = base,
+            .addend = addend,
+            .result = .ok,
+        },
+        .next = next,
+        .prev = .none,
+    });
+    ri.ptr(dwarf).apply(dwarf, mf);
+}
+
+pub fn applyNodeTargetRelocs(
+    dwarf: *Dwarf,
+    mf: *const link.MappedFile,
+    node: link.MappedFile.Node.Index,
+    first_target_reloc: Reloc.Index,
+) void {
+    var target_reloc_it = first_target_reloc;
+    while (target_reloc_it != .none) {
+        const target_reloc = target_reloc_it.ptr(dwarf);
+        assert(target_reloc.target == node);
+        target_reloc.apply(dwarf, mf);
+        target_reloc_it = target_reloc.next;
+    }
 }
 
 fn DeclValEnum(comptime T: type) type {
@@ -4770,10 +5328,10 @@ pub const AbbrevCode = enum {
     type_decl_incomplete_struct,
     type_decl_empty_struct,
     type_decl_struct,
-    decl_empty_packed_struct,
-    decl_packed_struct,
-    type_decl_empty_packed_struct,
-    type_decl_packed_struct,
+    decl_empty_bitpack_struct,
+    decl_bitpack_struct,
+    type_decl_empty_bitpack_struct,
+    type_decl_bitpack_struct,
     decl_empty_incomplete_union,
     decl_incomplete_union,
     decl_empty_union,
@@ -4782,10 +5340,10 @@ pub const AbbrevCode = enum {
     type_decl_incomplete_union,
     type_decl_empty_union,
     type_decl_union,
-    decl_empty_packed_union,
-    decl_packed_union,
-    type_decl_empty_packed_union,
-    type_decl_packed_union,
+    decl_empty_bitpack_union,
+    decl_bitpack_union,
+    type_decl_empty_bitpack_union,
+    type_decl_bitpack_union,
     decl_type,
     decl_const,
     decl_const_fully_runtime,
@@ -4798,6 +5356,7 @@ pub const AbbrevCode = enum {
     decl_func_generic,
     decl_extern_empty_func,
     decl_extern_func,
+    decl_extern_var,
     decl_specification_empty_struct,
     decl_specification_struct,
     type_decl_specification_empty_struct,
@@ -4826,20 +5385,20 @@ pub const AbbrevCode = enum {
     decl_instance_struct,
     type_decl_instance_empty_struct,
     type_decl_instance_struct,
-    decl_instance_empty_packed_struct,
-    decl_instance_packed_struct,
-    type_decl_instance_empty_packed_struct,
-    type_decl_instance_packed_struct,
+    decl_instance_empty_bitpack_struct,
+    decl_instance_bitpack_struct,
+    type_decl_instance_empty_bitpack_struct,
+    type_decl_instance_bitpack_struct,
     decl_instance_empty_incomplete_union,
     decl_instance_incomplete_union,
     decl_instance_empty_union,
     decl_instance_union,
     type_decl_instance_empty_union,
     type_decl_instance_union,
-    decl_instance_empty_packed_union,
-    decl_instance_packed_union,
-    type_decl_instance_empty_packed_union,
-    type_decl_instance_packed_union,
+    decl_instance_empty_bitpack_union,
+    decl_instance_bitpack_union,
+    type_decl_instance_empty_bitpack_union,
+    type_decl_instance_bitpack_union,
     decl_instance_type,
     decl_instance_const,
     decl_instance_const_fully_runtime,
@@ -4874,9 +5433,9 @@ pub const AbbrevCode = enum {
     inferred_error_set_type,
     ptr_type,
     ptr_sentinel_type,
-    is_aligned,
-    is_const,
-    is_volatile,
+    aligned_type,
+    const_type,
+    volatile_type,
     array_type,
     array_sentinel_type,
     vector_type,
@@ -4889,6 +5448,10 @@ pub const AbbrevCode = enum {
     is_var_args,
     generated_empty_enum_type,
     generated_enum_type,
+    generated_empty_tag_type,
+    generated_tag_type,
+    generated_empty_error_set_type,
+    generated_error_set_type,
     generated_empty_struct_type,
     generated_struct_type,
     generated_union_type,
@@ -4933,15 +5496,15 @@ pub const AbbrevCode = enum {
     comptime_value_elem_runtime,
     comptime_value_elem_comptime,
     // low-frequency should appear last
-    compile_unit,
-    module,
     module_dependency,
+    module,
+    compile_unit,
 
-    const decl_size = uleb128Size(@backingInt(AbbrevCode.decl_func_generic));
+    const decl_size = std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.decl_func_generic));
     comptime {
-        assert(uleb128Size(@backingInt(AbbrevCode.pad_1)) == 1);
-        assert(uleb128Size(@backingInt(AbbrevCode.pad_n)) == 1);
-        assert(uleb128Size(@backingInt(AbbrevCode.decl_lost)) == decl_size);
+        assert(std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.pad_1)) == 1);
+        assert(std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.pad_n)) == 1);
+        assert(std.leb.neededBytes(.unsigned, @backingInt(AbbrevCode.decl_lost)) == decl_size);
     }
 
     const Attr = struct {
@@ -4949,7 +5512,7 @@ pub const AbbrevCode = enum {
         DeclValEnum(DW.FORM),
     };
     const common_decl_attrs = &[_]Attr{
-        .{ .ZIG_parent, .ref_addr },
+        .{ .ZIG_parent, .ref8 },
         .{ .decl_line, .data4 },
         .{ .decl_column, .udata },
     };
@@ -4967,8 +5530,8 @@ pub const AbbrevCode = enum {
         .{ .declaration, .flag_present },
     };
     const decl_instance_attrs = &[_]Attr{
-        .{ .ZIG_parent, .ref_addr },
-        .{ .specification, .ref_addr },
+        .{ .ZIG_parent, .ref8 },
+        .{ .specification, .ref8 },
     };
     const type_decl_instance_attrs = decl_instance_attrs ++ .{
         .{ .name, .strx },
@@ -5004,14 +5567,14 @@ pub const AbbrevCode = enum {
         .decl_empty_enum = .{
             .tag = .enumeration_type,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_enum = .{
             .tag = .enumeration_type,
             .children = true,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .type_decl_empty_incomplete_enum = .{
@@ -5026,14 +5589,14 @@ pub const AbbrevCode = enum {
         .type_decl_empty_enum = .{
             .tag = .enumeration_type,
             .attrs = type_decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .type_decl_enum = .{
             .tag = .enumeration_type,
             .children = true,
             .attrs = type_decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_empty_incomplete_struct = .{
@@ -5084,30 +5647,30 @@ pub const AbbrevCode = enum {
                 .{ .alignment, .udata },
             },
         },
-        .decl_empty_packed_struct = .{
+        .decl_empty_bitpack_struct = .{
             .tag = .structure_type,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .decl_packed_struct = .{
+        .decl_bitpack_struct = .{
             .tag = .structure_type,
             .children = true,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_empty_packed_struct = .{
+        .type_decl_empty_bitpack_struct = .{
             .tag = .structure_type,
             .attrs = type_decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_packed_struct = .{
+        .type_decl_bitpack_struct = .{
             .tag = .structure_type,
             .children = true,
             .attrs = type_decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_empty_incomplete_union = .{
@@ -5158,43 +5721,43 @@ pub const AbbrevCode = enum {
                 .{ .alignment, .udata },
             },
         },
-        .decl_empty_packed_union = .{
+        .decl_empty_bitpack_union = .{
             .tag = .union_type,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .decl_packed_union = .{
+        .decl_bitpack_union = .{
             .tag = .union_type,
             .children = true,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_empty_packed_union = .{
+        .type_decl_empty_bitpack_union = .{
             .tag = .union_type,
             .attrs = type_decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_packed_union = .{
+        .type_decl_bitpack_union = .{
             .tag = .union_type,
             .children = true,
             .attrs = type_decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_type = .{
             .tag = .imported_declaration,
             .attrs = decl_attrs ++ .{
-                .{ .import, .ref_addr },
+                .{ .import, .ref8 },
             },
         },
         .decl_const = .{
             .tag = .constant,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
             },
@@ -5203,7 +5766,7 @@ pub const AbbrevCode = enum {
             .tag = .constant,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
                 .{ .const_value, .block },
@@ -5213,28 +5776,28 @@ pub const AbbrevCode = enum {
             .tag = .constant,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .decl_const_fully_comptime = .{
             .tag = .constant,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .decl_var = .{
             .tag = .variable,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
@@ -5244,7 +5807,7 @@ pub const AbbrevCode = enum {
             .tag = .subprogram,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .low_pc, .addrx },
                 .{ .high_pc, .data4 },
                 .{ .alignment, .udata },
@@ -5257,7 +5820,7 @@ pub const AbbrevCode = enum {
             .children = true,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .low_pc, .addrx },
                 .{ .high_pc, .data4 },
                 .{ .alignment, .udata },
@@ -5268,22 +5831,21 @@ pub const AbbrevCode = enum {
         .decl_empty_func_generic = .{
             .tag = .subprogram,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_func_generic = .{
             .tag = .subprogram,
             .children = true,
             .attrs = decl_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_extern_empty_func = .{
             .tag = .subprogram,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
-                .{ .low_pc, .addr },
+                .{ .type, .ref8 },
                 .{ .external, .flag_present },
                 .{ .noreturn, .flag },
             },
@@ -5293,10 +5855,18 @@ pub const AbbrevCode = enum {
             .children = true,
             .attrs = decl_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
-                .{ .low_pc, .addr },
+                .{ .type, .ref8 },
                 .{ .external, .flag_present },
                 .{ .noreturn, .flag },
+            },
+        },
+        .decl_extern_var = .{
+            .tag = .variable,
+            .attrs = decl_attrs ++ .{
+                .{ .linkage_name, .strx },
+                .{ .type, .ref8 },
+                .{ .alignment, .udata },
+                .{ .external, .flag_present },
             },
         },
         .decl_specification_empty_struct = .{
@@ -5381,27 +5951,27 @@ pub const AbbrevCode = enum {
         .decl_instance_empty_enum = .{
             .tag = .enumeration_type,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_instance_enum = .{
             .tag = .enumeration_type,
             .children = true,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .type_decl_instance_empty_enum = .{
             .tag = .enumeration_type,
             .attrs = type_decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .type_decl_instance_enum = .{
             .tag = .enumeration_type,
             .children = true,
             .attrs = type_decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_instance_empty_incomplete_struct = .{
@@ -5443,30 +6013,30 @@ pub const AbbrevCode = enum {
                 .{ .alignment, .udata },
             },
         },
-        .decl_instance_empty_packed_struct = .{
+        .decl_instance_empty_bitpack_struct = .{
             .tag = .structure_type,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .decl_instance_packed_struct = .{
+        .decl_instance_bitpack_struct = .{
             .tag = .structure_type,
             .children = true,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_instance_empty_packed_struct = .{
+        .type_decl_instance_empty_bitpack_struct = .{
             .tag = .structure_type,
             .attrs = type_decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_instance_packed_struct = .{
+        .type_decl_instance_bitpack_struct = .{
             .tag = .structure_type,
             .children = true,
             .attrs = type_decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_instance_empty_incomplete_union = .{
@@ -5508,43 +6078,43 @@ pub const AbbrevCode = enum {
                 .{ .alignment, .udata },
             },
         },
-        .decl_instance_empty_packed_union = .{
+        .decl_instance_empty_bitpack_union = .{
             .tag = .union_type,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .decl_instance_packed_union = .{
+        .decl_instance_bitpack_union = .{
             .tag = .union_type,
             .children = true,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_instance_empty_packed_union = .{
+        .type_decl_instance_empty_bitpack_union = .{
             .tag = .union_type,
             .attrs = type_decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .type_decl_instance_packed_union = .{
+        .type_decl_instance_bitpack_union = .{
             .tag = .union_type,
             .children = true,
             .attrs = type_decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_instance_type = .{
             .tag = .imported_declaration,
             .attrs = decl_instance_attrs ++ .{
-                .{ .import, .ref_addr },
+                .{ .import, .ref8 },
             },
         },
         .decl_instance_const = .{
             .tag = .constant,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
             },
@@ -5553,7 +6123,7 @@ pub const AbbrevCode = enum {
             .tag = .constant,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
                 .{ .const_value, .block },
@@ -5563,28 +6133,28 @@ pub const AbbrevCode = enum {
             .tag = .constant,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .decl_instance_const_fully_comptime = .{
             .tag = .constant,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .decl_instance_var = .{
             .tag = .variable,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
                 .{ .alignment, .udata },
                 .{ .external, .flag },
@@ -5594,7 +6164,7 @@ pub const AbbrevCode = enum {
             .tag = .subprogram,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .low_pc, .addrx },
                 .{ .high_pc, .data4 },
                 .{ .alignment, .udata },
@@ -5607,7 +6177,7 @@ pub const AbbrevCode = enum {
             .children = true,
             .attrs = decl_instance_attrs ++ .{
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .low_pc, .addrx },
                 .{ .high_pc, .data4 },
                 .{ .alignment, .udata },
@@ -5618,14 +6188,14 @@ pub const AbbrevCode = enum {
         .decl_instance_empty_func_generic = .{
             .tag = .subprogram,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .decl_instance_func_generic = .{
             .tag = .subprogram,
             .children = true,
             .attrs = decl_instance_attrs ++ .{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .empty_file = .{
@@ -5663,7 +6233,7 @@ pub const AbbrevCode = enum {
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .data_member_location, .udata },
                 .{ .artificial, .flag_present },
             },
@@ -5672,7 +6242,7 @@ pub const AbbrevCode = enum {
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .data_member_location, .udata },
                 .{ .alignment, .udata },
             },
@@ -5681,7 +6251,7 @@ pub const AbbrevCode = enum {
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .data_member_location, .udata },
                 .{ .alignment, .udata },
                 .{ .default_value, .block },
@@ -5691,21 +6261,21 @@ pub const AbbrevCode = enum {
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .data_member_location, .udata },
                 .{ .alignment, .udata },
                 .{ .default_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .field_default_fully_comptime = .{
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .data_member_location, .udata },
                 .{ .alignment, .udata },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .field_comptime = .{
@@ -5713,7 +6283,7 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .field_comptime_fully_runtime = .{
@@ -5721,7 +6291,7 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
             },
         },
@@ -5730,9 +6300,9 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .field_comptime_fully_comptime = .{
@@ -5740,15 +6310,15 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .packed_field = .{
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .data_bit_offset, .udata },
             },
         },
@@ -5756,7 +6326,7 @@ pub const AbbrevCode = enum {
             .tag = .variant_part,
             .children = true,
             .attrs = &.{
-                .{ .discr, .ref_addr },
+                .{ .discr, .ref8 },
             },
         },
         .tagged_union_field = .{
@@ -5789,69 +6359,67 @@ pub const AbbrevCode = enum {
         .inferred_error_set_type = .{
             .tag = .typedef,
             .attrs = &.{
-                .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .ptr_type = .{
             .tag = .pointer_type,
             .attrs = &.{
-                .{ .name, .strx },
+                .{ .ZIG_pointer_size, .data1 },
                 .{ .address_class, .data1 },
-                .{ .type, .ref_addr },
+                .{ .ZIG_allowzero, .flag },
+                .{ .type, .ref8 },
             },
         },
         .ptr_sentinel_type = .{
             .tag = .pointer_type,
             .attrs = &.{
-                .{ .name, .strx },
+                .{ .ZIG_pointer_size, .data1 },
                 .{ .ZIG_sentinel, .block },
                 .{ .address_class, .data1 },
-                .{ .type, .ref_addr },
+                .{ .ZIG_allowzero, .flag },
+                .{ .type, .ref8 },
             },
         },
-        .is_aligned = .{
+        .aligned_type = .{
             .tag = .typedef,
             .attrs = &.{
                 .{ .alignment, .udata },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .is_const = .{
+        .const_type = .{
             .tag = .const_type,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
-        .is_volatile = .{
+        .volatile_type = .{
             .tag = .volatile_type,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .array_type = .{
             .tag = .array_type,
             .children = true,
             .attrs = &.{
-                .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .array_sentinel_type = .{
             .tag = .array_type,
             .children = true,
             .attrs = &.{
-                .{ .name, .strx },
                 .{ .ZIG_sentinel, .block },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .vector_type = .{
             .tag = .array_type,
             .children = true,
             .attrs = &.{
-                .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .GNU_vector, .flag_present },
             },
         },
@@ -5864,38 +6432,36 @@ pub const AbbrevCode = enum {
         .array_len = .{
             .tag = .subrange_type,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .count, .udata },
             },
         },
         .empty_func_type = .{
             .tag = .subroutine_type,
             .attrs = &.{
-                .{ .name, .strx },
                 .{ .calling_convention, .data1 },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .func_type = .{
             .tag = .subroutine_type,
             .children = true,
             .attrs = &.{
-                .{ .name, .strx },
                 .{ .calling_convention, .data1 },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .param = .{
             .tag = .formal_parameter,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .unnamed_param = .{
             .tag = .formal_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .is_var_args = .{
@@ -5905,7 +6471,8 @@ pub const AbbrevCode = enum {
             .tag = .enumeration_type,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .artificial, .flag_present },
             },
         },
         .generated_enum_type = .{
@@ -5913,32 +6480,65 @@ pub const AbbrevCode = enum {
             .children = true,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .artificial, .flag_present },
+            },
+        },
+        .generated_empty_tag_type = .{
+            .tag = .enumeration_type,
+            .attrs = &.{
+                .{ .ZIG_parent, .ref8 },
+                .{ .type, .ref8 },
+                .{ .artificial, .flag_present },
+            },
+        },
+        .generated_tag_type = .{
+            .tag = .enumeration_type,
+            .children = true,
+            .attrs = &.{
+                .{ .ZIG_parent, .ref8 },
+                .{ .type, .ref8 },
+                .{ .artificial, .flag_present },
+            },
+        },
+        .generated_empty_error_set_type = .{
+            .tag = .enumeration_type,
+            .attrs = &.{
+                .{ .type, .ref8 },
+                .{ .artificial, .flag_present },
+            },
+        },
+        .generated_error_set_type = .{
+            .tag = .enumeration_type,
+            .children = true,
+            .attrs = &.{
+                .{ .type, .ref8 },
+                .{ .artificial, .flag_present },
             },
         },
         .generated_empty_struct_type = .{
             .tag = .structure_type,
             .attrs = &.{
-                .{ .name, .strx },
                 .{ .declaration, .flag },
+                .{ .artificial, .flag_present },
             },
         },
         .generated_struct_type = .{
             .tag = .structure_type,
             .children = true,
             .attrs = &.{
-                .{ .name, .strx },
                 .{ .byte_size, .udata },
                 .{ .alignment, .udata },
+                .{ .artificial, .flag_present },
             },
         },
         .generated_union_type = .{
             .tag = .union_type,
             .children = true,
             .attrs = &.{
-                .{ .name, .strx },
                 .{ .byte_size, .udata },
                 .{ .alignment, .udata },
+                .{ .artificial, .flag_present },
             },
         },
         .capture_specification = .{
@@ -5950,35 +6550,35 @@ pub const AbbrevCode = enum {
         .comptime_capture = .{
             .tag = .template_value_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .comptime_capture_runtime = .{
             .tag = .template_value_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
             },
         },
         .comptime_capture_partially_comptime = .{
             .tag = .template_value_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .comptime_capture_fully_comptime = .{
             .tag = .template_value_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .runtime_capture = .{
             .tag = .template_type_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .nav_capture = .{
@@ -5990,10 +6590,9 @@ pub const AbbrevCode = enum {
         .builtin_extern_empty_func = .{
             .tag = .subprogram,
             .attrs = &.{
-                .{ .ZIG_parent, .ref_addr },
+                .{ .ZIG_parent, .ref8 },
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
-                .{ .low_pc, .addr },
+                .{ .type, .ref8 },
                 .{ .external, .flag_present },
                 .{ .noreturn, .flag },
             },
@@ -6002,10 +6601,9 @@ pub const AbbrevCode = enum {
             .tag = .subprogram,
             .children = true,
             .attrs = &.{
-                .{ .ZIG_parent, .ref_addr },
+                .{ .ZIG_parent, .ref8 },
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
-                .{ .low_pc, .addr },
+                .{ .type, .ref8 },
                 .{ .external, .flag_present },
                 .{ .noreturn, .flag },
             },
@@ -6013,10 +6611,9 @@ pub const AbbrevCode = enum {
         .builtin_extern_var = .{
             .tag = .variable,
             .attrs = &.{
-                .{ .ZIG_parent, .ref_addr },
+                .{ .ZIG_parent, .ref8 },
                 .{ .linkage_name, .strx },
-                .{ .type, .ref_addr },
-                .{ .location, .exprloc },
+                .{ .type, .ref8 },
                 .{ .alignment, .udata },
                 .{ .external, .flag_present },
             },
@@ -6039,7 +6636,7 @@ pub const AbbrevCode = enum {
         .empty_inlined_func = .{
             .tag = .inlined_subroutine,
             .attrs = &.{
-                .{ .abstract_origin, .ref_addr },
+                .{ .abstract_origin, .ref8 },
                 .{ .ZIG_call_line_relative, .udata },
                 .{ .call_column, .udata },
                 .{ .low_pc, .addr },
@@ -6050,7 +6647,7 @@ pub const AbbrevCode = enum {
             .tag = .inlined_subroutine,
             .children = true,
             .attrs = &.{
-                .{ .abstract_origin, .ref_addr },
+                .{ .abstract_origin, .ref8 },
                 .{ .ZIG_call_line_relative, .udata },
                 .{ .call_column, .udata },
                 .{ .low_pc, .addr },
@@ -6061,14 +6658,14 @@ pub const AbbrevCode = enum {
             .tag = .formal_parameter,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
             },
         },
         .unnamed_arg = .{
             .tag = .formal_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
             },
         },
@@ -6077,7 +6674,7 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .comptime_arg_fully_runtime = .{
@@ -6085,7 +6682,7 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
             },
         },
@@ -6094,9 +6691,9 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .comptime_arg_fully_comptime = .{
@@ -6104,22 +6701,22 @@ pub const AbbrevCode = enum {
             .attrs = &.{
                 .{ .const_expr, .flag_present },
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .unnamed_comptime_arg = .{
             .tag = .formal_parameter,
             .attrs = &.{
                 .{ .const_expr, .flag_present },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .unnamed_comptime_arg_fully_runtime = .{
             .tag = .formal_parameter,
             .attrs = &.{
                 .{ .const_expr, .flag_present },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
             },
         },
@@ -6127,30 +6724,30 @@ pub const AbbrevCode = enum {
             .tag = .formal_parameter,
             .attrs = &.{
                 .{ .const_expr, .flag_present },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .unnamed_comptime_arg_fully_comptime = .{
             .tag = .formal_parameter,
             .attrs = &.{
                 .{ .const_expr, .flag_present },
-                .{ .type, .ref_addr },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .extern_param = .{
             .tag = .formal_parameter,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .local_var = .{
             .tag = .variable,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
             },
         },
@@ -6158,14 +6755,14 @@ pub const AbbrevCode = enum {
             .tag = .constant,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .local_const_fully_runtime = .{
             .tag = .constant,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
             },
         },
@@ -6173,36 +6770,36 @@ pub const AbbrevCode = enum {
             .tag = .constant,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .block },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .local_const_fully_comptime = .{
             .tag = .constant,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .type, .ref_addr },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .type, .ref8 },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .undefined_comptime_value = .{
             .tag = .ZIG_comptime_value,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .aggregate_undefined_comptime_value = .{
             .tag = .ZIG_comptime_value,
             .children = true,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
             },
         },
         .comptime_value = .{
             .tag = .ZIG_comptime_value,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .indirect },
             },
         },
@@ -6210,14 +6807,14 @@ pub const AbbrevCode = enum {
             .tag = .ZIG_comptime_value,
             .children = true,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .const_value, .indirect },
             },
         },
         .location_comptime_value = .{
             .tag = .ZIG_comptime_value,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
             },
         },
@@ -6225,7 +6822,7 @@ pub const AbbrevCode = enum {
             .tag = .ZIG_comptime_value,
             .children = true,
             .attrs = &.{
-                .{ .type, .ref_addr },
+                .{ .type, .ref8 },
                 .{ .location, .exprloc },
             },
         },
@@ -6240,7 +6837,7 @@ pub const AbbrevCode = enum {
             .tag = .member,
             .attrs = &.{
                 .{ .name, .strx },
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
         .comptime_value_elem_runtime = .{
@@ -6252,24 +6849,14 @@ pub const AbbrevCode = enum {
         .comptime_value_elem_comptime = .{
             .tag = .member,
             .attrs = &.{
-                .{ .ZIG_comptime_value, .ref_addr },
+                .{ .ZIG_comptime_value, .ref8 },
             },
         },
-        .compile_unit = .{
-            .tag = .compile_unit,
-            .children = true,
+        .module_dependency = .{
+            .tag = .imported_module,
             .attrs = &.{
-                .{ .language, .data1 },
-                .{ .base_types, .ref_addr },
-                .{ .stmt_list, .sec_offset },
-                .{ .addr_base, .sec_offset },
-                .{ .rnglists_base, .sec_offset },
-                .{ .str_offsets_base, .sec_offset },
-                .{ .producer, .strx1 },
-                .{ .comp_dir, .line_strp },
-                .{ .name, .line_strp },
-                .{ .ranges, .rnglistx },
-                .{ .use_UTF8, .flag_present },
+                .{ .name, .strx },
+                .{ .import, .ref8 },
             },
         },
         .module = .{
@@ -6277,34 +6864,30 @@ pub const AbbrevCode = enum {
             .children = true,
             .attrs = &.{
                 .{ .name, .strx },
+                .{ .type, .ref8 },
                 .{ .ranges, .rnglistx },
             },
         },
-        .module_dependency = .{
-            .tag = .imported_module,
+        .compile_unit = .{
+            .tag = .compile_unit,
+            .children = true,
             .attrs = &.{
-                .{ .name, .strx },
-                .{ .import, .ref_addr },
+                .{ .language, .data1 },
+                .{ .stmt_list, .sec_offset },
+                .{ .addr_base, .sec_offset },
+                .{ .rnglists_base, .sec_offset },
+                .{ .str_offsets_base, .sec_offset },
+                .{ .use_UTF8, .flag_present },
+                .{ .producer, .strx1 },
+                .{ .comp_dir, .line_strp },
+                .{ .name, .strx1 },
+                .{ .ranges, .rnglistx },
             },
         },
     });
 };
 
-pub fn uleb128Size(value: anytype) u32 {
-    var buf: [std.atomic.cache_line]u8 = undefined;
-    var dw: std.Io.Writer.Discarding = .init(&buf);
-    dw.writer.writeUleb128(value) catch unreachable;
-    return @intCast(dw.fullCount());
-}
-
-pub fn sleb128Size(value: anytype) u32 {
-    var buf: [std.atomic.cache_line]u8 = undefined;
-    var dw: std.Io.Writer.Discarding = .init(&buf);
-    dw.writer.writeSleb128(value) catch unreachable;
-    return @intCast(dw.fullCount());
-}
-
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const codegen = @import("../codegen.zig");
 const Compilation = @import("../Compilation.zig");
 const dev = @import("../dev.zig");
@@ -6313,7 +6896,7 @@ const Dwarf = @This();
 const InternPool = @import("../InternPool.zig");
 const link = @import("../link.zig");
 const log = std.log.scoped(.dwarf);
-const Module = @import("../Module.zig");
+const ZigModule = @import("../Module.zig");
 const std = @import("std");
 const target_info = @import("../target.zig");
 const Type = @import("../Type.zig");

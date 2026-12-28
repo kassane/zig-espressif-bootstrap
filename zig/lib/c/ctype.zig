@@ -3,8 +3,8 @@ const std = @import("std");
 const symbol = @import("../c.zig").symbol;
 
 comptime {
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
-        // Functions specific to musl and wasi-libc.
+    if (builtin.target.isMuslLibC()) {
+        // Functions specific to musl.
         symbol(&isalnum, "isalnum");
         symbol(&isalpha, "isalpha");
         symbol(&isblank, "isblank");
@@ -166,7 +166,8 @@ fn __isxdigit_l(c: c_int, locale: *anyopaque) callconv(.c) c_int {
 }
 
 fn tolower(c: c_int) callconv(.c) c_int {
-    return std.ascii.toLower(@truncate(@as(c_uint, @bitCast(c))));
+    if (isupper(c) != 0) return std.ascii.toLower(@intCast(c));
+    return c;
 }
 
 fn __tolower_l(c: c_int, locale: *anyopaque) callconv(.c) c_int {
@@ -175,7 +176,8 @@ fn __tolower_l(c: c_int, locale: *anyopaque) callconv(.c) c_int {
 }
 
 fn toupper(c: c_int) callconv(.c) c_int {
-    return std.ascii.toUpper(@truncate(@as(c_uint, @bitCast(c))));
+    if (islower(c) != 0) return std.ascii.toUpper(@intCast(c));
+    return c;
 }
 
 fn __toupper_l(c: c_int, locale: *anyopaque) callconv(.c) c_int {

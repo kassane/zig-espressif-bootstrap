@@ -6,7 +6,7 @@ const is_linux = builtin.os.tag == .linux;
 const std = @import("../../std.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const posix = std.posix;
 const linux = std.os.linux;
 const testing = std.testing;
@@ -17,6 +17,7 @@ fd: linux.fd_t = -1,
 sq: SubmissionQueue,
 cq: CompletionQueue,
 flags: u32,
+int_flags: u8,
 features: u32,
 
 /// A friendly way to setup an io_uring, with default linux.io_uring_params.
@@ -116,6 +117,8 @@ pub fn init_params(entries: u16, p: *linux.io_uring_params) !IoUring {
         .sq = sq,
         .cq = cq,
         .flags = p.flags,
+        // TODO set int_flags according to p.flags
+        .int_flags = 0,
         .features = p.features,
     };
 }
@@ -127,6 +130,21 @@ pub fn deinit(self: *IoUring) void {
     self.sq.deinit();
     _ = linux.close(self.fd);
     self.fd = -1;
+}
+
+pub fn io_uring_set_io_wait(self: *IoUring, enable_iowait: bool) !void {
+    if ((self.features & linux.IORING_FEAT_NO_IOWAIT) == 0) {
+        return error.SystemOutdated;
+    }
+    if (enable_iowait) {
+        self.int_flags &= ~@as(u8, linux.IORING_INT_FLAG_NO_IOWAIT);
+    } else {
+        self.int_flags |= linux.IORING_INT_FLAG_NO_IOWAIT;
+    }
+}
+
+pub fn ring_enter_flags(self: *IoUring) u32 {
+    return self.int_flags & linux.IORING_INT_FLAGS_MASK;
 }
 
 /// Returns a pointer to a vacant SQE, or an error if the submission queue is full.
@@ -163,7 +181,7 @@ pub fn submit(self: *IoUring) !u32 {
 /// Matches the implementation of io_uring_submit_and_wait() in liburing.
 pub fn submit_and_wait(self: *IoUring, wait_nr: u32) !u32 {
     const submitted = self.flush_sq();
-    var flags: u32 = 0;
+    var flags: u32 = self.ring_enter_flags();
     if (self.sq_ring_needs_enter(&flags) or wait_nr > 0) {
         if (wait_nr > 0 or (self.flags & linux.IORING_SETUP_IOPOLL) != 0) {
             flags |= linux.IORING_ENTER_GETEVENTS;
@@ -240,7 +258,7 @@ pub fn flush_sq(self: *IoUring) u32 {
 /// For the latter case, we set the SQ thread wakeup flag.
 /// Matches the implementation of sq_ring_needs_enter() in liburing.
 pub fn sq_ring_needs_enter(self: *IoUring, flags: *u32) bool {
-    assert(flags.* == 0);
+    assert(flags.* & (~@as(u8, linux.IORING_INT_FLAGS_MASK)) == 0);
     if ((self.flags & linux.IORING_SETUP_SQPOLL) == 0) return true;
     if ((@atomicLoad(u32, self.sq.flags, .unordered) & linux.IORING_SQ_NEED_WAKEUP) != 0) {
         flags.* |= linux.IORING_ENTER_SQ_WAKEUP;
@@ -257,6 +275,14 @@ pub fn sq_ready(self: *IoUring) u32 {
     // Always use the shared ring state (i.e. head and not sqe_head) to avoid going out of sync,
     // see https://github.com/axboe/liburing/issues/92.
     return self.sq.sqe_tail -% @atomicLoad(u32, self.sq.head, .acquire);
+}
+
+/// Returns how much space is left in the SQ ring.
+/// That is, how many times you may call get_sqe() before encountering an error.SubmissionQueueFull.
+/// Matches the implementation of io_uring_sq_space_left.
+pub fn sq_space_left(self: *IoUring) u32 {
+    const sq_capacity: u32 = @intCast(self.sq.sqes.len);
+    return sq_capacity - self.sq_ready();
 }
 
 /// Returns the number of CQEs in the completion queue, i.e. its length.
@@ -280,7 +306,8 @@ pub fn copy_cqes(self: *IoUring, cqes: []linux.io_uring_cqe, wait_nr: u32) !u32 
     const count = self.copy_cqes_ready(cqes);
     if (count > 0) return count;
     if (self.cq_ring_needs_flush() or wait_nr > 0) {
-        _ = try self.enter(0, wait_nr, linux.IORING_ENTER_GETEVENTS);
+        const flags = self.ring_enter_flags() | linux.IORING_ENTER_GETEVENTS;
+        _ = try self.enter(0, wait_nr, flags);
         return self.copy_cqes_ready(cqes);
     }
     return 0;
@@ -373,7 +400,7 @@ pub const ReadBuffer = union(enum) {
     buffer: []u8,
 
     /// io_uring will read directly into these buffers using readv.
-    iovecs: []const posix.iovec,
+    iovecs: []const linux.iovec,
 
     /// io_uring will select a buffer that has previously been provided with `provide_buffers`.
     /// The buffer group reference by `group_id` must contain at least one buffer for the read to work.
@@ -456,7 +483,7 @@ pub fn read_fixed(
     self: *IoUring,
     user_data: u64,
     fd: linux.fd_t,
-    buffer: *posix.iovec,
+    buffer: *linux.iovec,
     offset: u64,
     buffer_index: u16,
 ) !*linux.io_uring_sqe {
@@ -474,7 +501,7 @@ pub fn writev(
     self: *IoUring,
     user_data: u64,
     fd: linux.fd_t,
-    iovecs: []const posix.iovec_const,
+    iovecs: []const linux.iovec_const,
     offset: u64,
 ) !*linux.io_uring_sqe {
     const sqe = try self.get_sqe();
@@ -492,7 +519,7 @@ pub fn write_fixed(
     self: *IoUring,
     user_data: u64,
     fd: linux.fd_t,
-    buffer: *posix.iovec,
+    buffer: *linux.iovec,
     offset: u64,
     buffer_index: u16,
 ) !*linux.io_uring_sqe {
@@ -994,6 +1021,24 @@ pub fn cancel(
     return sqe;
 }
 
+/// Queues (but does not submit) an SQE to remove an existing operation on a file descriptor.
+/// Returns a pointer to the SQE.
+///
+/// Use the `IORING_ASYNC_CANCEL_ALL` flag if you wish to cancel operations on the fd which are
+/// either pending in the submission queue, or were submitted in a previous batch and are currently inflight.
+pub fn cancel_fd(
+    self: *IoUring,
+    user_data: u64,
+    fd: linux.fd_t,
+    flags: u32,
+) !*linux.io_uring_sqe {
+    assert(fd >= 0);
+    const sqe = try self.get_sqe();
+    sqe.prep_cancel_fd(fd, flags);
+    sqe.user_data = user_data;
+    return sqe;
+}
+
 /// Queues (but does not submit) an SQE to perform a `shutdown(2)`.
 /// Returns a pointer to the SQE.
 ///
@@ -1290,7 +1335,7 @@ pub fn unregister_napi(self: *IoUring, napi: *linux.io_uring_napi) !void {
 }
 
 /// Registers an array of buffers for use with `read_fixed` and `write_fixed`.
-pub fn register_buffers(self: *IoUring, buffers: []const posix.iovec) !void {
+pub fn register_buffers(self: *IoUring, buffers: []const linux.iovec) !void {
     assert(self.fd >= 0);
     const res = linux.io_uring_register(
         self.fd,
@@ -1856,7 +1901,6 @@ pub fn buf_ring_advance(br: *linux.io_uring_buf_ring, count: u16) void {
 }
 
 test BufferGroup {
-    if (builtin.target.cpu.arch.isPowerPC()) return; // https://codeberg.org/ziglang/zig/issues/31562
     if (!is_linux) return error.SkipZigTest;
 
     const io = testing.io;
@@ -1925,6 +1969,5 @@ test BufferGroup {
 }
 
 test {
-    if (builtin.target.cpu.arch.isPowerPC()) return; // https://codeberg.org/ziglang/zig/issues/31562
     if (is_linux) _ = @import("IoUring/test.zig");
 }

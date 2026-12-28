@@ -20,7 +20,7 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
 
     switch (ty.zigTypeTag(zcu)) {
         .@"struct", .@"union" => {
-            if (ty.containerLayout(zcu) == .@"packed") {
+            if (ty.containerLayout(zcu) == .@"bitpack") {
                 const bit_size = ty.bitSize(zcu);
                 if (bit_size > max_reg_bytes * 8) return .memory;
                 return .byval;

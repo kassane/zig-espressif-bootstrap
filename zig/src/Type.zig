@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Value = @import("Value.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Target = std.Target;
 const Zcu = @import("Zcu.zig");
 const log = std.log.scoped(.Type);
@@ -227,8 +227,8 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
                     zcu.assertUpToDate(.wrap(.{ .type_layout = cur_ty.toIntern() }));
                     break struct_obj.class;
                 },
-                .@"packed" => {
-                    cur_ty = .fromInterned(struct_obj.packed_backing_int_type);
+                .@"bitpack" => {
+                    cur_ty = .fromInterned(struct_obj.bitpack_backing_int_type);
                     continue;
                 },
             }
@@ -241,8 +241,8 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
                     zcu.assertUpToDate(.wrap(.{ .type_layout = cur_ty.toIntern() }));
                     break union_obj.class;
                 },
-                .@"packed" => {
-                    cur_ty = .fromInterned(union_obj.packed_backing_int_type);
+                .@"bitpack" => {
+                    cur_ty = .fromInterned(union_obj.bitpack_backing_int_type);
                     continue;
                 },
             }
@@ -271,7 +271,7 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -356,7 +356,7 @@ pub fn isSelfComparable(ty: Type, zcu: *const Zcu, is_equality_cmp: bool) bool {
         .frame,
         => false,
 
-        .@"struct", .@"union" => is_equality_cmp and ty.containerLayout(zcu) == .@"packed",
+        .@"struct", .@"union" => is_equality_cmp and ty.containerLayout(zcu) == .@"bitpack",
         .pointer => !ty.isSlice(zcu) and (is_equality_cmp or ty.isCPtr(zcu)),
         .optional => {
             if (!is_equality_cmp) return false;
@@ -643,6 +643,8 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
                     try print(Type.fromInterned(info.ty), writer, zcu, ctx);
                     try writer.writeAll(")");
                 },
+                .acceleration_structure => try writer.writeAll("@SpirvType(.acceleration_structure)"),
+                .ray_query => try writer.writeAll("@SpirvType(.ray_query)"),
             }
         },
         .func_type => |fn_info| {
@@ -715,7 +717,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -832,11 +834,11 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
         },
         .struct_type => switch (ip.loadStructType(ty.toIntern()).layout) {
             .auto => false,
-            .@"extern", .@"packed" => true,
+            .@"extern", .@"bitpack" => true,
         },
         .union_type => switch (ip.loadUnionType(ty.toIntern()).layout) {
             .auto => false,
-            .@"extern", .@"packed" => true,
+            .@"extern", .@"bitpack" => true,
         },
         .enum_type => switch (ip.loadEnumType(ty.toIntern()).int_tag_mode) {
             .explicit => true,
@@ -859,7 +861,7 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -978,7 +980,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
                     const arch = target.cpu.arch;
                     return .fromByteUnits(std.math.ceilPowerOfTwoAssert(
                         u32,
-                        if (arch.isArm() or arch.isAARCH64() or arch == .s390x)
+                        if (arch.isArm() or arch.isAarch64() or arch == .s390x)
                             @min(bytes, target.stackAlignment())
                         else
                             bytes,
@@ -1083,7 +1085,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         .struct_type => {
             const struct_obj = ip.loadStructType(ty.toIntern());
             switch (struct_obj.layout) {
-                .@"packed" => return Type.fromInterned(struct_obj.packed_backing_int_type).abiAlignment(zcu),
+                .@"bitpack" => return Type.fromInterned(struct_obj.bitpack_backing_int_type).abiAlignment(zcu),
                 .auto, .@"extern" => {
                     assert(struct_obj.alignment != .none);
                     return struct_obj.alignment;
@@ -1093,7 +1095,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         .union_type => {
             const union_obj = ip.loadUnionType(ty.toIntern());
             switch (union_obj.layout) {
-                .@"packed" => return Type.fromInterned(union_obj.packed_backing_int_type).abiAlignment(zcu),
+                .@"bitpack" => return Type.fromInterned(union_obj.bitpack_backing_int_type).abiAlignment(zcu),
                 .auto, .@"extern" => {
                     assert(union_obj.alignment != .none);
                     return union_obj.alignment;
@@ -1120,7 +1122,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -1151,7 +1153,10 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
                     std.zig.target.compilerRtFloatAbi(target, elem_ty.floatBits(target))
                 else
                     .hard) {
-                    .hard => @divCeil(vec.len * elem_ty.bitSize(zcu), 8),
+                    .hard => switch (vec.len * elem_ty.bitSize(zcu)) {
+                        0 => return 0,
+                        else => |bits| std.math.ceilPowerOfTwoAssert(u32, @intCast(@divCeil(bits, 8))),
+                    },
                     .soft => vec.len * elem_ty.abiSize(zcu),
                 },
                 .stage2_c, .stage2_wasm => vec.len * elem_ty.abiSize(zcu),
@@ -1260,14 +1265,14 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
         .struct_type => {
             const struct_obj = ip.loadStructType(ty.toIntern());
             switch (struct_obj.layout) {
-                .@"packed" => return Type.fromInterned(struct_obj.packed_backing_int_type).abiSize(zcu),
+                .@"bitpack" => return Type.fromInterned(struct_obj.bitpack_backing_int_type).abiSize(zcu),
                 .auto, .@"extern" => return struct_obj.size,
             }
         },
         .union_type => {
             const union_obj = ip.loadUnionType(ty.toIntern());
             switch (union_obj.layout) {
-                .@"packed" => return Type.fromInterned(union_obj.packed_backing_int_type).abiSize(zcu),
+                .@"bitpack" => return Type.fromInterned(union_obj.bitpack_backing_int_type).abiSize(zcu),
                 .auto, .@"extern" => return union_obj.size,
             }
         },
@@ -1291,7 +1296,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -1299,10 +1304,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
 }
 
 pub fn ptrAbiAlignment(target: *const Target) Alignment {
-    // The eZ80 has 24-bit pointers, which aren't exact powers of two, tripping
-    // the assert. The alignment of eZ80 pointers is 1, so we bypass the check.
-    if (target.cpu.arch == .ez80) return .@"1";
-    return .fromNonzeroByteUnits(@divExact(target.ptrBitWidth(), 8));
+    return .fromNonzeroByteUnits(std.zig.target.intAlignment(target, target.ptrBitWidth()));
 }
 pub fn ptrAbiSize(target: *const Target) u64 {
     return @divExact(target.ptrBitWidth(), 8);
@@ -1619,12 +1621,12 @@ pub fn externUnionBackingType(ty: Type, pt: Zcu.PerThread) !Type {
     const loaded_union = zcu.intern_pool.loadUnionType(ty.toIntern());
     switch (loaded_union.layout) {
         .@"extern" => return pt.arrayType(.{ .len = ty.abiSize(zcu), .child = .u8_type }),
-        .@"packed" => unreachable,
+        .@"bitpack" => unreachable,
         .auto => unreachable,
     }
 }
 
-/// Asserts that `ty` is a non-packed union type.
+/// Asserts that `ty` is a non-bitpack union type.
 pub fn unionGetLayout(ty: Type, zcu: *const Zcu) Zcu.UnionLayout {
     assertHasLayout(ty, zcu);
     const union_obj = zcu.intern_pool.loadUnionType(ty.toIntern());
@@ -1646,8 +1648,8 @@ pub fn backingIntType(ty: Type, zcu: *const Zcu) Type {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
         .enum_type => .fromInterned(ip.loadEnumType(ty.toIntern()).int_tag_type),
-        .struct_type => .fromInterned(ip.loadStructType(ty.toIntern()).packed_backing_int_type),
-        .union_type => .fromInterned(ip.loadUnionType(ty.toIntern()).packed_backing_int_type),
+        .struct_type => .fromInterned(ip.loadStructType(ty.toIntern()).bitpack_backing_int_type),
+        .union_type => .fromInterned(ip.loadUnionType(ty.toIntern()).bitpack_backing_int_type),
         else => unreachable,
     };
 }
@@ -1657,8 +1659,8 @@ pub fn backingIntMode(ty: Type, zcu: *const Zcu) InternPool.BackingTypeMode {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
         .enum_type => ip.loadEnumType(ty.toIntern()).int_tag_mode,
-        .struct_type => ip.loadStructType(ty.toIntern()).packed_backing_mode,
-        .union_type => ip.loadUnionType(ty.toIntern()).packed_backing_mode,
+        .struct_type => ip.loadStructType(ty.toIntern()).bitpack_backing_mode,
+        .union_type => ip.loadUnionType(ty.toIntern()).bitpack_backing_mode,
         else => unreachable,
     };
 }
@@ -1815,12 +1817,12 @@ pub fn isUnsignedInt(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
-/// Returns true for integers, enums, error sets, and packed structs/unions.
+/// Returns true for integers, enums, error sets, and bitpack structs/unions.
 /// If this function returns true, then intInfo() can be called on the type.
 pub fn isAbiInt(ty: Type, zcu: *const Zcu) bool {
     return switch (ty.zigTypeTag(zcu)) {
         .int, .@"enum", .error_set => true,
-        .@"struct", .@"union" => ty.containerLayout(zcu) == .@"packed",
+        .@"struct", .@"union" => ty.containerLayout(zcu) == .@"bitpack",
         else => false,
     };
 }
@@ -1850,13 +1852,13 @@ pub fn intInfo(starting_ty: Type, zcu: *const Zcu) InternPool.Key.IntType {
             .int_type => |int_type| return int_type,
             .struct_type => {
                 const struct_obj = ip.loadStructType(ty.toIntern());
-                assert(struct_obj.layout == .@"packed");
-                ty = .fromInterned(struct_obj.packed_backing_int_type);
+                assert(struct_obj.layout == .@"bitpack");
+                ty = .fromInterned(struct_obj.bitpack_backing_int_type);
             },
             .union_type => {
                 const union_obj = ip.loadUnionType(ty.toIntern());
-                assert(union_obj.layout == .@"packed");
-                ty = .fromInterned(union_obj.packed_backing_int_type);
+                assert(union_obj.layout == .@"bitpack");
+                ty = .fromInterned(union_obj.bitpack_backing_int_type);
             },
             .enum_type => ty = .fromInterned(ip.loadEnumType(ty.toIntern()).int_tag_type),
             .vector_type => |vector_type| ty = Type.fromInterned(vector_type.child),
@@ -1895,7 +1897,7 @@ pub fn intInfo(starting_ty: Type, zcu: *const Zcu) InternPool.Key.IntType {
             .opt,
             .aggregate,
             .un,
-            .bitpack,
+            .@"bitpack",
             // memoization, not types
             .memoized_call,
             => unreachable,
@@ -2119,8 +2121,8 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
             const struct_obj = ip.loadStructType(ty.toIntern());
             switch (struct_obj.layout) {
                 .auto, .@"extern" => {},
-                .@"packed" => {
-                    const backing_ty: Type = .fromInterned(struct_obj.packed_backing_int_type);
+                .@"bitpack" => {
+                    const backing_ty: Type = .fromInterned(struct_obj.bitpack_backing_int_type);
                     const backing_val = try backing_ty.onePossibleValue(pt) orelse return null;
                     return try pt.bitpackValue(ty, backing_val);
                 },
@@ -2144,8 +2146,8 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
         },
         .union_type => {
             const union_obj = ip.loadUnionType(ty.toIntern());
-            if (union_obj.layout == .@"packed") {
-                const backing_ty: Type = .fromInterned(union_obj.packed_backing_int_type);
+            if (union_obj.layout == .@"bitpack") {
+                const backing_ty: Type = .fromInterned(union_obj.bitpack_backing_int_type);
                 const backing_val = try backing_ty.onePossibleValue(pt) orelse return null;
                 return try pt.bitpackValue(ty, backing_val);
             }
@@ -2187,7 +2189,7 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -2203,6 +2205,12 @@ pub fn comptimeOnly(ty: Type, zcu: *const Zcu) bool {
 
 pub fn isVector(ty: Type, zcu: *const Zcu) bool {
     return ty.zigTypeTag(zcu) == .vector;
+}
+
+/// If `ty` is a vector, returns the element type, otherwise returns `null`.
+pub fn vectorElemType(ty: Type, zcu: *const Zcu) ?Type {
+    if (!isVector(ty, zcu)) return null;
+    return childType(ty, zcu);
 }
 
 pub fn isArrayOrVector(ty: Type, zcu: *const Zcu) bool {
@@ -2452,14 +2460,14 @@ pub fn explicitFieldAlignment(ty: Type, index: usize, zcu: *const Zcu) Alignment
         .struct_type => {
             assertHasLayout(ty, zcu);
             const struct_obj = ip.loadStructType(ty.toIntern());
-            assert(struct_obj.layout != .@"packed");
+            assert(struct_obj.layout != .@"bitpack");
             if (struct_obj.field_aligns.len == 0) return .none;
             return struct_obj.field_aligns.get(ip)[index];
         },
         .union_type => {
             assertHasLayout(ty, zcu);
             const union_obj = ip.loadUnionType(ty.toIntern());
-            assert(union_obj.layout != .@"packed");
+            assert(union_obj.layout != .@"bitpack");
             if (union_obj.field_aligns.len == 0) return .none;
             return union_obj.field_aligns.get(ip)[index];
         },
@@ -2533,7 +2541,7 @@ pub fn structFieldOffset(ty: Type, index: usize, zcu: *const Zcu) u64 {
     switch (ip.indexToKey(ty.toIntern())) {
         .struct_type => {
             const struct_type = ip.loadStructType(ty.toIntern());
-            assert(struct_type.layout != .@"packed");
+            assert(struct_type.layout != .@"bitpack");
             return struct_type.field_offsets.get(ip)[index];
         },
 
@@ -2726,9 +2734,9 @@ pub fn arrayBase(ty: Type, zcu: *const Zcu) struct { Type, u64 } {
     return .{ cur_ty, cur_len };
 }
 
-/// Asserts that `loaded_union.layout` is not `.@"packed"`.
+/// Asserts that `loaded_union.layout` is not `.@"bitpack"`.
 pub fn getUnionLayout(loaded_union: InternPool.LoadedUnionType, zcu: *const Zcu) Zcu.UnionLayout {
-    assert(loaded_union.layout != .@"packed");
+    assert(loaded_union.layout != .@"bitpack");
 
     const ip = &zcu.intern_pool;
     var most_aligned_field: u32 = 0;
@@ -2845,7 +2853,7 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
             .size = .one,
             .is_const = ptr_info.flags.is_const,
             .is_volatile = ptr_info.flags.is_volatile,
-            .is_allowzero = ptr_info.flags.is_allowzero and (index == null or index == 0),
+            .is_allowzero = ptr_info.flags.is_allowzero,
             .address_space = ptr_info.flags.address_space,
             .alignment = elem_align,
         },
@@ -2876,10 +2884,10 @@ pub fn fieldPtrType(ptr_ty: Type, field_index: u32, pt: Zcu.PerThread) Allocator
     field_ptr_info.flags.alignment = aggregate_ty.fieldPtrAlign(ptr_info.flags.alignment, field_index, zcu);
 
     if (aggregate_ty.zigTypeTag(zcu) == .@"struct" and
-        aggregate_ty.containerLayout(zcu) == .@"packed")
+        aggregate_ty.containerLayout(zcu) == .@"bitpack")
     {
         field_ptr_info.packed_offset = packed_offset: {
-            comptime assert(Type.packed_struct_layout_version == 2);
+            comptime assert(Type.bitpack_struct_layout_version == 2);
             const bit_offset = zcu.structPackedFieldBitOffset(
                 ip.loadStructType(aggregate_ty.toIntern()),
                 field_index,
@@ -2950,7 +2958,7 @@ pub fn fieldPtrAlign(
 
                 return field_align;
             },
-            .@"packed" => return aggregate_align,
+            .@"bitpack" => return aggregate_align,
         },
         .@"union" => switch (aggregate_ty.containerLayout(zcu)) {
             .auto => field: {
@@ -2960,7 +2968,7 @@ pub fn fieldPtrAlign(
                     union_obj.field_aligns.getOrNone(ip, field_index),
                 };
             },
-            .@"extern", .@"packed" => {
+            .@"extern", .@"bitpack" => {
                 // The alignment always matches that of the union pointer. If the union pointer is
                 // default aligned (`.none`), we may need to explicitly align the result pointer.
                 const field_ty_align = aggregate_ty.fieldType(field_index, zcu).abiAlignment(zcu);
@@ -3050,7 +3058,7 @@ pub const UnpackableReason = union(enum) {
     other,
 };
 
-/// Returns `null` iff `ty` is allowed in packed types.
+/// Returns `null` iff `ty` is allowed in bitpack types.
 pub fn unpackable(ty: Type, zcu: *const Zcu) ?UnpackableReason {
     return switch (ty.zigTypeTag(zcu)) {
         .void,
@@ -3098,11 +3106,11 @@ pub fn unpackable(ty: Type, zcu: *const Zcu) ?UnpackableReason {
         },
 
         .@"struct" => switch (ty.containerLayout(zcu)) {
-            .@"packed" => null,
+            .@"bitpack" => null,
             .auto, .@"extern" => .{ .non_packed_struct = ty },
         },
         .@"union" => switch (ty.containerLayout(zcu)) {
-            .@"packed" => null,
+            .@"bitpack" => null,
             .auto, .@"extern" => .{ .non_packed_union = ty },
         },
     };
@@ -3135,8 +3143,9 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
         => false,
 
         .vector => {
-            if (zcu.getTarget().cpu.arch.isSpirV()) return true;
-            return position == .param_ty or position == .ret_ty;
+            if (zcu.getTarget().cpu.arch.isSpirv()) return true;
+            if (position != .param_ty and position != .ret_ty) return false;
+            return ty.childType(zcu).validateExtern(.element, zcu);
         },
 
         .void => switch (position) {
@@ -3178,7 +3187,10 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
         },
         .float => switch (ty.floatBits(zcu.getTarget())) {
             else => true,
-            80 => |bits| std.zig.target.compilerRtFloatAbi(zcu.getTarget(), bits) == .hard,
+            80 => |bits| switch (std.zig.target.compilerRtFloatAbi(zcu.getTarget(), bits)) {
+                .soft => false,
+                .hard => true,
+            },
         },
         .@"fn" => {
             if (position != .other) return false;
@@ -3197,9 +3209,9 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
             return switch (struct_obj.layout) {
                 .auto => false,
                 .@"extern" => true,
-                .@"packed" => switch (struct_obj.packed_backing_mode) {
+                .@"bitpack" => switch (struct_obj.bitpack_backing_mode) {
                     .auto => false,
-                    .explicit => Type.fromInterned(struct_obj.packed_backing_int_type).validateExtern(position, zcu),
+                    .explicit => Type.fromInterned(struct_obj.bitpack_backing_int_type).validateExtern(position, zcu),
                 },
             };
         },
@@ -3208,9 +3220,9 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
             return switch (union_obj.layout) {
                 .auto => false,
                 .@"extern" => true,
-                .@"packed" => switch (union_obj.packed_backing_mode) {
+                .@"bitpack" => switch (union_obj.bitpack_backing_mode) {
                     .auto => false,
-                    .explicit => Type.fromInterned(union_obj.packed_backing_int_type).validateExtern(position, zcu),
+                    .explicit => Type.fromInterned(union_obj.bitpack_backing_int_type).validateExtern(position, zcu),
                 },
             };
         },
@@ -3269,7 +3281,7 @@ pub fn hasBitRepresentation(ty: Type, zcu: *const Zcu) bool {
                 enum_obj.int_tag_type != .noreturn_type;
         },
         .pointer, .optional => ty.isPtrAtRuntime(zcu),
-        .@"struct", .@"union" => ty.containerLayout(zcu) == .@"packed",
+        .@"struct", .@"union" => ty.containerLayout(zcu) == .@"bitpack",
 
         .array, .vector => ty.childType(zcu).hasBitRepresentation(zcu),
     };
@@ -3280,7 +3292,7 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
     if (!std.debug.runtime_safety) {
         // This early exit isn't necessary (`Zcu.assertUpToDate` checks `std.debug.runtime_safety`
         // itself), but LLVM has been observed to fail at optimizing away this safety check, which
-        // has a major performance impact on ReleaseFast compiler builds.
+        // has a major performance impact on -Ofast compiler builds.
         return;
     }
     switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
@@ -3334,7 +3346,7 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         .undef,
         // memoization, not types
         .memoized_call,
@@ -3411,7 +3423,7 @@ fn collectSubtypes(ty: Type, zcu: *Zcu, visited: *std.array_hash_map.Auto(Type, 
         .opt,
         .aggregate,
         .un,
-        .bitpack,
+        .@"bitpack",
         // memoization, not types
         .memoized_call,
         => unreachable,
@@ -3630,8 +3642,8 @@ pub fn smallestUnsignedBits(max: u64) u16 {
 }
 
 /// This is only used for comptime asserts. Bump this number when you make a change
-/// to packed struct layout to find out all the places in the codebase you need to edit!
-pub const packed_struct_layout_version = 2;
+/// to bitpack struct layout to find out all the places in the codebase you need to edit!
+pub const bitpack_struct_layout_version = 2;
 
 fn cTypeAlign(target: *const Target, c_type: Target.CType) Alignment {
     return .fromByteUnits(target.cTypeAlignment(c_type).?);

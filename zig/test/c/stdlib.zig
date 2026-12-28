@@ -6,18 +6,19 @@ const fmt = std.fmt;
 const math = std.math;
 const testing = std.testing;
 
+const fatal_invalid_args = @import("../c.zig").fatal_invalid_args;
 const expectErrno = @import("../c.zig").expectErrno;
 const expectErrnoAny = @import("../c.zig").expectErrnoAny;
 
 test "abs" {
-    if (builtin.target.cpu.arch.isMIPS64()) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isMips64()) return error.SkipZigTest; // TODO
 
     const val: c_int = -10;
     try testing.expectEqual(10, c.abs(val));
 }
 
 test "labs" {
-    if (builtin.target.cpu.arch.isMIPS64() and @sizeOf(usize) == 4) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isMips64() and @sizeOf(usize) == 4) return error.SkipZigTest; // TODO
 
     const val: c_long = -10;
     try testing.expectEqual(10, c.labs(val));
@@ -29,9 +30,9 @@ test "llabs" {
 }
 
 test "div" {
-    if (builtin.target.cpu.arch.isLoongArch()) return error.SkipZigTest; // TODO
-    if (builtin.target.cpu.arch.isMIPS64()) return error.SkipZigTest; // TODO
-    if (builtin.target.cpu.arch.isPowerPC()) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isLoongarch()) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isMips64()) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isPowerpc()) return error.SkipZigTest; // TODO
     if (builtin.target.cpu.arch.isSparc()) return error.SkipZigTest; // TODO
     if (builtin.target.cpu.arch == .s390x) return error.SkipZigTest; // TODO
     if (builtin.target.cpu.arch == .x86 and builtin.target.os.tag == .windows) return error.SkipZigTest; // TODO
@@ -41,8 +42,8 @@ test "div" {
 }
 
 test "ldiv" {
-    if (builtin.target.cpu.arch.isMIPS64() and @sizeOf(usize) == 4) return error.SkipZigTest; // TODO
-    if (builtin.target.cpu.arch.isPowerPC32()) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isMips64() and @sizeOf(usize) == 4) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isPowerpc32()) return error.SkipZigTest; // TODO
     if (builtin.target.cpu.arch == .s390x) return error.SkipZigTest; // TODO
     if (builtin.target.cpu.arch == .x86 and builtin.target.os.tag == .windows) return error.SkipZigTest; // TODO
 
@@ -51,7 +52,7 @@ test "ldiv" {
 }
 
 test "lldiv" {
-    if (builtin.target.cpu.arch.isPowerPC32()) return error.SkipZigTest; // TODO
+    if (builtin.target.cpu.arch.isPowerpc32()) return error.SkipZigTest; // TODO
     if (builtin.target.cpu.arch == .s390x) return error.SkipZigTest; // TODO
 
     const expected: c.lldiv_t = .{ .quot = 1, .rem = 2 };
@@ -132,8 +133,6 @@ fn testStrToLLikeFunctionAnyErrno(
 }
 
 test "strtol" {
-    if (builtin.target.cpu.arch.isX86() and builtin.target.os.tag == .windows and builtin.target.abi == .msvc) return error.SkipZigTest; // TODO
-
     c._errno().* = @backingInt(c.E.SUCCESS);
     try testStrToLLikeFunctionAnyErrno(c.strtol, @ptrCast("stop42true"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunction(c.strtol, @ptrCast("42true"), 0, 42, 2, .SUCCESS);
@@ -155,6 +154,8 @@ test "strtol" {
     try testStrToLLikeFunction(c.strtol, @ptrCast(fmt.comptimePrint("{d}", .{math.minInt(c_long)})), 0, math.minInt(c_long), null, .SUCCESS);
     try testStrToLLikeFunction(c.strtol, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_long) + 1})), 0, math.maxInt(c_long), null, .RANGE);
     try testStrToLLikeFunction(c.strtol, @ptrCast(fmt.comptimePrint("{d}", .{math.minInt(c_long) - 1})), 0, math.minInt(c_long), null, .RANGE);
+    try testStrToLLikeFunction(c.strtol, @ptrCast("99999999999999999999999"), 10, math.maxInt(c_long), 23, .RANGE);
+    try testStrToLLikeFunction(c.strtol, @ptrCast("99999999999999999999999"), 16, math.maxInt(c_long), 23, .RANGE);
     try testStrToLLikeFunctionAnyErrno(c.strtol, @ptrCast(""), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtol, @ptrCast(""), 12, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtol, @ptrCast("-"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
@@ -166,14 +167,14 @@ test "strtol" {
     try testStrToLLikeFunction(c.strtol, @ptrCast("09"), 10, 9, 2, .SUCCESS);
     if (builtin.os.tag != .windows)
         try testStrToLLikeFunction(c.strtol, @ptrCast("0x"), 0, 0, 1, .SUCCESS);
-    try testStrToLLikeFunction(c.strtol, @ptrCast("1"), 37, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtol, @ptrCast("1"), 1, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtol, @ptrCast("1"), -1, 0, null, .INVAL);
+    if (!fatal_invalid_args) {
+        try testStrToLLikeFunction(c.strtol, @ptrCast("1"), 37, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtol, @ptrCast("1"), 1, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtol, @ptrCast("1"), -1, 0, null, .INVAL);
+    }
 }
 
 test "strtoll" {
-    if (builtin.target.cpu.arch.isX86() and builtin.target.os.tag == .windows and builtin.target.abi == .msvc) return error.SkipZigTest; // TODO
-
     c._errno().* = @backingInt(c.E.SUCCESS);
     try testStrToLLikeFunctionAnyErrno(c.strtoll, @ptrCast("stop42true"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunction(c.strtoll, @ptrCast("42true"), 0, 42, 2, .SUCCESS);
@@ -195,6 +196,8 @@ test "strtoll" {
     try testStrToLLikeFunction(c.strtoll, @ptrCast(fmt.comptimePrint("{d}", .{math.minInt(c_longlong)})), 0, math.minInt(c_longlong), null, .SUCCESS);
     try testStrToLLikeFunction(c.strtoll, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_longlong) + 1})), 0, math.maxInt(c_longlong), null, .RANGE);
     try testStrToLLikeFunction(c.strtoll, @ptrCast(fmt.comptimePrint("{d}", .{math.minInt(c_longlong) - 1})), 0, math.minInt(c_longlong), null, .RANGE);
+    try testStrToLLikeFunction(c.strtoll, @ptrCast("99999999999999999999999"), 10, math.maxInt(c_longlong), 23, .RANGE);
+    try testStrToLLikeFunction(c.strtoll, @ptrCast("99999999999999999999999"), 16, math.maxInt(c_longlong), 23, .RANGE);
     try testStrToLLikeFunctionAnyErrno(c.strtoll, @ptrCast(""), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoll, @ptrCast(""), 12, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoll, @ptrCast("-"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
@@ -206,14 +209,14 @@ test "strtoll" {
     try testStrToLLikeFunction(c.strtoll, @ptrCast("09"), 10, 9, 2, .SUCCESS);
     if (builtin.os.tag != .windows)
         try testStrToLLikeFunction(c.strtoll, @ptrCast("0x"), 0, 0, 1, .SUCCESS);
-    try testStrToLLikeFunction(c.strtoll, @ptrCast("1"), 37, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoll, @ptrCast("1"), 1, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoll, @ptrCast("1"), -1, 0, null, .INVAL);
+    if (!fatal_invalid_args) {
+        try testStrToLLikeFunction(c.strtoll, @ptrCast("1"), 37, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoll, @ptrCast("1"), 1, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoll, @ptrCast("1"), -1, 0, null, .INVAL);
+    }
 }
 
 test "strtoul" {
-    if (builtin.target.cpu.arch.isX86() and builtin.target.os.tag == .windows and builtin.target.abi == .msvc) return error.SkipZigTest; // TODO
-
     c._errno().* = @backingInt(c.E.SUCCESS);
     try testStrToLLikeFunctionAnyErrno(c.strtoul, @ptrCast("stop42true"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunction(c.strtoul, @ptrCast("42true"), 0, 42, 2, .SUCCESS);
@@ -233,6 +236,8 @@ test "strtoul" {
     try testStrToLLikeFunction(c.strtoul, @ptrCast("32453more"), 0, 32453, 5, .SUCCESS);
     try testStrToLLikeFunction(c.strtoul, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_ulong)})), 0, math.maxInt(c_ulong), null, .SUCCESS);
     try testStrToLLikeFunction(c.strtoul, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_ulong) + 1})), 0, math.maxInt(c_ulong), null, .RANGE);
+    try testStrToLLikeFunction(c.strtoul, @ptrCast("99999999999999999999999"), 10, math.maxInt(c_ulong), 23, .RANGE);
+    try testStrToLLikeFunction(c.strtoul, @ptrCast("99999999999999999999999"), 16, math.maxInt(c_ulong), 23, .RANGE);
     try testStrToLLikeFunctionAnyErrno(c.strtoul, @ptrCast(""), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoul, @ptrCast(""), 12, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoul, @ptrCast("-"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
@@ -244,14 +249,14 @@ test "strtoul" {
     try testStrToLLikeFunction(c.strtoul, @ptrCast("09"), 10, 9, 2, .SUCCESS);
     if (builtin.os.tag != .windows)
         try testStrToLLikeFunction(c.strtoul, @ptrCast("0x"), 0, 0, 1, .SUCCESS);
-    try testStrToLLikeFunction(c.strtoul, @ptrCast("1"), 37, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoul, @ptrCast("1"), 1, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoul, @ptrCast("1"), -1, 0, null, .INVAL);
+    if (!fatal_invalid_args) {
+        try testStrToLLikeFunction(c.strtoul, @ptrCast("1"), 37, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoul, @ptrCast("1"), 1, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoul, @ptrCast("1"), -1, 0, null, .INVAL);
+    }
 }
 
 test "strtoull" {
-    if (builtin.target.cpu.arch.isX86() and builtin.target.os.tag == .windows and builtin.target.abi == .msvc) return error.SkipZigTest; // TODO
-
     c._errno().* = @backingInt(c.E.SUCCESS);
     try testStrToLLikeFunctionAnyErrno(c.strtoull, @ptrCast("stop42true"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunction(c.strtoull, @ptrCast("42true"), 0, 42, 2, .SUCCESS);
@@ -271,6 +276,8 @@ test "strtoull" {
     try testStrToLLikeFunction(c.strtoull, @ptrCast("32453more"), 0, 32453, 5, .SUCCESS);
     try testStrToLLikeFunction(c.strtoull, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_ulonglong)})), 0, math.maxInt(c_ulonglong), null, .SUCCESS);
     try testStrToLLikeFunction(c.strtoull, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_ulonglong) + 1})), 0, math.maxInt(c_ulonglong), null, .RANGE);
+    try testStrToLLikeFunction(c.strtoull, @ptrCast("99999999999999999999999"), 10, math.maxInt(c_ulonglong), 23, .RANGE);
+    try testStrToLLikeFunction(c.strtoull, @ptrCast("99999999999999999999999"), 16, math.maxInt(c_ulonglong), 23, .RANGE);
     try testStrToLLikeFunctionAnyErrno(c.strtoull, @ptrCast(""), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoull, @ptrCast(""), 12, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoull, @ptrCast("-"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
@@ -282,14 +289,14 @@ test "strtoull" {
     try testStrToLLikeFunction(c.strtoull, @ptrCast("09"), 10, 9, 2, .SUCCESS);
     if (builtin.os.tag != .windows)
         try testStrToLLikeFunction(c.strtoull, @ptrCast("0x"), 0, 0, 1, .SUCCESS);
-    try testStrToLLikeFunction(c.strtoull, @ptrCast("1"), 37, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoull, @ptrCast("1"), 1, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoull, @ptrCast("1"), -1, 0, null, .INVAL);
+    if (!fatal_invalid_args) {
+        try testStrToLLikeFunction(c.strtoull, @ptrCast("1"), 37, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoull, @ptrCast("1"), 1, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoull, @ptrCast("1"), -1, 0, null, .INVAL);
+    }
 }
 
 test "strtoimax" {
-    if (builtin.target.cpu.arch.isX86() and builtin.target.os.tag == .windows and builtin.target.abi == .msvc) return error.SkipZigTest; // TODO
-
     c._errno().* = @backingInt(c.E.SUCCESS);
     try testStrToLLikeFunctionAnyErrno(c.strtoimax, @ptrCast("stop42true"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunction(c.strtoimax, @ptrCast("42true"), 0, 42, 2, .SUCCESS);
@@ -311,6 +318,8 @@ test "strtoimax" {
     try testStrToLLikeFunction(c.strtoimax, @ptrCast(fmt.comptimePrint("{d}", .{math.minInt(c.intmax_t)})), 0, math.minInt(c.intmax_t), null, .SUCCESS);
     try testStrToLLikeFunction(c.strtoimax, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c.intmax_t) + 1})), 0, math.maxInt(c.intmax_t), null, .RANGE);
     try testStrToLLikeFunction(c.strtoimax, @ptrCast(fmt.comptimePrint("{d}", .{math.minInt(c.intmax_t) - 1})), 0, math.minInt(c.intmax_t), null, .RANGE);
+    try testStrToLLikeFunction(c.strtoimax, @ptrCast("99999999999999999999999"), 10, math.maxInt(c.intmax_t), 23, .RANGE);
+    try testStrToLLikeFunction(c.strtoimax, @ptrCast("99999999999999999999999"), 16, math.maxInt(c.intmax_t), 23, .RANGE);
     try testStrToLLikeFunctionAnyErrno(c.strtoimax, @ptrCast(""), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoimax, @ptrCast(""), 12, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoimax, @ptrCast("-"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
@@ -322,14 +331,14 @@ test "strtoimax" {
     try testStrToLLikeFunction(c.strtoimax, @ptrCast("09"), 10, 9, 2, .SUCCESS);
     if (builtin.os.tag != .windows)
         try testStrToLLikeFunction(c.strtoimax, @ptrCast("0x"), 0, 0, 1, .SUCCESS);
-    try testStrToLLikeFunction(c.strtoimax, @ptrCast("1"), 37, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoimax, @ptrCast("1"), 1, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoimax, @ptrCast("1"), -1, 0, null, .INVAL);
+    if (!fatal_invalid_args) {
+        try testStrToLLikeFunction(c.strtoimax, @ptrCast("1"), 37, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoimax, @ptrCast("1"), 1, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoimax, @ptrCast("1"), -1, 0, null, .INVAL);
+    }
 }
 
 test "strtoumax" {
-    if (builtin.target.cpu.arch.isX86() and builtin.target.os.tag == .windows and builtin.target.abi == .msvc) return error.SkipZigTest; // TODO
-
     c._errno().* = @backingInt(c.E.SUCCESS);
     try testStrToLLikeFunctionAnyErrno(c.strtoumax, @ptrCast("stop42true"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunction(c.strtoumax, @ptrCast("42true"), 0, 42, 2, .SUCCESS);
@@ -349,6 +358,8 @@ test "strtoumax" {
     try testStrToLLikeFunction(c.strtoumax, @ptrCast("32453more"), 0, 32453, 5, .SUCCESS);
     try testStrToLLikeFunction(c.strtoumax, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_ulonglong)})), 0, math.maxInt(c_ulonglong), null, .SUCCESS);
     try testStrToLLikeFunction(c.strtoumax, @ptrCast(fmt.comptimePrint("{d}", .{math.maxInt(c_ulonglong) + 1})), 0, math.maxInt(c_ulonglong), null, .RANGE);
+    try testStrToLLikeFunction(c.strtoumax, @ptrCast("99999999999999999999999"), 10, math.maxInt(c_ulonglong), 23, .RANGE);
+    try testStrToLLikeFunction(c.strtoumax, @ptrCast("99999999999999999999999"), 16, math.maxInt(c_ulonglong), 23, .RANGE);
     try testStrToLLikeFunctionAnyErrno(c.strtoumax, @ptrCast(""), 0, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoumax, @ptrCast(""), 12, 0, 0, &.{ .SUCCESS, .INVAL });
     try testStrToLLikeFunctionAnyErrno(c.strtoumax, @ptrCast("-"), 0, 0, 0, &.{ .SUCCESS, .INVAL });
@@ -360,9 +371,11 @@ test "strtoumax" {
     try testStrToLLikeFunction(c.strtoumax, @ptrCast("09"), 10, 9, 2, .SUCCESS);
     if (builtin.os.tag != .windows)
         try testStrToLLikeFunction(c.strtoumax, @ptrCast("0x"), 0, 0, 1, .SUCCESS);
-    try testStrToLLikeFunction(c.strtoumax, @ptrCast("1"), 37, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoumax, @ptrCast("1"), 1, 0, null, .INVAL);
-    try testStrToLLikeFunction(c.strtoumax, @ptrCast("1"), -1, 0, null, .INVAL);
+    if (!fatal_invalid_args) {
+        try testStrToLLikeFunction(c.strtoumax, @ptrCast("1"), 37, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoumax, @ptrCast("1"), 1, 0, null, .INVAL);
+        try testStrToLLikeFunction(c.strtoumax, @ptrCast("1"), -1, 0, null, .INVAL);
+    }
 }
 
 test "bsearch" {

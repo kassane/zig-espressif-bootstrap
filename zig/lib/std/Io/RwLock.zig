@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 
 const std = @import("../std.zig");
 const Io = std.Io;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 
 state: usize,
@@ -392,7 +392,7 @@ test "canceled writer does not leak a semaphore permit" {
 }
 
 fn semaphoreLockCancel(rl: *Io.RwLock, io: Io) !void {
-    try rl.lock(io); //tests semaphore cancelling
+    try rl.lock(io); // Tests semaphore canceling.
 }
 
 fn mutexLockCancel(rl: *Io.RwLock, io: Io) !void {

@@ -1,7 +1,7 @@
 const std = @import("std");
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 pub const Class = union(enum) {
     memory,
@@ -13,12 +13,12 @@ pub const Context = enum { ret, arg };
 
 pub fn classifyType(ty: Type, zcu: *Zcu, ctx: Context) Class {
     const target = zcu.getTarget();
-    std.debug.assert(ty.hasRuntimeBits(zcu));
+    assert(ty.hasRuntimeBits(zcu));
 
     const max_direct_size = target.ptrBitWidth() * 2;
     switch (ty.zigTypeTag(zcu)) {
         .@"struct" => {
-            if (ty.containerLayout(zcu) == .@"packed") {
+            if (ty.containerLayout(zcu) == .@"bitpack") {
                 if (ty.bitSize(zcu) > max_direct_size) return .memory;
                 return .byval;
             }
@@ -29,7 +29,7 @@ pub fn classifyType(ty: Type, zcu: *Zcu, ctx: Context) Class {
             return .{ .i32_array = count };
         },
         .@"union" => {
-            if (ty.containerLayout(zcu) == .@"packed") {
+            if (ty.containerLayout(zcu) == .@"bitpack") {
                 if (ty.bitSize(zcu) > max_direct_size) return .memory;
                 return .byval;
             }
@@ -64,11 +64,11 @@ pub fn classifyType(ty: Type, zcu: *Zcu, ctx: Context) Class {
             }
         },
         .optional => {
-            std.debug.assert(ty.isPtrLikeOptional(zcu));
+            assert(ty.isPtrLikeOptional(zcu));
             return .byval;
         },
         .pointer => {
-            std.debug.assert(!ty.isSlice(zcu));
+            assert(!ty.isSlice(zcu));
             return .byval;
         },
         .error_union,

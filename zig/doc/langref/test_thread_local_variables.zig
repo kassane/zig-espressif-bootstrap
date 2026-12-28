@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 threadlocal var x: i32 = 1234;
 

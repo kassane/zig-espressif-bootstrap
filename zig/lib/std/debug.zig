@@ -28,7 +28,7 @@ pub const cpu_context = @import("debug/cpu_context.zig");
 /// information behind a generic interface which supports looking up source locations associated
 /// with addresses, as well as unwinding the stack where a safe mechanism to do so exists.
 ///
-/// The Zig Standard Library provides default implementations of `SelfInfo` for common targets, but
+/// The Zig Standard Module provides default implementations of `SelfInfo` for common targets, but
 /// the implementation can be overriden by exposing `root.debug.SelfInfo`. Setting `SelfInfo` to
 /// `void` indicates that the `SelfInfo` API is not supported.
 ///
@@ -76,7 +76,7 @@ pub fn TargetInfo(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) type {
         },
         .macho => @import("debug/SelfInfo/MachO.zig"),
         .plan9, .spirv, .wasm, .raw, .hex => void,
-        .c => unreachable,
+        .c, .llvmbc, .llvmir => unreachable,
     };
 }
 
@@ -97,39 +97,57 @@ pub const SelfInfoError = error{
 pub const simple_panic = @import("debug/simple_panic.zig");
 pub const no_panic = @import("debug/no_panic.zig");
 
-/// A fully-featured panic handler namespace which lowers all panics to calls to `panicFn`.
-/// Safety panics will use formatted printing to provide a meaningful error message.
-/// The signature of `panicFn` should match that of `defaultPanic`.
+/// A fully-featured panic handler namespace which lowers all panics to calls to `panicFn`, using
+/// formatted printing to provide meaningful error messages.
+///
+/// The signature of `panicFn` matches that of `defaultPanic`.
+///
+/// Related:
+/// * `no_panic`
+/// * `simple_panic`
 pub fn FullPanic(comptime panicFn: fn ([]const u8, ?usize) noreturn) type {
     return struct {
         pub const call = panicFn;
+        pub fn callFormat(first_return_address: ?usize, comptime format: []const u8, args: anytype) noreturn {
+            @branchHint(.cold);
+            const trunc_text = "...";
+            var buffer: [0x1000]u8 = undefined;
+            var writer: Writer = .fixed(&buffer);
+            const message: []const u8 = if (writer.print(format, args)) |_| writer.buffered() else |_| m: {
+                // In this case, `NoSpaceLeft` will show up in the error return trace, which is
+                // accepted as a minor annoyance.
+                buffer[buffer.len - trunc_text.len ..].* = trunc_text.*;
+                break :m &buffer;
+            };
+            call(message, first_return_address);
+        }
         pub fn sentinelMismatch(expected: anytype, found: @TypeOf(expected)) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "sentinel mismatch: expected {any}, found {any}", .{
+            callFormat(@returnAddress(), "sentinel mismatch: expected {any}, found {any}", .{
                 expected, found,
             });
         }
         pub fn unwrapError(err: anyerror) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "attempt to unwrap error: {s}", .{@errorName(err)});
+            callFormat(@returnAddress(), "attempt to unwrap error: {s}", .{@errorName(err)});
         }
         pub fn outOfBounds(index: usize, len: usize) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "index out of bounds: index {d}, len {d}", .{ index, len });
+            callFormat(@returnAddress(), "index out of bounds: index {d}, len {d}", .{ index, len });
         }
         pub fn startGreaterThanEnd(start: usize, end: usize) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "start index {d} is larger than end index {d}", .{ start, end });
+            callFormat(@returnAddress(), "start index {d} is larger than end index {d}", .{ start, end });
         }
         pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "access of union field '{s}' while field '{s}' is active", .{
+            callFormat(@returnAddress(), "access of union field '{s}' while field '{s}' is active", .{
                 @tagName(accessed), @tagName(active),
             });
         }
         pub fn sliceCastLenRemainder(src_len: usize) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "slice length '{d}' does not divide exactly into destination elements", .{src_len});
+            callFormat(@returnAddress(), "slice length '{d}' does not divide exactly into destination elements", .{src_len});
         }
         pub fn reachedUnreachable() noreturn {
             @branchHint(.cold);
@@ -153,7 +171,7 @@ pub fn FullPanic(comptime panicFn: fn ([]const u8, ?usize) noreturn) type {
         }
         pub fn unexpectedErrorCode(err: anyerror) noreturn {
             @branchHint(.cold);
-            std.debug.panicExtra(@returnAddress(), "unexpected error code, found error.{s}", .{@errorName(err)});
+            callFormat(@returnAddress(), "unexpected error code, found error.{s}", .{@errorName(err)});
         }
         pub fn integerOutOfBounds() noreturn {
             @branchHint(.cold);
@@ -247,7 +265,7 @@ pub const Symbol = struct {
 
 /// Deprecated in favor of `std.lang.Optimize.runtimeSafety`, to be removed after 0.18.0
 ///
-/// Returns whether the standard library has safety checks enabled. Callsites
+/// Returns whether the Zig Standard Module has safety checks enabled. Callsites
 /// likely would rather know whether their own module's optimization mode
 /// (found via `@import("builtin").optimize`) has safety checks enabled.
 pub const runtime_safety = builtin.mode.runtimeSafety();
@@ -270,9 +288,6 @@ pub const sys_can_stack_trace = switch (builtin.cpu.arch) {
     .bpfel,
     .bpfeb,
     => false,
-
-    // https://codeberg.org/ziglang/zig/issues/31127
-    .avr => false,
 
     else => true,
 };
@@ -345,23 +360,23 @@ pub fn dumpHex(bytes: []const u8) void {
     const io = std.Options.debug_io;
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
-    const stderr = lockStderr(&.{}).terminal();
+    var stderr = lockStderr(&.{}).terminal();
     defer unlockStderr();
-    dumpHexFallible(stderr, bytes) catch {};
+    dumpHexFallible(&stderr, bytes) catch {};
 }
 
 /// Prints a hexadecimal view of the bytes, returning any error that occurs.
-pub fn dumpHexFallible(t: Io.Terminal, bytes: []const u8) !void {
+pub fn dumpHexFallible(t: *Io.Terminal, bytes: []const u8) !void {
     const w = t.writer;
     var chunks = mem.window(u8, bytes, 16, 16);
     while (chunks.next()) |window| {
         // 1. Print the address.
         const address = (@intFromPtr(bytes.ptr) + 0x10 * @divCeil(chunks.index orelse bytes.len, 16) - 0x10);
-        try t.setColor(.dim);
+        try t.updateStyle(.{ .weight = .dim });
         // We print the address in lowercase and the bytes in uppercase hexadecimal to distinguish them more.
         // Also, make sure all lines are aligned by padding the address.
         try w.print("{x:0>[1]}  ", .{ address, @sizeOf(usize) * 2 });
-        try t.setColor(.reset);
+        try t.setStyle(.reset);
 
         // 2. Print the bytes.
         for (window, 0..) |byte, index| {
@@ -407,8 +422,13 @@ test dumpHexFallible {
     var aw: Writer.Allocating = .init(gpa);
     defer aw.deinit();
 
-    try dumpHexFallible(.{ .writer = &aw.writer, .mode = .no_color }, bytes);
-    const expected = try std.fmt.allocPrint(gpa,
+    var terminal: Io.Terminal = .{
+        .writer = &aw.writer,
+        .mode = .no_color,
+        .style = .reset,
+    };
+    try dumpHexFallible(&terminal, bytes);
+    const expected = try gpa.print(
         \\{x:0>[2]}  00 11 22 33 44 55 66 77  88 99 AA BB CC DD EE FF  .."3DUfw........
         \\{x:0>[2]}  01 12 13                                          ...
         \\
@@ -424,65 +444,24 @@ test dumpHexFallible {
 /// The pointer through which a `cpu_context.Native` is received from callers of stack tracing logic.
 pub const CpuContextPtr = if (cpu_context.Native == noreturn) noreturn else *const cpu_context.Native;
 
-/// Invokes detectable illegal behavior when `ok` is `false`.
-///
-/// In debug and safe modes, calls to this function are always
-/// generated, and the `unreachable` statement triggers a panic.
-///
-/// In fast and small modes, calls to this function are optimized
-/// away, and in fact the optimizer is able to use the assertion in its
-/// heuristics.
-///
-/// Inside a test block, it is best to use the `testing` module rather than
-/// this function, because this function may not detect a test failure in
-/// fast and small mode. Outside of a test block, this assert
-/// function is the correct function to use.
-pub fn assert(ok: bool) void {
-    @disableInstrumentation();
-    if (!ok) unreachable; // assertion failure
-}
+/// Deprecated; remove after tagging 0.18.0
+pub const assert = std.safety.assert;
 
-/// Invokes detectable illegal behavior when the provided slice is not mapped
-/// or lacks read permissions.
-pub fn assertReadable(slice: []const volatile u8) void {
-    if (!runtime_safety) return;
-    for (slice) |*byte| _ = byte.*;
-}
+/// Deprecated; use `std.safety.assertReadable`.
+pub const assertReadable = std.safety.assertReadable;
 
-/// Invokes detectable illegal behavior when the provided array is not aligned
-/// to the provided amount.
-pub fn assertAligned(ptr: anytype, comptime alignment: std.mem.Alignment) void {
-    const aligned_ptr: *align(alignment.toByteUnits()) const anyopaque = @ptrCast(@alignCast(ptr));
-    _ = aligned_ptr;
-}
+/// Deprecated; use `std.safety.assertAligned`.
+pub const assertAligned = std.safety.assertAligned;
 
 /// Equivalent to `@panic` but with a formatted message.
 pub fn panic(comptime format: []const u8, args: anytype) noreturn {
     @branchHint(.cold);
-    panicExtra(@returnAddress(), format, args);
+    std.lang.panic.callFormat(@returnAddress(), format, args);
 }
 
-/// Equivalent to `@panic` but with a formatted message and an explicitly provided return address
-/// which will be the first address in the stack trace.
-pub fn panicExtra(
-    ret_addr: ?usize,
-    comptime format: []const u8,
-    args: anytype,
-) noreturn {
-    @branchHint(.cold);
-
-    const size = 0x1000;
-    const trunc_msg = "(msg truncated)";
-    var buf: [size + trunc_msg.len]u8 = undefined;
-    var bw: Writer = .fixed(buf[0..size]);
-    // a minor annoyance with this is that it will result in the NoSpaceLeft
-    // error being part of the @panic stack trace (but that error should
-    // only happen rarely)
-    const msg = if (bw.print(format, args)) |_| bw.buffered() else |_| blk: {
-        @memcpy(buf[size..], trunc_msg);
-        break :blk &buf;
-    };
-    std.builtin.panic.call(msg, ret_addr);
+/// Deprecated; use `std.lang.panic.callFormat`. Removed after 0.18.0
+pub fn panicExtra(ret_addr: ?usize, comptime format: []const u8, args: anytype) noreturn {
+    std.lang.panic.callFormat(ret_addr, format, args);
 }
 
 /// Non-zero whenever the program triggered a panic.
@@ -504,6 +483,7 @@ const use_trap_panic = switch (builtin.zig_backend) {
     .stage2_spirv,
     .stage2_x86,
     => true,
+    .stage2_llvm => builtin.cpu.arch.isSpirv(),
     else => false,
 };
 
@@ -581,7 +561,7 @@ pub fn defaultPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
             _ = panicking.fetchAdd(1, .seq_cst);
 
             trace: {
-                const stderr = lockStderr(&.{}).terminal();
+                var stderr = lockStderr(&.{}).terminal();
                 defer unlockStderr();
                 const writer = stderr.writer;
 
@@ -595,13 +575,13 @@ pub fn defaultPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
 
                 if (@errorReturnTrace()) |t| if (t.index > 0) {
                     writer.writeAll("error return context:\n") catch break :trace;
-                    writeErrorReturnTrace(t, stderr) catch break :trace;
+                    writeErrorReturnTrace(t, &stderr) catch break :trace;
                     writer.writeAll("\nstack trace:\n") catch break :trace;
                 };
                 writeCurrentStackTrace(.{
                     .first_address = first_trace_addr orelse @returnAddress(),
                     .allow_unsafe_unwind = true, // we're crashing anyway, give it our all!
-                }, stderr) catch break :trace;
+                }, &stderr) catch break :trace;
             }
 
             waitForOtherThreadToFinishPanicking();
@@ -645,7 +625,7 @@ pub const StackTrace = struct {
     /// included in this slice. Instead, when printing the stack trace, the source locations of
     /// inline calls should be read from debug information and the corresponding "inline frames"
     /// printed in the appropriate locations.
-    return_addresses: []usize,
+    return_addresses: []const usize,
     /// Indicates whether any stack frames were omitted from `return_addresses`.
     skipped: SkippedAddresses,
 };
@@ -682,6 +662,14 @@ pub const StackUnwindOptions = struct {
 ///
 /// See `writeCurrentStackTrace` to immediately print the trace instead of capturing it.
 pub noinline fn captureCurrentStackTrace(options: StackUnwindOptions, addr_buf: []usize) StackTrace {
+    // https://github.com/llvm/llvm-project/issues/246929
+    return captureCurrentStackTraceInner(options, options.first_address orelse @returnAddress(), addr_buf);
+}
+noinline fn captureCurrentStackTraceInner(
+    options: StackUnwindOptions,
+    first_address: usize,
+    addr_buf: []usize,
+) StackTrace {
     const empty_trace: StackTrace = .{
         .return_addresses = &.{},
         .skipped = .none,
@@ -693,9 +681,13 @@ pub noinline fn captureCurrentStackTrace(options: StackUnwindOptions, addr_buf: 
 
     const io = std.Options.debug_io;
 
+    // do not let stack trace collection consume task cancelation.
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
+
     var total_frames: usize = 0;
     var index: usize = 0;
-    var wait_for = options.first_address;
+    var wait_for: ?usize = stripInstructionPtrMarkerBits(first_address);
     // Ideally, we would iterate the whole stack so that the `index - min(buf.len, index)` would be
     // indicative of how many frames were skipped. However, this has a significant runtime cost
     // in some cases, so at least for now, we don't do that.
@@ -722,41 +714,44 @@ pub noinline fn captureCurrentStackTrace(options: StackUnwindOptions, addr_buf: 
         .skipped = skipped,
     };
 }
+
 /// Write the current stack trace to `writer`, annotated with source locations.
 ///
 /// See `captureCurrentStackTrace` to capture the trace addresses into a buffer instead of printing.
-pub noinline fn writeCurrentStackTrace(options: StackUnwindOptions, t: Io.Terminal) Writer.Error!void {
+pub noinline fn writeCurrentStackTrace(options: StackUnwindOptions, t: *Io.Terminal) Writer.Error!void {
     const writer = t.writer;
 
     var text_arena: std.heap.ArenaAllocator = .init(getDebugInfoAllocator());
     defer text_arena.deinit();
 
     if (!std.options.allow_stack_tracing) {
-        t.setColor(.dim) catch {};
+        try t.updateStyle(.{ .weight = .dim });
         try writer.print("Cannot print stack trace: stack tracing is disabled\n", .{});
-        t.setColor(.reset) catch {};
+        try t.setStyle(.reset);
         return;
     }
     const di = getSelfDebugInfo() catch |err| switch (err) {
         error.UnsupportedTarget => {
-            t.setColor(.dim) catch {};
+            try t.updateStyle(.{ .weight = .dim });
             try writer.print("Cannot print stack trace: debug info unavailable for target\n", .{});
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
             return;
         },
     };
     var it: StackIterator = .init(options.context);
     defer it.deinit();
     if (!it.stratOk(options.allow_unsafe_unwind)) {
-        t.setColor(.dim) catch {};
+        try t.updateStyle(.{ .weight = .dim });
         try writer.print("Cannot print stack trace: safe unwind unavailable for target\n", .{});
-        t.setColor(.reset) catch {};
+        try t.setStyle(.reset);
         return;
     }
     var total_frames: usize = 0;
-    var wait_for = options.first_address;
+    var wait_for: ?usize = if (options.first_address) |a| stripInstructionPtrMarkerBits(a) else null;
     var printed_any_frame = false;
     const io = std.Options.debug_io;
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
     while (true) switch (it.next(io)) {
         .switch_to_fp => |unwind_error| {
             switch (StackIterator.fp_usability) {
@@ -774,31 +769,31 @@ pub noinline fn writeCurrentStackTrace(options: StackUnwindOptions, t: Io.Termin
                 error.Unexpected => "unexpected error",
             };
             if (it.stratOk(options.allow_unsafe_unwind)) {
-                t.setColor(.dim) catch {};
+                try t.updateStyle(.{ .weight = .dim });
                 try writer.print(
                     "Unwind error at address `{s}:0x{x}` ({s}), remaining frames may be incorrect\n",
                     .{ module_name, unwind_error.address, caption },
                 );
-                t.setColor(.reset) catch {};
+                try t.setStyle(.reset);
             } else {
-                t.setColor(.dim) catch {};
+                try t.updateStyle(.{ .weight = .dim });
                 try writer.print(
                     "Unwind error at address `{s}:0x{x}` ({s}), stopping trace early\n",
                     .{ module_name, unwind_error.address, caption },
                 );
-                t.setColor(.reset) catch {};
+                try t.setStyle(.reset);
                 return;
             }
         },
         .end => break,
         .frame => |ret_addr| {
             if (total_frames > 10_000) {
-                t.setColor(.dim) catch {};
+                try t.updateStyle(.{ .weight = .dim });
                 try writer.print(
                     "Stopping trace after {d} frames (large frame count may indicate broken debug info)\n",
                     .{total_frames},
                 );
-                t.setColor(.reset) catch {};
+                try t.setStyle(.reset);
                 return;
             }
             total_frames += 1;
@@ -817,22 +812,23 @@ pub noinline fn writeCurrentStackTrace(options: StackUnwindOptions, t: Io.Termin
     };
     if (!printed_any_frame) return writer.writeAll("(empty stack trace)\n");
 }
+
 /// A thin wrapper around `writeCurrentStackTrace` which writes to stderr and ignores write errors.
-pub fn dumpCurrentStackTrace(options: StackUnwindOptions) void {
+pub noinline fn dumpCurrentStackTrace(options: StackUnwindOptions) void {
     const io = std.Options.debug_io;
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
-    const stderr = lockStderr(&.{}).terminal();
+    var stderr = lockStderr(&.{}).terminal();
     defer unlockStderr();
     writeCurrentStackTrace(.{
         .first_address = a: {
             if (options.first_address) |a| break :a a;
             if (options.context != null) break :a null;
-            break :a @returnAddress(); // don't include this frame in the trace
+            break :a @returnAddress(); // Don't include this frame in the trace.
         },
         .context = options.context,
         .allow_unsafe_unwind = options.allow_unsafe_unwind,
-    }, stderr) catch |err| switch (err) {
+    }, &stderr) catch |err| switch (err) {
         error.WriteFailed => {},
     };
 }
@@ -843,12 +839,96 @@ pub const FormatStackTrace = struct {
 
     pub fn format(fst: FormatStackTrace, writer: *Writer) Writer.Error!void {
         try writer.writeByte('\n');
-        try writeStackTrace(&fst.stack_trace, .{ .writer = writer, .mode = fst.terminal_mode });
+        var terminal: Io.Terminal = .{
+            .writer = writer,
+            .mode = fst.terminal_mode,
+            .style = .reset,
+        };
+        try writeStackTrace(&fst.stack_trace, &terminal);
     }
 };
 
+/// A stack trace of at most `frames_len` frames, stored inline, for embedding in a value which
+/// wants to remember where something was done to it: where a lock was taken, where a resource
+/// was allocated, and so on.
+///
+/// Unlike `StackTrace`, which borrows a buffer, this type owns its addresses, so it may be
+/// copied and kept for as long as the value holding it lives. `frames_len` of 0 makes the type
+/// zero-sized and every method a no-op, which is how a caller compiles the tracing out.
+pub fn CapturedStackTrace(comptime frames_len: usize) type {
+    return struct {
+        /// Return addresses, innermost first, zero padded.
+        addresses: [frames_len]usize align(if (frames_len == 0) 1 else @alignOf(usize)),
+
+        const Capture = @This();
+
+        /// The maximum number of frames this type can hold.
+        pub const len = frames_len;
+
+        pub const empty: Capture = .{ .addresses = @splat(0) };
+
+        /// `capture` as a single expression, for initializing a field.
+        pub fn captured(ret_addr: usize) Capture {
+            var c: Capture = .empty;
+            c.capture(ret_addr);
+            return c;
+        }
+
+        /// Capture the current stack trace, ignoring all frames up to and including `ret_addr`.
+        /// Pass `@returnAddress()` from the public entry point so that the intermediate bookkeeping
+        /// code is omitted from the trace.
+        pub fn capture(c: *Capture, ret_addr: usize) void {
+            if (frames_len == 0) return;
+            const st = captureCurrentStackTrace(.{ .first_address = ret_addr }, &c.addresses);
+            // Zero the unused frames to indicate the end of the trace.
+            @memset(c.addresses[@min(st.return_addresses.len, frames_len)..], 0);
+        }
+
+        /// The captured addresses as a `StackTrace`, for use with `writeStackTrace` and
+        /// `dumpStackTrace`.
+        pub fn stackTrace(c: *const Capture) StackTrace {
+            if (frames_len == 0) return .{ .return_addresses = &.{}, .skipped = .unknown };
+            const n = mem.indexOfScalar(usize, &c.addresses, 0) orelse frames_len;
+            return .{
+                .return_addresses = c.addresses[0..n],
+                .skipped = if (n < frames_len) .none else .unknown,
+            };
+        }
+
+        /// Formats the captured trace, annotated with source locations, for use with `{f}`.
+        pub fn fmt(c: *const Capture) FormatStackTrace {
+            return .{
+                .stack_trace = c.stackTrace(),
+                .terminal_mode = std.log.terminalMode(),
+            };
+        }
+    };
+}
+
+test CapturedStackTrace {
+    const empty: CapturedStackTrace(6) = .empty;
+    try testing.expectEqual(0, empty.stackTrace().return_addresses.len);
+
+    // How many frames are actually captured, if any, depends on the target, the optimization mode,
+    // and the unwind information available at runtime; an empty trace is a valid result here, as
+    // noted on `sys_can_stack_trace`. What is checked is that whatever `captureCurrentStackTrace`
+    // returned round-trips through the inline buffer.
+    const captured: CapturedStackTrace(6) = .captured(@returnAddress());
+    const st = captured.stackTrace();
+    try testing.expect(st.return_addresses.len <= CapturedStackTrace(6).len);
+    for (st.return_addresses) |addr| try testing.expect(addr != 0);
+    // Frames past the end of the trace are zeroed, which is how the end is found again.
+    for (captured.addresses[st.return_addresses.len..]) |addr| try testing.expectEqual(0, addr);
+
+    // Zero frames is zero-sized and inert.
+    try testing.expectEqual(0, @sizeOf(CapturedStackTrace(0)));
+    var none: CapturedStackTrace(0) = .empty;
+    none.capture(@returnAddress());
+    try testing.expectEqual(0, none.stackTrace().return_addresses.len);
+}
+
 /// Write a previously captured error return trace to `writer`, annotated with source locations.
-pub fn writeErrorReturnTrace(et: *const std.builtin.StackTrace, t: Io.Terminal) Writer.Error!void {
+pub fn writeErrorReturnTrace(et: *const std.lang.StackTrace, t: *Io.Terminal) Writer.Error!void {
     // We take the slice by value, preventing the length from being mutated if an error occurs while
     // writing the stack trace.
     const len = @min(et.instruction_addresses.len, et.index);
@@ -857,14 +937,14 @@ pub fn writeErrorReturnTrace(et: *const std.builtin.StackTrace, t: Io.Terminal) 
 }
 
 /// Write a previously captured stack trace to `writer`, annotated with source locations.
-pub fn writeStackTrace(st: *const StackTrace, t: Io.Terminal) Writer.Error!void {
+pub fn writeStackTrace(st: *const StackTrace, t: *Io.Terminal) Writer.Error!void {
     try writeTrace(st.return_addresses, st.skipped, t, true);
 }
 
 fn writeTrace(
     addresses: []const usize,
     skipped: SkippedAddresses,
-    t: Io.Terminal,
+    t: *Io.Terminal,
     resolve_inline_callers: bool,
 ) Writer.Error!void {
     var text_arena: std.heap.ArenaAllocator = .init(getDebugInfoAllocator());
@@ -872,22 +952,24 @@ fn writeTrace(
 
     const writer = t.writer;
     if (!std.options.allow_stack_tracing) {
-        t.setColor(.dim) catch {};
+        try t.updateStyle(.{ .weight = .dim });
         try writer.print("Cannot print stack trace: stack tracing is disabled\n", .{});
-        t.setColor(.reset) catch {};
+        try t.setStyle(.reset);
         return;
     }
 
     if (addresses.len == 0) return writer.writeAll("(empty stack trace)\n");
     const di = getSelfDebugInfo() catch |err| switch (err) {
         error.UnsupportedTarget => {
-            t.setColor(.dim) catch {};
+            try t.updateStyle(.{ .weight = .dim });
             try writer.print("Cannot print stack trace: debug info unavailable for target\n\n", .{});
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
             return;
         },
     };
     const io = std.Options.debug_io;
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
     for (addresses) |addr| {
         // `addr` is the return address, which is *after* the function call.
         // Subtract 1 to get an address *in* the function call for a better source location.
@@ -899,14 +981,14 @@ fn writeTrace(
     switch (skipped) {
         .none => {},
         .unknown => {
-            t.setColor(.bold) catch {};
+            try t.updateStyle(.{ .weight = .bold });
             try writer.writeAll("(additional stack frames may have been skipped...)\n");
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
         },
         else => |n| {
-            t.setColor(.bold) catch {};
+            try t.updateStyle(.{ .weight = .bold });
             try writer.print("({d} additional stack frames skipped due to buffer size limitations...)\n", .{n});
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
         },
     }
 }
@@ -915,24 +997,90 @@ pub fn dumpStackTrace(st: *const StackTrace) void {
     const io = std.Options.debug_io;
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
-    const stderr = lockStderr(&.{}).terminal();
+    var stderr = lockStderr(&.{}).terminal();
     defer unlockStderr();
-    writeStackTrace(st, stderr) catch |err| switch (err) {
+    writeStackTrace(st, &stderr) catch |err| switch (err) {
         error.WriteFailed => {},
     };
 }
 
 /// A thin wrapper around `writeErrorReturnTrace` which writes to stderr and ignores write errors.
-pub fn dumpErrorReturnTrace(et: *const std.builtin.StackTrace) void {
+pub fn dumpErrorReturnTrace(et: *const std.lang.StackTrace) void {
     const io = std.Options.debug_io;
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
-    const stderr = lockStderr(&.{}).terminal();
+    var stderr = lockStderr(&.{}).terminal();
     defer unlockStderr();
-    writeErrorReturnTrace(et, stderr) catch |err| switch (err) {
+    writeErrorReturnTrace(et, &stderr) catch |err| switch (err) {
         error.WriteFailed => {},
     };
 }
+
+pub const FpUsability = enum {
+    /// FP unwinding is impractical on this target. For example, due to its very silly ABI
+    /// design decisions, it's not possible to do generic FP unwinding on MIPS without a
+    /// complicated code scanning algorithm.
+    useless,
+    /// FP unwinding is unsafe on this target; we may crash when doing so. We will only perform
+    /// FP unwinding in the case of crashes/panics, or if the user opts in.
+    unsafe,
+    /// FP unwinding is guaranteed to be safe on this target. We will do so if unwinding with
+    /// debug info does not work, and if this compilation has frame pointers enabled.
+    safe,
+    /// FP unwinding is the best option on this target. This is usually because the ABI requires
+    /// a backchain pointer, thus making it always available, safe, and fast.
+    ideal,
+
+    pub fn of(target: *const std.Target) FpUsability {
+        return switch (target.cpu.arch) {
+            .alpha,
+            .avr,
+            .csky,
+            .microblaze,
+            .microblazeel,
+            .mips,
+            .mipsel,
+            .mipsf32,
+            .mipsf32el,
+            .mipsf64,
+            .mipsf64el,
+            .mipsf64n8,
+            .mipsf64n8el,
+            .mipsn8,
+            .mipsn8el,
+            .mipsr6,
+            .mipsr6el,
+            .mips64,
+            .mips64el,
+            .mips64n8,
+            .mips64n8el,
+            .mips64r6,
+            .mips64r6el,
+            .msp430,
+            .sh,
+            .sheb,
+            .xcore,
+            .xtensa,
+            .xtensaeb,
+            => .useless,
+            .hexagon,
+            // The PowerPC ABIs don't actually strictly require a backchain pointer; they allow omitting
+            // it when full unwind info is present. Despite this, both GCC and Clang always enforce the
+            // presence of the backchain pointer no matter what options they are given. This seems to be
+            // a case of "the spec is only a polite suggestion", except it works in our favor this time!
+            .powerpc,
+            .powerpcle,
+            .powerpc64,
+            .powerpc64le,
+            .sparc,
+            .sparc64,
+            => .ideal,
+            // https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Respect-the-purpose-of-specific-CPU-registers
+            .aarch64 => if (target.os.tag.isDarwin()) .safe else .unsafe,
+            else => .unsafe,
+        };
+    }
+};
 
 const StackIterator = union(enum) {
     /// We will first report the current PC of this `CpuContextPtr`, then we will switch to a
@@ -978,7 +1126,7 @@ const StackIterator = union(enum) {
             // Instead, start at the stack pointer so we get the return address from the
             // current frame's save area. The addition of the stack bias cannot fail here
             // since we know we have a valid stack pointer.
-            .fp = if (native_arch.isSPARC()) sp: {
+            .fp = if (native_arch.isSparc()) sp: {
                 flushSparcWindows();
                 break :sp asm (""
                     : [_] "={o6}" (-> usize),
@@ -1003,55 +1151,7 @@ const StackIterator = union(enum) {
             asm volatile ("ta 3" ::: .{ .memory = true }); // ST_FLUSH_WINDOWS
     }
 
-    const FpUsability = enum {
-        /// FP unwinding is impractical on this target. For example, due to its very silly ABI
-        /// design decisions, it's not possible to do generic FP unwinding on MIPS without a
-        /// complicated code scanning algorithm.
-        useless,
-        /// FP unwinding is unsafe on this target; we may crash when doing so. We will only perform
-        /// FP unwinding in the case of crashes/panics, or if the user opts in.
-        unsafe,
-        /// FP unwinding is guaranteed to be safe on this target. We will do so if unwinding with
-        /// debug info does not work, and if this compilation has frame pointers enabled.
-        safe,
-        /// FP unwinding is the best option on this target. This is usually because the ABI requires
-        /// a backchain pointer, thus making it always available, safe, and fast.
-        ideal,
-    };
-
-    const fp_usability: FpUsability = switch (builtin.target.cpu.arch) {
-        .alpha,
-        .avr,
-        .csky,
-        .microblaze,
-        .microblazeel,
-        .mips,
-        .mipsel,
-        .mips64,
-        .mips64el,
-        .msp430,
-        .sh,
-        .sheb,
-        .xcore,
-        .xtensa,
-        .xtensaeb,
-        => .useless,
-        .hexagon,
-        // The PowerPC ABIs don't actually strictly require a backchain pointer; they allow omitting
-        // it when full unwind info is present. Despite this, both GCC and Clang always enforce the
-        // presence of the backchain pointer no matter what options they are given. This seems to be
-        // a case of "the spec is only a polite suggestion", except it works in our favor this time!
-        .powerpc,
-        .powerpcle,
-        .powerpc64,
-        .powerpc64le,
-        .sparc,
-        .sparc64,
-        => .ideal,
-        // https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Respect-the-purpose-of-specific-CPU-registers
-        .aarch64 => if (builtin.target.os.tag.isDarwin()) .safe else .unsafe,
-        else => .unsafe,
-    };
+    const fp_usability: FpUsability = .of(&builtin.target);
 
     /// Whether the current unwind strategy is allowed given `allow_unsafe`.
     fn stratOk(it: *const StackIterator, allow_unsafe: bool) bool {
@@ -1140,7 +1240,7 @@ const StackIterator = union(enum) {
                 }) return .end;
 
                 it.fp = bp;
-                const ra = stripInstructionPtrAuthCode(ra_ptr.*);
+                const ra = stripInstructionPtrMarkerBits(ra_ptr.*);
                 if (ra <= 1) return .end;
                 return .{ .frame = ra };
             },
@@ -1156,12 +1256,12 @@ const StackIterator = union(enum) {
         if (native_arch == .hppa64) break :off -1 * @sizeOf(usize);
         // On LoongArch and RISC-V, the frame pointer points to the top of the saved register area,
         // in which the base pointer is the first word.
-        if (native_arch.isLoongArch() or native_arch.isRISCV()) break :off -2 * @sizeOf(usize);
+        if (native_arch.isLoongarch() or native_arch.isRiscv()) break :off -2 * @sizeOf(usize);
         // On OpenRISC, the frame pointer is stored below the return address.
         if (native_arch == .or1k) break :off -2 * @sizeOf(usize);
         // On SPARC, the frame pointer points to the save area which holds 16 slots for the local
         // and incoming registers. The base pointer (i6) is stored in its customary save slot.
-        if (native_arch.isSPARC()) break :off 14 * @sizeOf(usize);
+        if (native_arch.isSparc()) break :off 14 * @sizeOf(usize);
         // Everywhere else, the frame pointer points directly to the location of the base pointer.
         break :off 0;
     };
@@ -1175,16 +1275,16 @@ const StackIterator = union(enum) {
         if (native_arch == .hppa64) break :off -2 * @sizeOf(usize);
         // On LoongArch and RISC-V, the frame pointer points to the top of the saved register area,
         // in which the return address is the second word.
-        if (native_arch.isLoongArch() or native_arch.isRISCV()) break :off -1 * @sizeOf(usize);
+        if (native_arch.isLoongarch() or native_arch.isRiscv()) break :off -1 * @sizeOf(usize);
         // On OpenRISC, the return address is stored below the stack parameter area.
         if (native_arch == .or1k) break :off -1 * @sizeOf(usize);
-        if (native_arch.isPowerPC64()) break :off 2 * @sizeOf(usize);
+        if (native_arch.isPowerpc64()) break :off 2 * @sizeOf(usize);
         // On s390x, r14 is the link register and we need to grab it from its customary slot in the
         // register save area (ELF ABI s390x Supplement §1.2.2.2).
         if (native_arch == .s390x) break :off 14 * @sizeOf(usize);
         // On SPARC, the frame pointer points to the save area which holds 16 slots for the local
         // and incoming registers. The return address (i7) is stored in its customary save slot.
-        if (native_arch.isSPARC()) break :off 15 * @sizeOf(usize);
+        if (native_arch.isSparc()) break :off 15 * @sizeOf(usize);
         break :off @sizeOf(usize);
     };
 
@@ -1198,7 +1298,7 @@ const StackIterator = union(enum) {
     /// On some oddball architectures, a return address points to the call instruction rather than
     /// the instruction following it.
     const ra_call_offset = off: {
-        if (native_arch.isSPARC()) break :off 0;
+        if (native_arch.isSparc()) break :off 0;
         break :off 1;
     };
 
@@ -1208,10 +1308,17 @@ const StackIterator = union(enum) {
     }
 };
 
+/// Removes any bits that do not represent part of the logical address of an instruction.
+///
 /// Some platforms use pointer authentication: the upper bits of instruction pointers contain a
 /// signature. This function clears those signature bits to make the pointer directly usable.
-pub inline fn stripInstructionPtrAuthCode(ptr: usize) usize {
-    if (native_arch.isAARCH64()) {
+///
+/// For Arm/thumb architectures, when executing in thumb mode, the LSB of branches and return
+/// addresses will be set, however this bit is not actually part of the instruction address;
+/// all instructions must be align(2). So we want to ensure it's cleared when unwinding to ensure
+/// we can convert a return address to an address within the calling instruction by subtracting 1.
+pub inline fn stripInstructionPtrMarkerBits(ptr: usize) usize {
+    if (native_arch.isAarch64()) {
         // `hint 0x07` maps to `xpaclri` (or `nop` if the hardware doesn't support it)
         // The save / restore is because `xpaclri` operates on x30 (LR)
         return asm (
@@ -1223,6 +1330,9 @@ pub inline fn stripInstructionPtrAuthCode(ptr: usize) usize {
             : [ret] "={x15}" (-> usize),
             : [ptr] "{x15}" (ptr),
             : .{ .x16 = true });
+    } else if (native_arch.isArm()) {
+        const thumb_bit: usize = 1;
+        return ptr & ~thumb_bit;
     }
 
     return ptr;
@@ -1237,7 +1347,7 @@ fn printSourceAtAddress(
     io: Io,
     text_arena: *std.heap.ArenaAllocator,
     debug_info: *SelfInfo,
-    t: Io.Terminal,
+    t: *Io.Terminal,
     options: PrintSourceAddressOptions,
 ) Writer.Error!void {
     defer _ = text_arena.reset(.retain_capacity);
@@ -1257,23 +1367,25 @@ fn printSourceAtAddress(
         options.address,
         options.resolve_inline_callers,
         &symbols,
-    ) catch |err| {
-        t.setColor(.dim) catch {};
-        defer t.setColor(.reset) catch {};
-        switch (err) {
-            error.MissingDebugInfo,
-            error.UnsupportedDebugInfo,
-            error.InvalidDebugInfo,
-            => {},
-            error.ReadFailed, error.Unexpected, error.Canceled => {
-                try t.writer.print("Failed to read debug info from filesystem, trace may be incomplete\n\n", .{});
-            },
-            error.OutOfMemory => {
-                t.setColor(.dim) catch {};
-                try t.writer.print("Ran out of memory loading debug info, trace may be incomplete\n\n", .{});
-                t.setColor(.reset) catch {};
-            },
-        }
+    ) catch |err| switch (err) {
+        error.Canceled => {
+            defer io.recancel();
+            try t.updateStyle(.{ .weight = .dim });
+            try t.writer.print("Stack tracing canceled\n\n", .{});
+            try t.setStyle(.reset);
+            return;
+        },
+        error.MissingDebugInfo, error.UnsupportedDebugInfo, error.InvalidDebugInfo => {},
+        error.ReadFailed, error.Unexpected => {
+            try t.updateStyle(.{ .weight = .dim });
+            try t.writer.print("Failed to read debug info from filesystem, trace may be incomplete\n\n", .{});
+            try t.setStyle(.reset);
+        },
+        error.OutOfMemory => {
+            try t.updateStyle(.{ .weight = .dim });
+            try t.writer.print("Ran out of memory loading debug info, trace may be incomplete\n\n", .{});
+            try t.setStyle(.reset);
+        },
     };
 
     // If we failed to write any symbols, at least write the unknown symbol. Can't fail since we
@@ -1284,15 +1396,16 @@ fn printSourceAtAddress(
         try printLineInfo(io, t, debug_info, options.address, symbol);
     }
 }
+
 fn printLineInfo(
     io: Io,
-    t: Io.Terminal,
+    t: *Io.Terminal,
     debug_info: *SelfInfo,
     address: usize,
     symbol: Symbol,
 ) Writer.Error!void {
     const writer = t.writer;
-    t.setColor(.bold) catch {};
+    try t.setStyle(.reset);
 
     if (symbol.source_location) |*sl| {
         if (sl.column == 0) {
@@ -1304,15 +1417,22 @@ fn printLineInfo(
         try writer.writeAll("???:?:?");
     }
 
-    t.setColor(.reset) catch {};
+    try t.setStyle(.reset);
     try writer.writeAll(": ");
-    t.setColor(.dim) catch {};
-    try writer.print("0x{x} in {s} ({s})", .{
-        address,
-        symbol.name orelse "???",
-        symbol.compile_unit_name orelse debug_info.getModuleName(io, address) catch "???",
-    });
-    t.setColor(.reset) catch {};
+    try t.updateStyle(.{ .weight = .dim });
+    const module_name = symbol.compile_unit_name orelse m: {
+        break :m debug_info.getModuleName(io, address) catch |err| switch (err) {
+            error.Canceled => {
+                defer io.recancel();
+                try t.writer.print("canceled\n\n", .{});
+                try t.setStyle(.reset);
+                return;
+            },
+            else => "???",
+        };
+    };
+    try writer.print("0x{x} in {s} ({s})", .{ address, symbol.name orelse "???", module_name });
+    try t.setStyle(.reset);
     try writer.writeAll("\n");
 
     // Show the matching source code line if possible
@@ -1323,17 +1443,21 @@ fn printLineInfo(
                 const space_needed = @as(usize, @intCast(sl.column - 1));
 
                 try writer.splatByteAll(' ', space_needed);
-                t.setColor(.green) catch {};
+                try t.updateStyle(.{ .color = .green });
                 try writer.writeAll("^");
-                t.setColor(.reset) catch {};
+                try t.setStyle(.reset);
             }
             try writer.writeAll("\n");
-        } else |_| {
-            // Ignore all errors; it's a better UX to just print the source location without the
+        } else |err| switch (err) {
+            error.Canceled => io.recancel(),
+            error.WriteFailed => |e| return e,
+            // Ignore other errors; it's a better UX to just print the source location without the
             // corresponding line number. The user can always open the source file themselves.
+            else => {},
         }
     }
 }
+
 fn printLineFromFile(io: Io, writer: *Writer, source_location: SourceLocation) !void {
     // Allow overriding the target-agnostic source line printing logic by exposing `root.debug.printLineFromFile`.
     if (@hasDecl(root, "debug") and @hasDecl(root.debug, "printLineFromFile")) {
@@ -1560,7 +1684,7 @@ pub fn updateSegfaultHandler(act: ?*const posix.Sigaction) void {
 /// the stack (for a stack trace) when a signal is received requires special target-specific logic.
 ///
 /// On POSIX targets, the signal handler is configured to use the alternative signal stack. Such a
-/// stack is configured by the Zig Standard Library if `std.options.signal_stack_size` is set.
+/// stack is configured by the Zig Standard Module if `std.options.signal_stack_size` is set.
 ///
 /// The signals for which a handler is installed are:
 /// * SIGSEGV (segmentation fault)
@@ -1682,7 +1806,7 @@ pub fn defaultHandleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?CpuContex
             _ = panicking.fetchAdd(1, .seq_cst);
 
             trace: {
-                const stderr = lockStderr(&.{}).terminal();
+                var stderr = lockStderr(&.{}).terminal();
                 defer unlockStderr();
 
                 if (addr) |a| {
@@ -1694,7 +1818,7 @@ pub fn defaultHandleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?CpuContex
                     writeCurrentStackTrace(.{
                         .context = context,
                         .allow_unsafe_unwind = true, // we're crashing anyway, give it our all!
-                    }, stderr) catch break :trace;
+                    }, &stderr) catch break :trace;
                 }
             }
         },
@@ -1741,10 +1865,14 @@ test "manage resources correctly" {
     var discarding: Writer.Discarding = .init(&.{});
     var di: SelfInfo = .init;
     defer di.deinit(io);
-    const t: Io.Terminal = .{ .writer = &discarding.writer, .mode = .no_color };
+    var t: Io.Terminal = .{
+        .writer = &discarding.writer,
+        .mode = .no_color,
+        .style = .reset,
+    };
     var text_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer text_arena.deinit();
-    try printSourceAtAddress(io, &text_arena, &di, t, .{
+    try printSourceAtAddress(io, &text_arena, &di, &t, .{
         .address = S.showMyTrace(),
         .resolve_inline_callers = true,
     });
@@ -1808,7 +1936,7 @@ pub fn ConfigurableTrace(comptime size: usize, comptime stack_frame_count: usize
         pub fn dump(t: @This()) void {
             if (!enabled) return;
 
-            const stderr = lockStderr(&.{}).terminal();
+            var stderr = lockStderr(&.{}).terminal();
             defer unlockStderr();
             const end = @min(t.index, size);
             for (t.addrs[0..end], 0..) |frames_array, i| {
@@ -1820,7 +1948,7 @@ pub fn ConfigurableTrace(comptime size: usize, comptime stack_frame_count: usize
                     .return_addresses = frames[0..len],
                     .skipped = if (len < frames.len) .none else .unknown,
                 };
-                writeStackTrace(&stack_trace, stderr) catch return;
+                writeStackTrace(&stack_trace, &stderr) catch return;
             }
             if (t.index > end) {
                 stderr.writer.print("{d} more traces not shown; consider increasing trace size\n", .{
@@ -1829,12 +1957,7 @@ pub fn ConfigurableTrace(comptime size: usize, comptime stack_frame_count: usize
             }
         }
 
-        pub fn format(
-            t: @This(),
-            comptime fmt: []const u8,
-            options: std.fmt.Options,
-            writer: *Writer,
-        ) !void {
+        pub fn format(t: @This(), comptime fmt: []const u8, options: std.fmt.Options, writer: *Writer) !void {
             if (fmt.len != 0) std.fmt.invalidFmtError(fmt, t);
             _ = options;
             if (enabled) {
@@ -1848,79 +1971,8 @@ pub fn ConfigurableTrace(comptime size: usize, comptime stack_frame_count: usize
     };
 }
 
-pub const SafetyLock = struct {
-    state: State = if (runtime_safety) .unlocked else .unknown,
-
-    pub const State = if (runtime_safety) enum(usize) {
-        unlocked = 0,
-        exclusive = math.maxInt(usize),
-        _, // shared lock count
-
-        fn isShared(state: State) bool {
-            return switch (state) {
-                _ => true,
-                else => false,
-            };
-        }
-    } else enum { unknown };
-
-    /// Exclusive. Use when mutating data.
-    pub fn lock(l: *SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state == .unlocked);
-        l.state = .exclusive;
-    }
-
-    pub fn unlock(l: *SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state == .exclusive);
-        l.state = .unlocked;
-    }
-
-    /// Use when consuming data in a read-only manner.
-    pub fn lockShared(l: *SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state != .exclusive);
-        l.state = @fromBackingInt(@backingInt(l.state) + 1);
-        assert(l.state.isShared()); // Catch overflow to `exclusive`.
-    }
-
-    pub fn unlockShared(l: *SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state.isShared());
-        l.state = @fromBackingInt(@backingInt(l.state) - 1);
-    }
-
-    pub fn assertUnlocked(l: SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state == .unlocked);
-    }
-
-    pub fn assertLocked(l: SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state == .exclusive);
-    }
-
-    pub fn assertLockedShared(l: SafetyLock) void {
-        if (!runtime_safety) return;
-        assert(l.state.isShared());
-    }
-};
-
-test SafetyLock {
-    var safety_lock: SafetyLock = .{};
-    safety_lock.assertUnlocked();
-    safety_lock.lock();
-    safety_lock.assertLocked();
-    safety_lock.unlock();
-    safety_lock.assertUnlocked();
-    safety_lock.lockShared();
-    safety_lock.assertLockedShared();
-    for (0..3) |_| safety_lock.lockShared();
-    safety_lock.assertLockedShared();
-    for (0..4) |_| safety_lock.unlockShared();
-    safety_lock.assertUnlocked();
-}
+/// Deprecated; use `std.safety.Lock`.
+pub const SafetyLock = std.safety.ConfigurableLock(.{ .thread_safe = false, .stack_trace_frames = 0 }, .{});
 
 /// Detect whether the program is being executed in the Valgrind virtual machine.
 ///

@@ -18,7 +18,7 @@ const builtin = @import("builtin");
 
 const std = @import("std.zig");
 const math = std.math;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 
@@ -229,7 +229,6 @@ pub const VTable = struct {
     randomSecure: *const fn (?*anyopaque, buffer: []u8) RandomSecureError!void,
 
     netListenIp: *const fn (?*anyopaque, address: *const net.IpAddress, net.IpAddress.ListenOptions) net.IpAddress.ListenError!net.Socket,
-    netAccept: *const fn (?*anyopaque, server: net.Socket.Handle, options: net.Server.AcceptOptions) net.Server.AcceptError!net.Socket,
     netBindIp: *const fn (?*anyopaque, address: *const net.IpAddress, options: net.IpAddress.BindOptions) net.IpAddress.BindError!net.Socket,
     netConnectIp: *const fn (?*anyopaque, address: *const net.IpAddress, options: net.IpAddress.ConnectOptions) net.IpAddress.ConnectError!net.Socket,
     netListenUnix: *const fn (?*anyopaque, *const net.UnixAddress, net.UnixAddress.ListenOptions) net.UnixAddress.ListenError!net.Socket.Handle,
@@ -251,6 +250,7 @@ pub const Operation = union(enum) {
     device_io_control: DeviceIoControl,
     net_receive: NetReceive,
     net_send: NetSend,
+    net_accept: NetAccept,
     net_read: NetRead,
     net_write: NetWrite,
 
@@ -267,6 +267,9 @@ pub const Operation = union(enum) {
             SystemResources,
             /// Trying to read a directory file descriptor as if it were a file.
             IsDir,
+            /// The destination address is not listening, and an error was queued to be returned
+            /// from the next operation due to ICMP propagation or TCP fast open.
+            ConnectionRefused,
             ConnectionResetByPeer,
             /// File was not opened with read capability.
             NotOpenForReading,
@@ -333,13 +336,45 @@ pub const Operation = union(enum) {
         else => struct {
             file: File,
             /// Device-dependent operation code.
-            code: u32,
+            code: switch (builtin.target.os.tag) {
+                .dragonfly, .freebsd, .netbsd, .openbsd => usize,
+                else => u32,
+            },
             arg: ?*anyopaque,
 
             /// Device and operation dependent result. Negative values are
             /// negative errno.
             pub const Result = i32;
         },
+    };
+
+    pub const NetAccept = struct {
+        socket_handle: net.Socket.Handle,
+        options: net.Server.AcceptOptions,
+
+        pub const Error = error{
+            /// The per-process limit on the number of open file descriptors has been reached.
+            ProcessFdQuotaExceeded,
+            /// The system-wide limit on the total number of open files has been reached.
+            SystemFdQuotaExceeded,
+            /// Not enough free memory. This often means that the memory allocation is limited
+            /// by the socket buffer limits, not by the system memory.
+            SystemResources,
+            /// Either `listen` was never called, or `shutdown` was called (possibly while
+            /// this call was blocking). This allows `shutdown` to be used as a concurrent
+            /// cancelation mechanism.
+            SocketNotListening,
+            /// The network subsystem has failed.
+            NetworkDown,
+            /// An incoming connection was indicated, but was subsequently terminated by the
+            /// remote peer prior to accepting the call.
+            ConnectionAborted,
+            /// Firewall rules forbid connection.
+            BlockedByFirewall,
+            ProtocolFailure,
+        } || Io.UnexpectedError;
+
+        pub const Result = Error!net.Socket;
     };
 
     pub const NetReceive = struct {
@@ -372,7 +407,7 @@ pub const Operation = union(enum) {
             /// This caused an ICMP port unreachable packet to be returned to
             /// the OS where it was queued up to be reported at the next call
             /// to send or receive on the bound socket.
-            PortUnreachable,
+            ConnectionRefused,
             /// The remote peer did not respond to ongoing communication, causing the
             /// OS to abort the connection.
             ConnectionTimedOut,
@@ -434,6 +469,9 @@ pub const Operation = union(enum) {
 
         pub const Error = error{
             SystemResources,
+            /// The destination address is not listening, and an error was queued to be returned
+            /// from the next operation due to ICMP propagation or TCP fast open.
+            ConnectionRefused,
             ConnectionResetByPeer,
             SocketUnconnected,
             /// File descriptor does not hold the required rights to read from it.
@@ -1711,9 +1749,11 @@ pub fn futexWake(io: Io, comptime T: type, ptr: *align(@alignOf(u32)) const T, m
 /// Mutex is a synchronization primitive which enforces atomic access to a
 /// shared region of code known as the "critical section".
 ///
-/// Mutex is an extern struct so that it may be used as a field inside another
-/// extern struct.
-pub const Mutex = extern struct {
+/// Mutex is not an extern struct because locking and unlocking go through the
+/// futex calls of `Io`, which are not required to work across processes or
+/// compilation units. Code that needs a fixed layout can build its own lock on
+/// a `u32` with the same futex calls.
+pub const Mutex = struct {
     state: std.atomic.Value(State),
 
     pub const init: Mutex = .{ .state = .init(.unlocked) };
@@ -1784,7 +1824,7 @@ pub const Condition = struct {
     /// Incremented whenever the condition is signaled
     epoch: std.atomic.Value(u32),
 
-    const State = packed struct(u32) {
+    const State = bitpack struct(u32) {
         waiters: u16,
         signals: u16,
     };
@@ -2021,9 +2061,7 @@ pub const Event = enum(u32) {
 
     pub const WaitTimeoutError = error{Timeout} || Cancelable;
 
-    /// Blocks the calling thread until either the logical boolean is set, the timeout expires, or a
-    /// spurious wakeup occurs. If the timeout expires or a spurious wakeup occurs, `error.Timeout`
-    /// is returned.
+    /// Blocks the calling thread until either the logical boolean is set or the timeout expires.
     pub fn waitTimeout(event: *Event, io: Io, timeout: Timeout) WaitTimeoutError!void {
         if (@cmpxchgStrong(Event, event, .unset, .waiting, .acquire, .acquire)) |prev| switch (prev) {
             .unset => unreachable,
@@ -2037,11 +2075,19 @@ pub const Event = enum(u32) {
             // waiters would wake up when a *new waiter* was added. So it's easiest to just leave
             // the state at `.waiting`---at worst it causes one redundant call to `futexWake`.
         }
-        try io.futexWaitTimeout(Event, event, .waiting, timeout);
-        switch (@atomicLoad(Event, event, .acquire)) {
-            .unset => unreachable, // `reset` called before pending `wait` returned
-            .waiting => return error.Timeout,
-            .is_set => return,
+
+        const deadline = timeout.toDeadline(io);
+
+        while (true) {
+            try io.futexWaitTimeout(Event, event, .waiting, timeout);
+            switch (@atomicLoad(Event, event, .acquire)) {
+                .unset => unreachable, // `reset` called before pending `wait` returned
+                .waiting => {
+                    const remaining = deadline.toDurationFromNow(io) orelse continue;
+                    if (remaining.raw.nanoseconds <= 0) return error.Timeout;
+                },
+                .is_set => return,
+            }
         }
     }
 
@@ -2083,19 +2129,84 @@ pub const TypeErasedQueue = struct {
     putters: std.DoublyLinkedList,
     getters: std.DoublyLinkedList,
 
+    const Waiter = struct {
+        /// Set to 1 by `wakeAll` as its last access to the waiter.
+        futex: std.atomic.Value(u32),
+        node: std.DoublyLinkedList.Node,
+        queued: bool,
+
+        const init: Waiter = .{ .futex = .init(0), .node = .{}, .queued = true };
+
+        fn fromNode(node: *std.DoublyLinkedList.Node) *Waiter {
+            return @alignCast(@fieldParentPtr("node", node));
+        }
+
+        /// Like `Condition.wait`, and also wakes the waiters in `wakes`. Once
+        /// dequeued, does not return until the waker is done with `w`.
+        fn wait(w: *Waiter, io: Io, mutex: *Mutex, wakes: *std.DoublyLinkedList) Cancelable!void {
+            mutex.unlock(io);
+            wakeAll(io, wakes);
+            const result = io.futexWait(u32, &w.futex.raw, 0);
+            mutex.lockUncancelable(io);
+            if (!w.queued) w.waitForWaker(io, mutex);
+            return result;
+        }
+
+        fn waitUncancelable(w: *Waiter, io: Io, mutex: *Mutex, wakes: *std.DoublyLinkedList) void {
+            mutex.unlock(io);
+            wakeAll(io, wakes);
+            io.futexWaitUncancelable(u32, &w.futex.raw, 0);
+            mutex.lockUncancelable(io);
+            if (!w.queued) w.waitForWaker(io, mutex);
+        }
+
+        /// The waker uses the node until it sets the futex word. Short, since the
+        /// waker is already in `wakeAll`.
+        fn waitForWaker(w: *Waiter, io: Io, mutex: *Mutex) void {
+            if (w.futex.load(.acquire) != 0) return;
+            mutex.unlock(io);
+            while (w.futex.load(.acquire) == 0) {
+                io.futexWaitUncancelable(u32, &w.futex.raw, 0);
+            }
+            mutex.lockUncancelable(io);
+        }
+    };
+
     const Put = struct {
         remaining: []const u8,
         needed: usize,
-        condition: Condition,
-        node: std.DoublyLinkedList.Node,
+        waiter: Waiter,
+
+        fn fromNode(node: *std.DoublyLinkedList.Node) *Put {
+            return @alignCast(@fieldParentPtr("waiter", Waiter.fromNode(node)));
+        }
     };
 
     const Get = struct {
         remaining: []u8,
         needed: usize,
-        condition: Condition,
-        node: std.DoublyLinkedList.Node,
+        waiter: Waiter,
+
+        fn fromNode(node: *std.DoublyLinkedList.Node) *Get {
+            return @alignCast(@fieldParentPtr("waiter", Waiter.fromNode(node)));
+        }
     };
+
+    fn dequeue(list: *std.DoublyLinkedList, wakes: *std.DoublyLinkedList, node: *std.DoublyLinkedList.Node) void {
+        list.remove(node);
+        Waiter.fromNode(node).queued = false;
+        wakes.append(node);
+    }
+
+    fn wakeAll(io: Io, wakes: *std.DoublyLinkedList) void {
+        // Popping from the front only touches waiters that have not been woken yet.
+        while (wakes.popFirst()) |node| {
+            const futex = &Waiter.fromNode(node).futex;
+            futex.store(1, .release);
+            // The waiter may have returned already.
+            io.futexWake(u32, &futex.raw, 1);
+        }
+    }
 
     pub fn init(buffer: []u8) TypeErasedQueue {
         return .{
@@ -2116,31 +2227,24 @@ pub const TypeErasedQueue = struct {
     ///
     /// Idempotent. Threadsafe.
     pub fn close(q: *TypeErasedQueue, io: Io) void {
+        var wakes: std.DoublyLinkedList = .{};
         q.mutex.lockUncancelable(io);
-        defer q.mutex.unlock(io);
         q.closed = true;
-        {
-            var it = q.getters.first;
-            while (it) |node| : (it = node.next) {
-                const getter: *Get = @alignCast(@fieldParentPtr("node", node));
-                getter.condition.signal(io);
-            }
-        }
-        {
-            var it = q.putters.first;
-            while (it) |node| : (it = node.next) {
-                const putter: *Put = @alignCast(@fieldParentPtr("node", node));
-                putter.condition.signal(io);
-            }
-        }
+        while (q.getters.first) |node| dequeue(&q.getters, &wakes, node);
+        while (q.putters.first) |node| dequeue(&q.putters, &wakes, node);
+        q.mutex.unlock(io);
+        wakeAll(io, &wakes);
     }
 
     pub fn put(q: *TypeErasedQueue, io: Io, elements: []const u8, min: usize) (QueueClosedError || Cancelable)!usize {
         assert(elements.len >= min);
         if (elements.len == 0) return 0;
+        var wakes: std.DoublyLinkedList = .{};
         try q.mutex.lock(io);
-        defer q.mutex.unlock(io);
-        return q.putLocked(io, elements, min, false);
+        const result = q.putLocked(io, elements, min, false, &wakes);
+        q.mutex.unlock(io);
+        wakeAll(io, &wakes);
+        return result;
     }
 
     /// Same as `put`, except does not introduce a cancelation point.
@@ -2149,9 +2253,12 @@ pub const TypeErasedQueue = struct {
     pub fn putUncancelable(q: *TypeErasedQueue, io: Io, elements: []const u8, min: usize) QueueClosedError!usize {
         assert(elements.len >= min);
         if (elements.len == 0) return 0;
+        var wakes: std.DoublyLinkedList = .{};
         q.mutex.lockUncancelable(io);
-        defer q.mutex.unlock(io);
-        return q.putLocked(io, elements, min, true) catch |err| switch (err) {
+        const result = q.putLocked(io, elements, min, true, &wakes);
+        q.mutex.unlock(io);
+        wakeAll(io, &wakes);
+        return result catch |err| switch (err) {
             error.Canceled => unreachable,
             error.Closed => |e| return e,
         };
@@ -2167,7 +2274,14 @@ pub const TypeErasedQueue = struct {
         return if (slice.len > 0) slice else null;
     }
 
-    fn putLocked(q: *TypeErasedQueue, io: Io, elements: []const u8, min: usize, uncancelable: bool) (QueueClosedError || Cancelable)!usize {
+    fn putLocked(
+        q: *TypeErasedQueue,
+        io: Io,
+        elements: []const u8,
+        min: usize,
+        comptime uncancelable: bool,
+        wakes: *std.DoublyLinkedList,
+    ) (QueueClosedError || Cancelable)!usize {
         // A closed queue cannot be added to, even if there is space in the buffer.
         if (q.closed) return error.Closed;
 
@@ -2177,8 +2291,8 @@ pub const TypeErasedQueue = struct {
         // The number of elements we add immediately, before possibly blocking.
         var n: usize = 0;
 
-        while (q.getters.popFirst()) |getter_node| {
-            const getter: *Get = @alignCast(@fieldParentPtr("node", getter_node));
+        while (q.getters.first) |getter_node| {
+            const getter: *Get = .fromNode(getter_node);
             const copy_len = @min(getter.remaining.len, elements.len - n);
             assert(copy_len > 0);
             @memcpy(getter.remaining[0..copy_len], elements[n..][0..copy_len]);
@@ -2186,10 +2300,9 @@ pub const TypeErasedQueue = struct {
             getter.needed -|= copy_len;
             n += copy_len;
             if (getter.needed == 0) {
-                getter.condition.signal(io);
+                dequeue(&q.getters, wakes, getter_node);
             } else {
                 assert(n == elements.len); // we didn't have enough elements for the getter
-                q.getters.prepend(getter_node);
             }
             if (n == elements.len) return elements.len;
         }
@@ -2209,18 +2322,17 @@ pub const TypeErasedQueue = struct {
         var pending: Put = .{
             .remaining = elements[n..],
             .needed = min - n,
-            .condition = .init,
-            .node = .{},
+            .waiter = .init,
         };
-        q.putters.append(&pending.node);
-        defer if (pending.needed > 0) q.putters.remove(&pending.node);
+        q.putters.append(&pending.waiter.node);
+        defer if (pending.waiter.queued) q.putters.remove(&pending.waiter.node);
 
-        while (pending.needed > 0 and !q.closed) {
+        while (pending.waiter.queued) {
             if (uncancelable) {
-                pending.condition.waitUncancelable(io, &q.mutex);
+                pending.waiter.waitUncancelable(io, &q.mutex, wakes);
                 continue;
             }
-            pending.condition.wait(io, &q.mutex) catch |err| switch (err) {
+            pending.waiter.wait(io, &q.mutex, wakes) catch |err| switch (err) {
                 error.Canceled => if (pending.remaining.len == elements.len) {
                     // Canceled while waiting, and appended no elements.
                     return error.Canceled;
@@ -2242,9 +2354,12 @@ pub const TypeErasedQueue = struct {
     pub fn get(q: *TypeErasedQueue, io: Io, buffer: []u8, min: usize) (QueueClosedError || Cancelable)!usize {
         assert(buffer.len >= min);
         if (buffer.len == 0) return 0;
+        var wakes: std.DoublyLinkedList = .{};
         try q.mutex.lock(io);
-        defer q.mutex.unlock(io);
-        return q.getLocked(io, buffer, min, false);
+        const result = q.getLocked(io, buffer, min, false, &wakes);
+        q.mutex.unlock(io);
+        wakeAll(io, &wakes);
+        return result;
     }
 
     /// Same as `get`, except does not introduce a cancelation point.
@@ -2253,9 +2368,12 @@ pub const TypeErasedQueue = struct {
     pub fn getUncancelable(q: *TypeErasedQueue, io: Io, buffer: []u8, min: usize) QueueClosedError!usize {
         assert(buffer.len >= min);
         if (buffer.len == 0) return 0;
+        var wakes: std.DoublyLinkedList = .{};
         q.mutex.lockUncancelable(io);
-        defer q.mutex.unlock(io);
-        return q.getLocked(io, buffer, min, true) catch |err| switch (err) {
+        const result = q.getLocked(io, buffer, min, true, &wakes);
+        q.mutex.unlock(io);
+        wakeAll(io, &wakes);
+        return result catch |err| switch (err) {
             error.Canceled => unreachable,
             error.Closed => |e| return e,
         };
@@ -2267,7 +2385,14 @@ pub const TypeErasedQueue = struct {
         return if (slice.len > 0) slice else null;
     }
 
-    fn getLocked(q: *TypeErasedQueue, io: Io, buffer: []u8, min: usize, uncancelable: bool) (QueueClosedError || Cancelable)!usize {
+    fn getLocked(
+        q: *TypeErasedQueue,
+        io: Io,
+        buffer: []u8,
+        min: usize,
+        comptime uncancelable: bool,
+        wakes: *std.DoublyLinkedList,
+    ) (QueueClosedError || Cancelable)!usize {
         // The ring buffer gets first priority, then data should come from any
         // queued putters, then finally the ring buffer should be filled with
         // data from putters so they can be resumed.
@@ -2284,14 +2409,14 @@ pub const TypeErasedQueue = struct {
             q.len -= copy_len;
             n += copy_len;
             if (n == buffer.len) {
-                q.fillRingBufferFromPutters(io);
+                q.fillRingBufferFromPutters(wakes);
                 return buffer.len;
             }
         }
 
         // Copy directly from putters into buffer.
-        while (q.putters.popFirst()) |putter_node| {
-            const putter: *Put = @alignCast(@fieldParentPtr("node", putter_node));
+        while (q.putters.first) |putter_node| {
+            const putter: *Put = .fromNode(putter_node);
             const copy_len = @min(putter.remaining.len, buffer.len - n);
             assert(copy_len > 0);
             @memcpy(buffer[n..][0..copy_len], putter.remaining[0..copy_len]);
@@ -2299,13 +2424,12 @@ pub const TypeErasedQueue = struct {
             putter.needed -|= copy_len;
             n += copy_len;
             if (putter.needed == 0) {
-                putter.condition.signal(io);
+                dequeue(&q.putters, wakes, putter_node);
             } else {
                 assert(n == buffer.len); // we didn't have enough space for the putter
-                q.putters.prepend(putter_node);
             }
             if (n == buffer.len) {
-                q.fillRingBufferFromPutters(io);
+                q.fillRingBufferFromPutters(wakes);
                 return buffer.len;
             }
         }
@@ -2322,18 +2446,17 @@ pub const TypeErasedQueue = struct {
         var pending: Get = .{
             .remaining = buffer[n..],
             .needed = min - n,
-            .condition = .init,
-            .node = .{},
+            .waiter = .init,
         };
-        q.getters.append(&pending.node);
-        defer if (pending.needed > 0) q.getters.remove(&pending.node);
+        q.getters.append(&pending.waiter.node);
+        defer if (pending.waiter.queued) q.getters.remove(&pending.waiter.node);
 
-        while (pending.needed > 0 and !q.closed) {
+        while (pending.waiter.queued) {
             if (uncancelable) {
-                pending.condition.waitUncancelable(io, &q.mutex);
+                pending.waiter.waitUncancelable(io, &q.mutex, wakes);
                 continue;
             }
-            pending.condition.wait(io, &q.mutex) catch |err| switch (err) {
+            pending.waiter.wait(io, &q.mutex, wakes) catch |err| switch (err) {
                 error.Canceled => if (pending.remaining.len == buffer.len) {
                     // Canceled while waiting, and received no elements.
                     return error.Canceled;
@@ -2354,11 +2477,11 @@ pub const TypeErasedQueue = struct {
 
     /// Called when there is nonzero space available in the ring buffer and
     /// potentially putters waiting. The mutex is already held and the task is
-    /// to copy putter data to the ring buffer and signal any putters whose
-    /// buffers been fully copied.
-    fn fillRingBufferFromPutters(q: *TypeErasedQueue, io: Io) void {
-        while (q.putters.popFirst()) |putter_node| {
-            const putter: *Put = @alignCast(@fieldParentPtr("node", putter_node));
+    /// to copy putter data to the ring buffer and dequeue any putters whose
+    /// buffers have been fully copied.
+    fn fillRingBufferFromPutters(q: *TypeErasedQueue, wakes: *std.DoublyLinkedList) void {
+        while (q.putters.first) |putter_node| {
+            const putter: *Put = .fromNode(putter_node);
             while (q.puttableSlice()) |slice| {
                 const copy_len = @min(slice.len, putter.remaining.len);
                 assert(copy_len > 0);
@@ -2367,11 +2490,10 @@ pub const TypeErasedQueue = struct {
                 putter.remaining = putter.remaining[copy_len..];
                 putter.needed -|= copy_len;
                 if (putter.needed == 0) {
-                    putter.condition.signal(io);
+                    dequeue(&q.putters, wakes, putter_node);
                     break;
                 }
             } else {
-                q.putters.prepend(putter_node);
                 break;
             }
         }
@@ -2609,6 +2731,7 @@ pub const LockedStderr = struct {
         return .{
             .writer = &ls.file_writer.interface,
             .mode = ls.terminal_mode,
+            .style = .reset,
         };
     }
 
@@ -2819,7 +2942,6 @@ pub const failing: std.Io = .{
         .sleep = noSleep,
 
         .netListenIp = failingNetListenIp,
-        .netAccept = failingNetAccept,
         .netBindIp = failingNetBindIp,
         .netConnectIp = failingNetConnectIp,
         .netListenUnix = failingNetListenUnix,
@@ -2949,12 +3071,12 @@ pub fn unreachableCheckCancel(userdata: ?*anyopaque) Cancelable!void {
 
 pub fn noFutexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Timeout) Cancelable!void {
     _ = userdata;
-    std.debug.assert(ptr.* == expected or timeout != .none);
+    assert(ptr.* == expected or timeout != .none);
 }
 
 pub fn noFutexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
     _ = userdata;
-    std.debug.assert(ptr.* == expected);
+    assert(ptr.* == expected);
 }
 
 pub fn noFutexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
@@ -2972,6 +3094,7 @@ pub fn failingOperate(userdata: ?*anyopaque, operation: Operation) Cancelable!Op
         .device_io_control => unreachable,
         .net_receive => .{ .net_receive = .{ error.NetworkDown, 0 } },
         .net_send => .{ .net_send = .{ error.NetworkDown, 0 } },
+        .net_accept => .{ .net_accept = error.NetworkDown },
         .net_read => .{ .net_read = error.NetworkDown },
         .net_write => .{ .net_write = error.NetworkDown },
     };
@@ -3225,8 +3348,8 @@ pub fn unreachableFileClose(userdata: ?*anyopaque, files: []const File) void {
 pub fn failingFileWritePositional(userdata: ?*anyopaque, file: File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) File.WritePositionalError!usize {
     _ = userdata;
     _ = file;
-    _ = header;
     _ = offset;
+    if (header.len != 0) return error.BrokenPipe;
     for (data[0 .. data.len - 1]) |item| {
         if (item.len > 0) return error.BrokenPipe;
     }

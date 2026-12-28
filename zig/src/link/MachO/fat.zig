@@ -3,7 +3,7 @@ const native_endian = builtin.target.cpu.arch.endian();
 
 const std = @import("std");
 const Io = std.Io;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const log = std.log.scoped(.macho);
 const macho = std.macho;
 const mem = std.mem;
@@ -19,7 +19,7 @@ fn readFatHeaderGeneric(io: Io, comptime Hdr: type, file: Io.File, offset: usize
     const nread = try file.readPositionalAll(io, &buffer, offset);
     if (nread != buffer.len) return error.InputOutput;
     var hdr = @as(*align(1) const Hdr, @ptrCast(&buffer)).*;
-    mem.byteSwapAllFields(Hdr, &hdr);
+    mem.byteSwap(Hdr, &hdr);
     return hdr;
 }
 

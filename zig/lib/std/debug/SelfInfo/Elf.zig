@@ -12,16 +12,15 @@ pub const init: SelfInfo = .{
     .unwind_cache = null,
 };
 pub fn deinit(si: *SelfInfo, io: Io) void {
-    _ = io;
     const gpa = std.debug.getDebugInfoAllocator();
     for (si.modules.items) |*mod| {
         unwind: {
-            const u = &(mod.unwind orelse break :unwind catch break :unwind);
+            const u = &((mod.unwind orelse break :unwind) catch break :unwind);
             for (u.buf[0..u.len]) |*unwind| unwind.deinit(gpa);
         }
         loaded: {
-            const l = &(mod.loaded_elf orelse break :loaded catch break :loaded);
-            l.file.deinit(gpa);
+            const l = &((mod.loaded_elf orelse break :loaded) catch break :loaded);
+            l.file.deinit(gpa, io);
         }
     }
 
@@ -43,13 +42,13 @@ pub fn getSymbols(
     const module = try si.findModule(gpa, io, address, .exclusive);
     defer si.rwlock.unlock(io);
 
-    const vaddr = address - module.load_offset;
+    const vaddr = address -% module.load_offset;
 
     const loaded_elf = try module.getLoadedElf(gpa, io);
     const dwarf_err: ?Error = err: {
         const dwarf = &(loaded_elf.file.dwarf orelse break :err null);
         switch (loaded_elf.dwarf) {
-            .not_scanned => if (dwarf.open(gpa, native_endian)) {
+            .not_scanned => if (dwarf.open(gpa, .{})) {
                 loaded_elf.dwarf = .ok;
             } else |err| switch (err) {
                 error.InvalidDebugInfo,
@@ -74,7 +73,6 @@ pub fn getSymbols(
         return dwarf.getSymbols(
             symbol_allocator,
             text_arena,
-            native_endian,
             vaddr,
             resolve_inline_callers,
             symbols,
@@ -120,17 +118,15 @@ pub const can_unwind: bool = s: {
             .aarch64,
             .arm,
             .riscv64,
-            .x86,
             .x86_64,
         },
         .illumos => &.{
-            .x86,
             .x86_64,
         },
         // Not supported yet: hppa, hppa64, microblaze/microblazeel, sh/sheb
         .linux => &.{
             .aarch64,
-            .aarch64_be,
+            .aarch64be,
             .alpha,
             .arc,
             .arm,
@@ -141,8 +137,22 @@ pub const can_unwind: bool = s: {
             .m68k,
             .mips,
             .mipsel,
+            .mipsf32,
+            .mipsf32el,
+            .mipsf64,
+            .mipsf64el,
+            .mipsf64n8,
+            .mipsf64n8el,
+            .mipsn8,
+            .mipsn8el,
+            .mipsr6,
+            .mipsr6el,
             .mips64,
             .mips64el,
+            .mips64n8,
+            .mips64n8el,
+            .mips64r6,
+            .mips64r6el,
             .or1k,
             .riscv32,
             .riscv64,
@@ -165,19 +175,22 @@ pub const can_unwind: bool = s: {
             .aarch64,
             .arm,
             .riscv64,
-            .x86,
             .x86_64,
         },
         // Not supported yet: hppa, mips64/mips64el, sh/sheb
         .netbsd => &.{
             .aarch64,
-            .aarch64_be,
+            .aarch64be,
             .alpha,
             .arm,
             .armeb,
             .m68k,
             .mips,
             .mipsel,
+            .mipsf32,
+            .mipsf32el,
+            .mips64,
+            .mips64el,
             .riscv32,
             .riscv64,
             .x86,
@@ -189,7 +202,6 @@ pub const can_unwind: bool = s: {
             .arm,
             .m88k,
             .mips64,
-            .mips64el,
             .riscv64,
             .x86,
             .x86_64,
@@ -202,11 +214,6 @@ pub const can_unwind: bool = s: {
     }
     break :s false;
 };
-comptime {
-    if (can_unwind) {
-        std.debug.assert(Dwarf.supportsUnwinding(&builtin.target));
-    }
-}
 pub const UnwindContext = Dwarf.SelfUnwinder;
 pub fn unwindFrame(si: *SelfInfo, io: Io, context: *UnwindContext) Error!usize {
     comptime assert(can_unwind);
@@ -301,14 +308,15 @@ const Module = struct {
             .len = 0,
         };
         if (mod.gnu_eh_frame) |section_bytes| {
-            const section_vaddr: u64 = @intFromPtr(section_bytes.ptr) - mod.load_offset;
+            const section_vaddr: u64 = @intFromPtr(section_bytes.ptr) -% mod.load_offset;
             const header = Dwarf.Unwind.EhFrameHeader.parse(section_vaddr, section_bytes, @sizeOf(usize), native_endian) catch |err| switch (err) {
                 error.ReadFailed => unreachable, // it's all fixed buffers
                 error.InvalidDebugInfo => |e| return e,
                 error.EndOfStream, error.Overflow => return error.InvalidDebugInfo,
                 error.UnsupportedAddrSize => return error.UnsupportedDebugInfo,
             };
-            us.buf[us.len] = .initEhFrameHdr(header, section_vaddr, @ptrFromInt(@as(usize, @intCast(mod.load_offset + header.eh_frame_vaddr))));
+            const eh_frame_vaddr = std.math.cast(usize, header.eh_frame_vaddr) orelse return error.InvalidDebugInfo;
+            us.buf[us.len] = .initEhFrameHdr(header, section_vaddr, @ptrFromInt(mod.load_offset +% eh_frame_vaddr));
             us.len += 1;
         } else {
             // There is no `.eh_frame_hdr` section. There may still be an `.eh_frame` or `.debug_frame`
@@ -332,6 +340,7 @@ const Module = struct {
             error.MissingDebugInfo,
             error.OutOfMemory,
             => |e| return e,
+
             error.EndOfStream,
             error.Overflow,
             error.StreamTooLong,
@@ -339,6 +348,7 @@ const Module = struct {
             error.InvalidOpcode,
             error.InvalidOperation,
             => return error.InvalidDebugInfo,
+
             error.UnsupportedAddrSize,
             error.UnimplementedUserOpcode,
             => return error.UnsupportedDebugInfo,
@@ -370,8 +380,9 @@ const Module = struct {
 
         var elf_file = load_result catch |err| switch (err) {
             error.OutOfMemory,
-            error.Unexpected,
             error.Canceled,
+            error.Unexpected,
+            error.ReadFailed,
             => |e| return e,
 
             error.Overflow,
@@ -382,17 +393,8 @@ const Module = struct {
             error.InvalidElfClass,
             error.InvalidElfEndian,
             => return error.InvalidDebugInfo,
-
-            error.SystemResources,
-            error.MemoryMappingNotSupported,
-            error.AccessDenied,
-            error.LockedMemoryLimitExceeded,
-            error.ProcessFdQuotaExceeded,
-            error.SystemFdQuotaExceeded,
-            error.Streaming,
-            => return error.ReadFailed,
         };
-        errdefer elf_file.deinit(gpa);
+        errdefer elf_file.deinit(gpa, io);
 
         if (elf_file.endian != native_endian) return error.InvalidDebugInfo;
         if (elf_file.is_64 != (@sizeOf(usize) == 8)) return error.InvalidDebugInfo;
@@ -432,12 +434,12 @@ fn findModule(si: *SelfInfo, gpa: Allocator, io: Io, address: usize, lock: enum 
         }
         for (si.modules.items) |*mod| {
             unwind: {
-                const u = &(mod.unwind orelse break :unwind catch break :unwind);
+                const u = &((mod.unwind orelse break :unwind) catch break :unwind);
                 for (u.buf[0..u.len]) |*unwind| unwind.deinit(gpa);
             }
             loaded: {
-                const l = &(mod.loaded_elf orelse break :loaded catch break :loaded);
-                l.file.deinit(gpa);
+                const l = &((mod.loaded_elf orelse break :loaded) catch break :loaded);
+                l.file.deinit(gpa, io);
             }
         }
         si.modules.clearRetainingCapacity();
@@ -481,7 +483,7 @@ const DlIterContext = struct {
             switch (phdr.type) {
                 .NOTE => {
                     // Look for .note.gnu.build-id
-                    const segment_ptr: [*]const u8 = @ptrFromInt(info.addr + phdr.vaddr);
+                    const segment_ptr: [*]const u8 = @ptrFromInt(info.addr +% phdr.vaddr);
                     var r: std.Io.Reader = .fixed(segment_ptr[0..phdr.memsz]);
                     const name_size = r.takeInt(u32, native_endian) catch continue;
                     const desc_size = r.takeInt(u32, native_endian) catch continue;
@@ -493,7 +495,7 @@ const DlIterContext = struct {
                     build_id = desc;
                 },
                 std.elf.PT.GNU_EH_FRAME => {
-                    const segment_ptr: [*]const u8 = @ptrFromInt(info.addr + phdr.vaddr);
+                    const segment_ptr: [*]const u8 = @ptrFromInt(info.addr +% phdr.vaddr);
                     gnu_eh_frame = segment_ptr[0..phdr.memsz];
                 },
                 else => {},
@@ -531,7 +533,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Dwarf = std.debug.Dwarf;
 const Error = std.debug.SelfInfoError;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 const builtin = @import("builtin");
 const native_endian = builtin.target.cpu.arch.endian();

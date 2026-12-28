@@ -1,11 +1,11 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const codegen = @import("../../codegen.zig");
 const link = @import("../../link.zig");
 const log = std.log.scoped(.codegen);
 const tracking_log = std.log.scoped(.tracking);
 const verbose_tracking_log = std.log.scoped(.verbose_tracking);
-const wip_mir_log = std.log.scoped(.wip_mir);
+const wip_mir_log = std.log.scoped(.@"wip-mir");
 const Writer = std.Io.Writer;
 
 const Air = @import("../../Air.zig");
@@ -170,14 +170,14 @@ loop_switches: std.AutoHashMapUnmanaged(Air.Inst.Index, struct {
 next_temp_index: Temp.Index = @fromBackingInt(@intCast(0)),
 temp_type: [Temp.Index.max]Type = undefined,
 
-const MaskInfo = packed struct {
+const MaskInfo = bitpack struct {
     kind: enum(u2) { lsb, msb, zero_extend, sign_extend },
     inverted: bool = false,
     scalar: Memory.Size,
 };
 
 const ArgsInfo = struct {
-    info: packed struct { reg_index: u3, frame_off: i29 },
+    info: bitpack struct { reg_index: u3, frame_off: i29 },
     frame_index: FrameIndex,
 };
 
@@ -210,6 +210,8 @@ pub const MCValue = union(enum) {
     register_offset: bits.RegisterOffset,
     /// The value is a tuple { wrapped, overflow } where wrapped value is stored in the GP register.
     register_overflow: struct { reg: Register, eflags: Condition },
+    /// The value is a tuple { wrapped, overflow } where wrapped value is stored across two registers.
+    register_pair_overflow: struct { pair: [2]Register, eflags: Condition },
     /// The value is a bool vector stored in a vector register with a different scalar type.
     register_mask: Mask,
     /// The value is in memory at a hard-coded address.
@@ -265,6 +267,7 @@ pub const MCValue = union(enum) {
             .register_mask,
             .eflags,
             .register_overflow,
+            .register_pair_overflow,
             .indirect_load_frame,
             .lea_frame,
             .lea_nav,
@@ -363,6 +366,7 @@ pub const MCValue = union(enum) {
             .indirect,
             .indirect_mask,
             => |*pl| (&pl.reg)[0..1],
+            .register_pair_overflow => |*rpo| &rpo.pair,
             else => &.{},
         };
     }
@@ -371,6 +375,7 @@ pub const MCValue = union(enum) {
         return switch (mcv) {
             .eflags => |cc| cc,
             .register_overflow => |reg_ov| reg_ov.eflags,
+            .register_pair_overflow => |rpo| rpo.eflags,
             else => null,
         };
     }
@@ -396,6 +401,7 @@ pub const MCValue = union(enum) {
             .register_quadruple,
             .register_offset,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .indirect_mask,
             .lea_frame,
@@ -437,6 +443,7 @@ pub const MCValue = union(enum) {
             .register_triple,
             .register_quadruple,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .memory,
             .indirect,
@@ -487,6 +494,7 @@ pub const MCValue = union(enum) {
             .register_triple,
             .register_quadruple,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .memory,
             .indirect,
@@ -530,6 +538,7 @@ pub const MCValue = union(enum) {
             .register_quadruple,
             .register_offset,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .indirect_load_frame,
             .lea_frame,
@@ -603,6 +612,11 @@ pub const MCValue = union(enum) {
             .register_overflow => |pl| try w.print("{s}:{s}", .{
                 @tagName(pl.eflags),
                 @tagName(pl.reg),
+            }),
+            .register_pair_overflow => |pl| try w.print("{t}:({t}:{t})", .{
+                pl.eflags,
+                pl.pair[0],
+                pl.pair[1],
             }),
             .register_mask => |pl| try w.print("mask({s},{f}):{s}{s}", .{
                 @tagName(pl.info.kind),
@@ -693,6 +707,7 @@ const InstTracking = struct {
             .register_quadruple,
             .register_offset,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .indirect,
             .indirect_mask,
@@ -750,6 +765,10 @@ const InstTracking = struct {
                 function.register_manager.freeReg(reg_ov.reg);
                 function.eflags_inst = null;
             },
+            .register_pair_overflow => |rpo| {
+                for (rpo.pair) |r| function.register_manager.freeReg(r);
+                function.eflags_inst = null;
+            },
             .register_mask => |reg_mask| function.register_manager.freeReg(reg_mask.reg),
             .eflags => function.eflags_inst = null,
             else => {}, // TODO process stack allocation death
@@ -793,6 +812,7 @@ const InstTracking = struct {
             .register_quadruple,
             .register_offset,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .indirect,
             .indirect_mask,
@@ -1062,7 +1082,10 @@ pub fn generate(
         .x86_64_sysv => .{ .sysv = .{
             .gp_count = call_info.gp_count,
             .fp_count = call_info.fp_count,
-            .overflow_arg_area = .{ .index = .args_frame, .off = call_info.stack_byte_count },
+            .overflow_arg_area = .{
+                .index = .args_frame,
+                .off = std.mem.alignForward(u31, call_info.stack_byte_count, 8),
+            },
             .reg_save_area = undefined,
         } },
         .x86_64_win => .{ .win64 = .{} },
@@ -1214,7 +1237,7 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
             return;
         },
     }).insts) |lowered_inst| {
-        if (!first) try w.writeAll("\ndebug(wip_mir): ");
+        if (!first) try w.writeAll("\ndebug(wip-mir): ");
         try w.print("  | {f}", .{lowered_inst});
         first = false;
     }
@@ -1471,7 +1494,8 @@ fn asmCmovccRegisterMemory(self: *CodeGen, cc: Condition, reg: Register, m: Memo
     }
 }
 
-fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register) !void {
+/// A `cc` of `.z_and_np` or `.nz_or_p` clobbers `tmp_reg` and leaves the result in eflags as `.nz`!
+fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register, tmp_reg: Register) !void {
     _ = try self.addInst(.{
         .tag = switch (cc) {
             else => .set,
@@ -1489,13 +1513,25 @@ fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register) !void {
             } },
             .z_and_np, .nz_or_p => .{ .rr = .{
                 .r1 = reg,
-                .r2 = (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
+                .r2 = tmp_reg,
             } },
         },
     });
+    switch (cc) {
+        else => {},
+        .z_and_np, .nz_or_p => {
+            assert(tmp_reg != .none);
+            if (self.eflags_inst) |inst| {
+                const tracking = self.inst_tracking.getPtr(inst).?;
+                assert(tracking.short.eflags == cc);
+                tracking.short = .{ .eflags = .nz };
+            }
+        },
+    }
 }
 
-fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory) !void {
+/// A `cc` of `.z_and_np` or `.nz_or_p` clobbers `tmp_reg` and leaves the result in eflags as `.nz`!
+fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory, tmp_reg: Register) !void {
     const payload = try self.addExtra(Mir.Memory.encode(m));
     _ = try self.addInst(.{
         .tag = switch (cc) {
@@ -1513,11 +1549,22 @@ fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory) !void {
                 .payload = payload,
             } },
             .z_and_np, .nz_or_p => .{ .rx = .{
-                .r1 = (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
+                .r1 = tmp_reg,
                 .payload = payload,
             } },
         },
     });
+    switch (cc) {
+        else => {},
+        .z_and_np, .nz_or_p => {
+            assert(tmp_reg != .none);
+            if (self.eflags_inst) |inst| {
+                const tracking = self.inst_tracking.getPtr(inst).?;
+                assert(tracking.short.eflags == cc);
+                tracking.short = .{ .eflags = .nz };
+            }
+        },
+    }
 }
 
 fn asmJmpReloc(self: *CodeGen, target: Mir.Inst.Index) !Mir.Inst.Index {
@@ -3862,7 +3909,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .add, .dst0x, .src1q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
@@ -4005,7 +4052,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -4039,7 +4086,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -4070,7 +4117,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -4107,7 +4154,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -4139,7 +4186,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -4177,7 +4224,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -4212,7 +4259,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -4287,7 +4334,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -4300,6 +4346,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
                         .unused,
                         .unused,
@@ -4308,14 +4355,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -4427,7 +4474,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -4441,8 +4487,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -4454,82 +4500,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -14553,7 +14527,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .sub, .dst0x, .src1q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
@@ -14693,7 +14667,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -14726,7 +14700,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14757,7 +14731,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14794,7 +14768,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14824,7 +14798,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14860,7 +14834,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14891,7 +14865,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14928,7 +14902,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -14963,7 +14937,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -15038,7 +15012,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -15051,6 +15024,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__subtf3" } },
                         .unused,
                         .unused,
@@ -15059,14 +15033,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -15178,7 +15152,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -15192,8 +15165,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__subtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -15205,82 +15178,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__subtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__subtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -24397,7 +24298,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .mul, .dst0x, .src1q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
@@ -24540,7 +24441,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -24574,7 +24475,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -24605,7 +24506,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -24642,7 +24543,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -24674,7 +24575,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -24712,7 +24613,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -24747,7 +24648,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -24822,7 +24723,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -24835,6 +24735,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
                         .unused,
                         .unused,
@@ -24843,14 +24744,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -24962,7 +24863,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -24976,8 +24876,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -24989,82 +24889,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -27770,10 +27598,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -27890,10 +27718,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28010,10 +27838,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28130,10 +27958,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28248,10 +28076,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28373,10 +28201,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28498,10 +28326,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28623,10 +28451,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28748,10 +28576,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -28878,10 +28706,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29008,10 +28836,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29138,10 +28966,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29268,10 +29096,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29399,10 +29227,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29530,10 +29358,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29661,10 +29489,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29794,10 +29622,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -29920,10 +29748,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -30046,10 +29874,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -30172,10 +30000,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -30298,10 +30126,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -30425,10 +30253,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -30552,10 +30380,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -30679,10 +30507,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -32594,7 +32422,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .div, .dst0x, .src1q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .scalar_float = .{ .of = .qword, .is = .qword } },
@@ -32734,7 +32562,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                         .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -32768,7 +32596,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -32799,7 +32627,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -32836,7 +32664,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -32866,7 +32694,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -32902,7 +32730,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -32933,7 +32761,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -32970,7 +32798,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -33005,7 +32833,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -33080,7 +32908,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -33093,6 +32920,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
                         .unused,
                         .unused,
@@ -33101,14 +32929,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -33220,7 +33048,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -33234,8 +33061,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -33247,82 +33074,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -34178,7 +33933,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -34213,7 +33968,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -34250,7 +34005,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .msvc,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -34293,7 +34048,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -34333,7 +34088,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -34373,7 +34128,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .msvc,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -34453,7 +34208,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -34464,97 +34218,28 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     },
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
+                        .{ .type = .f128, .kind = .mem },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
                         .{ .type = .usize, .kind = .{ .extern_func = "truncf128" } },
                         .unused,
                         .unused,
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, .v_dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .usize, .kind = .{ .extern_func = "truncf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .usize, .kind = .{ .extern_func = "truncf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._ps, .mova, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -34669,7 +34354,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -34681,11 +34365,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .f128, .kind = .mem },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "truncf128" } },
                         .unused,
                         .unused,
@@ -34696,91 +34380,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                        .{ ._, .v_dqa, .mov, .lea(.tmp1x), .tmp5x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp2p, .mem(.tmp1), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp4p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .mem(.tmp1), ._, ._ },
                         .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "truncf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                        .{ ._, ._dqa, .mov, .lea(.tmp1x), .tmp5x, ._, ._ },
-                        .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "truncf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                        .{ ._, ._ps, .mova, .lea(.tmp1x), .tmp5x, ._, ._ },
-                        .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -35676,7 +35282,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, .{
                         .required_abi = .gnu,
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .src_constraints = .{
                             .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                             .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -35715,7 +35321,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, .{
                         .required_abi = .gnu,
                         .required_cc_abi = .win64,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .src_constraints = .{
                             .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                             .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -35756,7 +35362,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, .{
                         .required_abi = .msvc,
                         .required_cc_abi = .win64,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .src_constraints = .{
                             .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                             .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -35803,7 +35409,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, .{
                         .required_abi = .gnu,
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .src_constraints = .{
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -35847,7 +35453,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, .{
                         .required_abi = .gnu,
                         .required_cc_abi = .win64,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .src_constraints = .{
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -35891,7 +35497,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, .{
                         .required_abi = .msvc,
                         .required_cc_abi = .win64,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .src_constraints = .{
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -35979,7 +35585,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .src_constraints = .{
                             .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                             .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -35990,10 +35595,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .call_frame = .{ .alignment = .@"16" },
                         .extra_temps = .{
+                            .{ .type = .f128, .kind = .mem },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                            .{ .type = .f128, .kind = .mem },
                             .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
                                 else => unreachable,
                                 .zero => "truncf128",
@@ -36004,95 +35610,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                             .unused,
-                            .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
-                            .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .mem(.src1), ._, ._ },
                             .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .src_constraints = .{
-                            .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                            .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                            .any,
-                        },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .to_mem, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
-                                else => unreachable,
-                                .zero => "truncf128",
-                                .down => "floorf128",
-                            } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
-                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .src_constraints = .{
-                            .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                            .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                            .any,
-                        },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .to_mem, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
-                                else => unreachable,
-                                .zero => "truncf128",
-                                .down => "floorf128",
-                            } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp0x), .dst0x, ._, ._ },
-                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
@@ -36219,7 +35747,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .src_constraints = .{
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                             .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -36231,11 +35758,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .call_frame = .{ .alignment = .@"16" },
                         .extra_temps = .{
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .f128, .kind = .mem },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
                                 else => unreachable,
                                 .zero => "truncf128",
@@ -36250,99 +35777,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                            .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .tmp5x, ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp2p, .mem(.tmp1), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp4p, .memi(.src1, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memi(.dst0, .tmp0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .mem(.tmp1), ._, ._ },
                             .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                            .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .src_constraints = .{
-                            .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                            .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                            .any,
-                        },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .to_mem, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
-                                else => unreachable,
-                                .zero => "truncf128",
-                                .down => "floorf128",
-                            } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .mem, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                            .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .tmp5x, ._, ._ },
-                            .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                            .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .src_constraints = .{
-                            .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                            .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                            .any,
-                        },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .to_mem, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
-                                else => unreachable,
-                                .zero => "truncf128",
-                                .down => "floorf128",
-                            } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .mem, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                            .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .tmp5x, ._, ._ },
-                            .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                            .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -37433,7 +36874,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -37468,7 +36909,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -37505,7 +36946,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .msvc,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -37548,7 +36989,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -37588,7 +37029,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -37628,7 +37069,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .msvc,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -37708,7 +37149,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -37719,97 +37159,28 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     },
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
+                        .{ .type = .f128, .kind = .mem },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
                         .{ .type = .usize, .kind = .{ .extern_func = "floorf128" } },
                         .unused,
                         .unused,
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, .v_dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .usize, .kind = .{ .extern_func = "floorf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .usize, .kind = .{ .extern_func = "floorf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._ps, .mova, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -37924,7 +37295,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -37936,11 +37306,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .f128, .kind = .mem },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "floorf128" } },
                         .unused,
                         .unused,
@@ -37951,91 +37321,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                        .{ ._, .v_dqa, .mov, .lea(.tmp1x), .tmp5x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp2p, .mem(.tmp1), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp4p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .mem(.tmp1), ._, ._ },
                         .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "floorf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                        .{ ._, ._dqa, .mov, .lea(.tmp1x), .tmp5x, ._, ._ },
-                        .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__divtf3" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "floorf128" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0x, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1x, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                        .{ ._, ._ps, .mova, .lea(.tmp1x), .tmp5x, ._, ._ },
-                        .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -39255,7 +38547,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .avx, .x87, null, null },
+                    .required_features = .{ .avx, .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -39289,7 +38581,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse2, .x87, null, null },
+                    .required_features = .{ .sse2, .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -39323,7 +38615,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse, .x87, null, null },
+                    .required_features = .{ .sse, .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -39389,7 +38681,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .avx, .x87, null, null },
+                    .required_features = .{ .avx, .@"387", null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -39428,7 +38720,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse2, .x87, null, null },
+                    .required_features = .{ .sse2, .@"387", null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -39467,7 +38759,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse, .x87, null, null },
+                    .required_features = .{ .sse, .@"387", null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -39575,7 +38867,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -39588,6 +38879,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
                         .unused,
                         .unused,
@@ -39596,14 +38888,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -39715,7 +39007,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -39729,8 +39020,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -39742,82 +39033,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -40229,8 +39448,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, .v_q, .mov, .dst0q0, .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .memd(.src1q, 8), ._, ._ },
@@ -40271,8 +39490,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, ._q, .mov, .dst0q0, .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .memd(.src1q, 8), ._, ._ },
@@ -40313,8 +39532,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, ._q, .mov, .dst0q0, .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .memd(.src1q, 8), ._, ._ },
@@ -40356,8 +39575,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, ._ps, .mova, .mem(.tmp2x), .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .memd(.src1q, 8), ._, ._ },
@@ -40399,8 +39618,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, .v_q, .mov, .dst0q0, .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .memd(.src1q, 8), ._, ._ },
@@ -40439,8 +39658,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, ._q, .mov, .dst0q0, .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .memd(.src1q, 8), ._, ._ },
@@ -40479,8 +39698,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, ._q, .mov, .dst0q0, .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .memd(.src1q, 8), ._, ._ },
@@ -40520,8 +39739,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .{ .param_gpr_pair = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .dst0q0, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .dst0q1, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p0, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p1, .mem(.src1), ._, ._ },
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                         .{ ._, ._ps, .mova, .mem(.tmp2x), .tmp1x, ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .memd(.src1q, 8), ._, ._ },
@@ -42022,7 +41241,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .avx, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .avx, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42069,7 +41288,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .avx, .x87, null },
+                    .required_features = .{ .@"64bit", .avx, .@"387", null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42116,7 +41335,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse2, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .sse2, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42163,7 +41382,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse2, .x87, null },
+                    .required_features = .{ .@"64bit", .sse2, .@"387", null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42210,7 +41429,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .sse, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42257,7 +41476,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse, .x87, null },
+                    .required_features = .{ .@"64bit", .sse, .@"387", null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42304,7 +41523,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .x87, .fast_imm16, null },
+                    .required_features = .{ .@"64bit", .@"387", .fast_imm16, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42348,7 +41567,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42392,7 +41611,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .avx, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .avx, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42442,7 +41661,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .avx, .x87, null },
+                    .required_features = .{ .@"64bit", .avx, .@"387", null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42492,7 +41711,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse2, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .sse2, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42542,7 +41761,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse2, .x87, null },
+                    .required_features = .{ .@"64bit", .sse2, .@"387", null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42592,7 +41811,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .sse, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42642,7 +41861,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .@"64bit", .sse, .x87, null },
+                    .required_features = .{ .@"64bit", .sse, .@"387", null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42692,7 +41911,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .sse, .x87, .fast_imm16 },
+                    .required_features = .{ .@"64bit", .sse, .@"387", .fast_imm16 },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42739,7 +41958,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .required_abi = .gnu,
                     .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .sse, .x87, null },
+                    .required_features = .{ .@"64bit", .sse, .@"387", null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -42969,7 +42188,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .avx, null, null },
+                    .required_features = .{ .@"64bit", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -42982,169 +42201,37 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .reg = .xmm1 } },
                         .{ .type = .u64, .kind = .{ .reg = .rax } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .mov, .tmp0q, .ua(.src0, .add_smin), ._, ._ },
-                        .{ ._, .vp_q, .extr, .tmp1q, .dst0x, .ui(1), ._ },
-                        .{ ._, ._, .mov, .tmp5q, .tmp0q, ._, ._ },
-                        .{ ._, ._, .@"and", .tmp5q, .memd(.src1q, 8), ._, ._ },
-                        .{ ._, ._, .xor, .tmp5q, .tmp1q, ._, ._ },
-                        .{ ._, .v_q, .mov, .tmp1q, .dst0x, ._, ._ },
-                        .{ ._, ._, .cmp, .tmp1q, .si(1), ._, ._ },
-                        .{ ._, ._, .sbb, .tmp5q, .tmp0q, ._, ._ },
-                        .{ ._, ._nae, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, .v_dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .sse4_1, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
                         .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .reg = .xmm1 } },
-                        .{ .type = .u64, .kind = .{ .reg = .rax } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
                         .unused,
                         .unused,
                         .unused,
                         .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3p, ._, ._, ._ },
                         .{ ._, ._, .mov, .tmp0q, .ua(.src0, .add_smin), ._, ._ },
-                        .{ ._, .p_q, .extr, .tmp1q, .dst0x, .ui(1), ._ },
-                        .{ ._, ._, .mov, .tmp5q, .tmp0q, ._, ._ },
-                        .{ ._, ._, .@"and", .tmp5q, .memd(.src1q, 8), ._, ._ },
-                        .{ ._, ._, .xor, .tmp5q, .tmp1q, ._, ._ },
-                        .{ ._, ._q, .mov, .tmp1q, .dst0x, ._, ._ },
-                        .{ ._, ._, .cmp, .tmp1q, .si(1), ._, ._ },
-                        .{ ._, ._, .sbb, .tmp5q, .tmp0q, ._, ._ },
+                        .{ ._, ._, .mov, .tmp1q, .tmp0q, ._, ._ },
+                        .{ ._, ._, .@"and", .tmp1q, .memd(.src1q, 8), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2q, .memd(.dst0q, 8), ._, ._ },
+                        .{ ._, ._, .xor, .tmp1q, .tmp2q, ._, ._ },
+                        .{ ._, ._, .mov, .tmp4q, .mem(.dst0q), ._, ._ },
+                        .{ ._, ._, .cmp, .tmp4q, .si(1), ._, ._ },
+                        .{ ._, ._, .sbb, .tmp1q, .tmp0q, ._, ._ },
                         .{ ._, ._nae, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .mov, .mem(.tmp5q), .tmp4q, ._, ._ },
+                        .{ ._, ._, .mov, .memd(.tmp5q, 8), .tmp2q, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.tmp5), ._, ._ },
                         .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .sse2, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .f128, .kind = .{ .reg = .xmm1 } },
-                        .{ .type = .u64, .kind = .{ .reg = .rax } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, .p_d, .shuf, .tmp4x, .dst0x, .ui(0b11_10_11_10), ._ },
-                        .{ ._, ._, .mov, .tmp0q, .ua(.src0, .add_smin), ._, ._ },
-                        .{ ._, ._q, .mov, .tmp1q, .tmp4x, ._, ._ },
-                        .{ ._, ._, .mov, .tmp5q, .tmp0q, ._, ._ },
-                        .{ ._, ._, .@"and", .tmp5q, .memd(.src1q, 8), ._, ._ },
-                        .{ ._, ._, .xor, .tmp5q, .tmp1q, ._, ._ },
-                        .{ ._, ._q, .mov, .tmp1q, .dst0x, ._, ._ },
-                        .{ ._, ._, .cmp, .tmp1q, .si(1), ._, ._ },
-                        .{ ._, ._, .sbb, .tmp5q, .tmp0q, ._, ._ },
-                        .{ ._, ._nae, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._dqa, .mov, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .@"64bit", .sse, null, null },
-                    .src_constraints = .{
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmodf128" } },
-                        .{ .type = .f128, .kind = .mem },
-                        .{ .type = .usize, .kind = .{ .reg = .rax } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0p, .mem(.tmp3), ._, ._ },
-                        .{ ._, ._, .mov, .tmp1q, .ua(.src0, .add_smin), ._, ._ },
-                        .{ ._, ._ps, .mova, .lea(.tmp0x), .dst0x, ._, ._ },
-                        .{ ._, ._, .mov, .tmp4q, .tmp1q, ._, ._ },
-                        .{ ._, ._, .@"and", .tmp4q, .memd(.src1q, 8), ._, ._ },
-                        .{ ._, ._, .xor, .tmp4q, .lead(.tmp0q, 8), ._, ._ },
-                        .{ ._, ._, .cmp, .lea(.tmp0q), .si(1), ._, ._ },
-                        .{ ._, ._, .sbb, .tmp4q, .tmp1q, ._, ._ },
-                        .{ ._, ._nae, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -47350,7 +46437,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .cmov, null, null },
+                    .required_features = .{ .@"387", .cmov, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -47387,7 +46474,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sahf, .x87, null, null },
+                    .required_features = .{ .sahf, .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -47430,7 +46517,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -47473,7 +46560,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .cmov, null, null },
+                    .required_features = .{ .@"387", .cmov, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -47513,7 +46600,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sahf, .x87, null, null },
+                    .required_features = .{ .sahf, .@"387", null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -47559,7 +46646,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -47640,7 +46727,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -47653,6 +46739,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
                         .unused,
                         .unused,
@@ -47661,14 +46748,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -47780,7 +46867,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -47794,8 +46880,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -47807,82 +46893,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -51665,7 +50679,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .cmov, null, null },
+                    .required_features = .{ .@"387", .cmov, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -51700,7 +50714,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sahf, .x87, null, null },
+                    .required_features = .{ .sahf, .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -51741,7 +50755,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -51782,7 +50796,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .cmov, null, null },
+                    .required_features = .{ .@"387", .cmov, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -51820,7 +50834,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sahf, .x87, null, null },
+                    .required_features = .{ .sahf, .@"387", null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -51864,7 +50878,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -51943,7 +50957,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -51956,6 +50969,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
                         .unused,
                         .unused,
@@ -51964,14 +50978,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -52083,7 +51097,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -52097,8 +51110,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -52110,82 +51123,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .any,
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp4x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -53047,7 +51988,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], cg);
+                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
             .sub_with_overflow => |air_tag| {
@@ -53952,7 +52893,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], cg);
+                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
             .mul_with_overflow => |air_tag| {
@@ -54509,10 +53450,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -54620,10 +53561,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -54731,10 +53672,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -54842,10 +53783,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -54951,10 +53892,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55066,10 +54007,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55181,10 +54122,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55296,10 +54237,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55411,10 +54352,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55532,10 +54473,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55653,10 +54594,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55774,10 +54715,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -55897,10 +54838,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -56015,10 +54956,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
-                        .{ ._, ._, .lea, .tmp8q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp8p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._nz, .cmov, .tmp2q, .tmp8q, ._, ._ },
+                        .{ ._, ._nz, .cmov, .tmp2p, .tmp8p, ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -56133,10 +55074,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -56251,10 +55192,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .xor, .tmp7d, .tmp7d, ._, ._ },
                         .{ ._, ._, .cmp, .tmp1b, .tmp3b, ._, ._ },
                         .{ ._, ._e, .j, .@"1f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src0, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_size, -8), ._, ._ },
                         .{ ._, ._, .@"test", .tmp1b, .tmp1b, ._, ._ },
                         .{ ._, ._z, .j, .@"0f", ._, ._, ._ },
-                        .{ ._, ._, .lea, .tmp2q, .memad(.src1, .add_size, -8), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memad(.src1, .add_size, -8), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp8d, .tmp7d, ._, ._ },
                         .{ ._, ._, .sbb, .tmp8q, .leasi(.tmp2q, .@"8", .tmp0), ._, ._ },
                         .{ ._, ._, .adc, .tmp6b, .tmp6b, ._, ._ },
@@ -57549,7 +56490,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], cg);
+                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
             .shl_with_overflow => |air_tag| {
@@ -60894,7 +59835,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], cg);
+                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
             .alloc => {
@@ -67560,7 +66501,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .sia(32, .src0, .sub_bit_size), ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .false_deps_lzcnt_tzcnt, .lzcnt, null, null },
+                    .required_features = .{ .false_deps_lzcnt, .lzcnt, null, null },
                     .src_constraints = .{ .{ .exact_int = 16 }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .none, .none } },
@@ -67596,7 +66537,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .sia(16, .src0, .sub_bit_size), ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .false_deps_lzcnt_tzcnt, .lzcnt, null, null },
+                    .required_features = .{ .false_deps_lzcnt, .lzcnt, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .word }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .none, .none } },
@@ -67621,7 +66562,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .sia(16, .src0, .sub_bit_size), ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .false_deps_lzcnt_tzcnt, .lzcnt, null, null },
+                    .required_features = .{ .false_deps_lzcnt, .lzcnt, null, null },
                     .src_constraints = .{ .{ .exact_int = 32 }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .none, .none } },
@@ -67657,7 +66598,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .sia(32, .src0, .sub_bit_size), ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .false_deps_lzcnt_tzcnt, .lzcnt, null, null },
+                    .required_features = .{ .false_deps_lzcnt, .lzcnt, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .dword }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .none, .none } },
@@ -67682,7 +66623,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .sia(32, .src0, .sub_bit_size), ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .exact_int = 64 }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .none, .none } },
@@ -67720,7 +66661,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .sia(64, .src0, .sub_bit_size), ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .unsigned_int = .qword }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .none, .none } },
@@ -68577,7 +67518,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .sub, .dst0b, .tmp0b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .unsigned_or_exact_remainder_int = .{ .of = .xword, .is = .qword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -68705,7 +67646,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .neg, .dst0d, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .unsigned_or_exact_remainder_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -68833,7 +67774,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .neg, .dst0d, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .remainder_int = .{ .of = .xword, .is = .qword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -68936,7 +67877,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .neg, .dst0d, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .remainder_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -70092,7 +69033,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .scalar_remainder_int = .{ .of = .xword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_int_is = .byte }, .any },
                     .patterns = &.{
@@ -70115,7 +69056,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-16, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70129,7 +69070,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memia(.dst0b, .tmp0, .add_len), .tmp3b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70157,7 +69098,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-16, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70170,7 +69111,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memia(.dst0b, .tmp0, .add_len), .tmp3b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70198,7 +69139,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-16, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70211,12 +69152,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .lea, .tmp3d, .leasiad(.tmp3, .@"8", .tmp2, .sub_src0_bit_size, 1), ._, ._ },
                         .{ ._, ._, .neg, .tmp3b, ._, ._, ._ },
                         .{ ._, ._, .mov, .memia(.dst0b, .tmp0, .add_len), .tmp3b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .scalar_remainder_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_int_is = .byte }, .any },
                     .patterns = &.{
@@ -70239,7 +69180,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-8, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70253,7 +69194,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memia(.dst0b, .tmp0, .add_len), .tmp3b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70281,7 +69222,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-8, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70294,7 +69235,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memia(.dst0b, .tmp0, .add_len), .tmp3b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70322,7 +69263,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-8, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70335,12 +69276,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .lea, .tmp3d, .leasiad(.tmp3, .@"8", .tmp2, .sub_src0_bit_size, 1), ._, ._ },
                         .{ ._, ._, .neg, .tmp3b, ._, ._, ._ },
                         .{ ._, ._, .mov, .memia(.dst0b, .tmp0, .add_len), .tmp3b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .scalar_remainder_int = .{ .of = .xword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_int_is = .word }, .any },
                     .patterns = &.{
@@ -70363,7 +69304,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-16, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70377,7 +69318,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memsia(.dst0w, .@"2", .tmp0, .add_2_len), .tmp3w, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70405,7 +69346,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-16, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70418,7 +69359,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memsia(.dst0w, .@"2", .tmp0, .add_2_len), .tmp3w, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70446,7 +69387,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-16, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70459,12 +69400,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .lea, .tmp3d, .leasiad(.tmp3, .@"8", .tmp2, .sub_src0_bit_size, 1), ._, ._ },
                         .{ ._, ._, .neg, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .mov, .memsia(.dst0w, .@"2", .tmp0, .add_2_len), .tmp3w, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .false_deps_lzcnt_tzcnt, .lzcnt, null },
+                    .required_features = .{ .@"64bit", .false_deps_lzcnt, .lzcnt, null },
                     .src_constraints = .{ .{ .scalar_remainder_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_int_is = .word }, .any },
                     .patterns = &.{
@@ -70487,7 +69428,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-8, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70501,7 +69442,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memsia(.dst0w, .@"2", .tmp0, .add_2_len), .tmp3w, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70529,7 +69470,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-8, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70542,7 +69483,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .neg, .tmp2d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp3d, .leasiad(.tmp4, .@"8", .tmp2, .add_src0_bit_size, -64), ._, ._ },
                         .{ ._, ._, .mov, .memsia(.dst0w, .@"2", .tmp0, .add_2_len), .tmp3w, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70570,7 +69511,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .sia(-8, .none, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .ua(.src0, .add_umax), ._, ._ },
                         .{ .@"1:", ._, .@"and", .tmp3q, .leai(.tmp1q, .tmp2), ._, ._ },
@@ -70583,7 +69524,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"1:", ._, .lea, .tmp3d, .leasiad(.tmp3, .@"8", .tmp2, .sub_src0_bit_size, 1), ._, ._ },
                         .{ ._, ._, .neg, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .mov, .memsia(.dst0w, .@"2", .tmp0, .add_2_len), .tmp3w, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leaa(.tmp1, .add_src0_elem_size), ._, ._ },
                         .{ ._, ._, .add, .tmp0p, .si(1), ._, ._ },
                         .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -70649,7 +69590,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .tzcnt, .dst0w, .src0w, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .bmi, .false_deps_lzcnt_tzcnt, null, null },
+                    .required_features = .{ .bmi, .false_deps_tzcnt, null, null },
                     .src_constraints = .{ .{ .exact_int = 32 }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mem, .none, .none } },
@@ -70686,7 +69627,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .tzcnt, .dst0d, .src0d, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .bmi, .false_deps_lzcnt_tzcnt, null },
+                    .required_features = .{ .@"64bit", .bmi, .false_deps_tzcnt, null },
                     .src_constraints = .{ .{ .exact_int = 64 }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mem, .none, .none } },
@@ -70863,7 +69804,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._f, .bs, .dst0q, .src0q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .bmi, .false_deps_lzcnt_tzcnt, null },
+                    .required_features = .{ .@"64bit", .bmi, .false_deps_tzcnt, null },
                     .src_constraints = .{ .{ .remainder_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -71479,13 +70420,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .tmp1q, .uia(0x33333333, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .dst0q, .tmp1q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp0q, .tmp1q, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .leai(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .leai(.dst0, .tmp0), ._, ._ },
                         .{ ._, ._, .mov, .tmp0q, .dst0q, ._, ._ },
                         .{ ._, ._r, .sh, .dst0q, .ui(4), ._, ._ },
                         .{ ._, ._, .mov, .tmp1q, .uia(0x0f0f0f0f, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp0q, .tmp1q, ._, ._ },
                         .{ ._, ._, .@"and", .dst0q, .tmp1q, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .leai(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .leai(.dst0, .tmp0), ._, ._ },
                         .{ ._, ._, .mov, .tmp1q, .uia(0x01010101, .none, .repeat), ._, ._ },
                         .{ ._, .i_, .mul, .dst0q, .tmp1q, ._, ._ },
                         .{ ._, ._r, .sh, .dst0q, .ui(64 - 8), ._, ._ },
@@ -71523,13 +70464,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .tmp1q, .uia(0x33333333, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .dst0q, .tmp1q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp0q, .tmp1q, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .leai(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .leai(.dst0, .tmp0), ._, ._ },
                         .{ ._, ._, .mov, .tmp0q, .dst0q, ._, ._ },
                         .{ ._, ._r, .sh, .dst0q, .ui(4), ._, ._ },
                         .{ ._, ._, .mov, .tmp1q, .uia(0x0f0f0f0f, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp0q, .tmp1q, ._, ._ },
                         .{ ._, ._, .@"and", .dst0q, .tmp1q, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .leai(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .leai(.dst0, .tmp0), ._, ._ },
                         .{ ._, ._, .mov, .tmp1q, .uia(0x01010101, .none, .repeat), ._, ._ },
                         .{ ._, .i_, .mul, .dst0q, .tmp1q, ._, ._ },
                         .{ ._, ._r, .sh, .dst0q, .ui(64 - 8), ._, ._ },
@@ -71754,13 +70695,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .tmp3q, .uia(0x33333333, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp1q, .tmp3q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp2q, .tmp3q, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leai(.tmp1, .tmp2), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leai(.tmp1, .tmp2), ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .tmp1q, ._, ._ },
                         .{ ._, ._r, .sh, .tmp1q, .ui(4), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .uia(0x0f0f0f0f, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp2q, .tmp3q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp1q, .tmp3q, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leai(.tmp1, .tmp2), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leai(.tmp1, .tmp2), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .uia(0x01010101, .none, .repeat), ._, ._ },
                         .{ ._, .i_, .mul, .tmp1q, .tmp3q, ._, ._ },
                         .{ ._, ._r, .sh, .tmp1q, .ui(64 - 8), ._, ._ },
@@ -71806,13 +70747,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .tmp3q, .uia(0x33333333, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp1q, .tmp3q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp2q, .tmp3q, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leai(.tmp1, .tmp2), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leai(.tmp1, .tmp2), ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .tmp1q, ._, ._ },
                         .{ ._, ._r, .sh, .tmp1q, .ui(4), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .uia(0x0f0f0f0f, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp2q, .tmp3q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp1q, .tmp3q, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leai(.tmp1, .tmp2), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leai(.tmp1, .tmp2), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .uia(0x01010101, .none, .repeat), ._, ._ },
                         .{ ._, .i_, .mul, .tmp1q, .tmp3q, ._, ._ },
                         .{ ._, ._r, .sh, .tmp1q, .ui(64 - 8), ._, ._ },
@@ -71858,13 +70799,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .tmp3q, .uia(0x33333333, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp1q, .tmp3q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp2q, .tmp3q, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leai(.tmp1, .tmp2), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leai(.tmp1, .tmp2), ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .tmp1q, ._, ._ },
                         .{ ._, ._r, .sh, .tmp1q, .ui(4), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .uia(0x0f0f0f0f, .none, .repeat), ._, ._ },
                         .{ ._, ._, .@"and", .tmp2q, .tmp3q, ._, ._ },
                         .{ ._, ._, .@"and", .tmp1q, .tmp3q, ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leai(.tmp1, .tmp2), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .leai(.tmp1, .tmp2), ._, ._ },
                         .{ ._, ._, .mov, .tmp3q, .uia(0x01010101, .none, .repeat), ._, ._ },
                         .{ ._, .i_, .mul, .tmp1q, .tmp3q, ._, ._ },
                         .{ ._, ._r, .sh, .tmp1q, .ui(64 - 8), ._, ._ },
@@ -76322,7 +75263,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mem, .none, .none } },
@@ -76349,7 +75290,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mem, .none, .none } },
@@ -76382,7 +75323,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -76412,7 +75353,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -76474,7 +75415,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -76482,6 +75422,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "sqrtf128" } },
                         .unused,
                         .unused,
@@ -76491,13 +75432,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -76594,7 +75535,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mem, .none, .none } },
@@ -76603,8 +75543,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "sqrtf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -76617,71 +75557,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .none, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "sqrtf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .none, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "sqrtf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -77057,7 +75935,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .avx, .x87, null, null },
+                        .required_features = .{ .avx, .@"387", null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77085,7 +75963,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse2, .x87, null, null },
+                        .required_features = .{ .sse2, .@"387", null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77113,7 +75991,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse, .x87, null, null },
+                        .required_features = .{ .sse, .@"387", null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77168,7 +76046,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .avx, .x87, null, null },
+                        .required_features = .{ .avx, .@"387", null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77201,7 +76079,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse2, .x87, null, null },
+                        .required_features = .{ .sse2, .@"387", null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77234,7 +76112,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse, .x87, null, null },
+                        .required_features = .{ .sse, .@"387", null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77323,7 +76201,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77331,6 +76208,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .call_frame = .{ .alignment = .@"16" },
                         .extra_temps = .{
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = @tagName(name) ++ "f128" } },
                             .unused,
                             .unused,
@@ -77340,13 +76218,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                             .unused,
-                            .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
-                            .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                            .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
@@ -77443,7 +76321,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -77452,8 +76329,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .extra_temps = .{
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = @tagName(name) ++ "f128" } },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .unused,
                             .unused,
                             .unused,
@@ -77466,71 +76343,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = @tagName(name) ++ "f128" } },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .mem, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = @tagName(name) ++ "f128" } },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .mem, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -78705,7 +77520,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .v_pd, .@"and", .dst0y, .src0y, .lea(.tmp0y), ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mem, .none, .none } },
@@ -79864,7 +78679,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .avx, .x87, null, null },
+                        .required_features = .{ .avx, .@"387", null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -79897,7 +78712,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse2, .x87, null, null },
+                        .required_features = .{ .sse2, .@"387", null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -79930,7 +78745,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse, .x87, null, null },
+                        .required_features = .{ .sse, .@"387", null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -79995,7 +78810,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .avx, .x87, null, null },
+                        .required_features = .{ .avx, .@"387", null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -80033,7 +78848,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse2, .x87, null, null },
+                        .required_features = .{ .sse2, .@"387", null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -80071,7 +78886,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
-                        .required_features = .{ .sse, .x87, null, null },
+                        .required_features = .{ .sse, .@"387", null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -80175,7 +78990,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
                         .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -80183,6 +78997,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .call_frame = .{ .alignment = .@"16" },
                         .extra_temps = .{
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
                                 else => unreachable,
                                 .down => "floorf128",
@@ -80197,13 +79012,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                             .unused,
-                            .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
-                            .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                            .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                         } },
                     }, .{
                         .required_cc_abi = .sysv64,
@@ -80315,7 +79130,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
                             .{ .src = .{ .to_mem, .none, .none } },
@@ -80324,13 +79138,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .extra_temps = .{
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
                                 else => unreachable,
                                 .down => "floorf128",
                                 .up => "ceilf128",
                                 .zero => "truncf128",
                             } } },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .unused,
                             .unused,
                             .unused,
@@ -80343,81 +79157,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
-                                else => unreachable,
-                                .down => "floorf128",
-                                .up => "ceilf128",
-                                .zero => "truncf128",
-                            } } },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .mem, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = switch (direction) {
-                                else => unreachable,
-                                .down => "floorf128",
-                                .up => "ceilf128",
-                                .zero => "truncf128",
-                            } } },
-                            .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .mem, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                            .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -80581,7 +79323,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .v_pd, .xor, .dst0y, .src0y, .lea(.tmp0y), ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mem, .none, .none } },
@@ -80972,6 +79714,18 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{un_op}, &ops, cg);
             },
+            .freeze => {
+                const operand = air_datas[@backingInt(inst)].un_op;
+                var ops = try cg.tempsFromOperands(inst, .{operand});
+                ops[0].wrapInt(cg) catch |err| switch (err) {
+                    error.SelectFailed => return cg.fail("failed to select freeze {f} {f}", .{
+                        cg.typeOf(operand).fmt(zcu),
+                        ops[0].tracking(cg),
+                    }),
+                    else => |e| return e,
+                };
+                try ops[0].finish(inst, &.{operand}, &ops, cg);
+            },
             .cmp_lt,
             .cmp_lt_optimized,
             .cmp_lte,
@@ -81119,7 +79873,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._sd, .ucomi, .src0x, .src1q, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, .cmov, null, null },
+                            .required_features = .{ .@"387", .cmov, null, null },
                             .src_constraints = .{ .{ .float = .qword }, .{ .float = .qword }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .to_mem, .to_mem, .none }, .commute = .{ 0, 1 } },
@@ -81149,7 +79903,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, .f_p, .st, .tmp1t, ._, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .sahf, .x87, null, null },
+                            .required_features = .{ .sahf, .@"387", null, null },
                             .src_constraints = .{ .{ .float = .qword }, .{ .float = .qword }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .to_mem, .to_mem, .none }, .commute = .{ 0, 1 } },
@@ -81180,7 +79934,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .sahf, ._, ._, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, null, null, null },
+                            .required_features = .{ .@"387", null, null, null },
                             .src_constraints = .{ .{ .float = .qword }, .{ .float = .qword }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .to_mem, .to_mem, .none }, .commute = .{ 0, 1 } },
@@ -81214,7 +79968,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 },
                             } },
                         }, .{
-                            .required_features = .{ .x87, .cmov, null, null },
+                            .required_features = .{ .@"387", .cmov, null, null },
                             .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .to_x87, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81243,7 +79997,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, .f_p, .ucomi, .tmp0t, .src1t, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .sahf, .x87, null, null },
+                            .required_features = .{ .sahf, .@"387", null, null },
                             .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .mem, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81274,7 +80028,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .sahf, ._, ._, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .sahf, .x87, null, null },
+                            .required_features = .{ .sahf, .@"387", null, null },
                             .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .to_x87, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81305,7 +80059,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .sahf, ._, ._, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, null, null, null },
+                            .required_features = .{ .@"387", null, null, null },
                             .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .mem, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81339,7 +80093,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 },
                             } },
                         }, .{
-                            .required_features = .{ .x87, null, null, null },
+                            .required_features = .{ .@"387", null, null, null },
                             .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                             .patterns = &.{
                                 .{ .src = .{ .to_x87, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81665,7 +80419,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._sd, .ucomi, .src0x, .src1q, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, .cmov, null, null },
+                                .required_features = .{ .@"387", .cmov, null, null },
                                 .src_constraints = .{ .{ .float = .qword }, .{ .float = .qword }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .to_mem, .to_mem, .none }, .commute = .{ 0, 1 } },
@@ -81695,7 +80449,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, .f_p, .st, .tmp1t, ._, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .sahf, .x87, null, null },
+                                .required_features = .{ .sahf, .@"387", null, null },
                                 .src_constraints = .{ .{ .float = .qword }, .{ .float = .qword }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .to_mem, .to_mem, .none }, .commute = .{ 0, 1 } },
@@ -81726,7 +80480,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .sahf, ._, ._, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, null, null, null },
+                                .required_features = .{ .@"387", null, null, null },
                                 .src_constraints = .{ .{ .float = .qword }, .{ .float = .qword }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .to_mem, .to_mem, .none } },
@@ -81767,7 +80521,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, .cmov, null, null },
+                                .required_features = .{ .@"387", .cmov, null, null },
                                 .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .to_x87, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81797,7 +80551,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, .f_p, .ucomi, .tmp0t, .src1t, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .sahf, .x87, null, null },
+                                .required_features = .{ .sahf, .@"387", null, null },
                                 .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .mem, .mem, .none } },
@@ -81828,7 +80582,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .sahf, ._, ._, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .sahf, .x87, null, null },
+                                .required_features = .{ .sahf, .@"387", null, null },
                                 .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .to_x87, .mem, .none }, .commute = .{ 0, 1 } },
@@ -81860,7 +80614,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .sahf, ._, ._, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, null, null, null },
+                                .required_features = .{ .@"387", null, null, null },
                                 .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .mem, .mem, .none } },
@@ -81901,7 +80655,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, null, null, null },
+                                .required_features = .{ .@"387", null, null, null },
                                 .src_constraints = .{ .{ .float = .tbyte }, .{ .float = .tbyte }, .any },
                                 .patterns = &.{
                                     .{ .src = .{ .to_x87, .mem, .none }, .commute = .{ 0, 1 } },
@@ -82016,7 +80770,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         switch (ty.zigTypeTag(zcu)) {
                             else => {},
                             .@"struct", .@"union" => {
-                                assert(ty.containerLayout(zcu) == .@"packed");
+                                assert(ty.containerLayout(zcu) == .@"bitpack");
                                 for (&ops) |*op| op.wrapInt(cg) catch |err| switch (err) {
                                     error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                                         @tagName(air_tag),
@@ -83660,7 +82414,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, .cmov, .slow_incdec, null },
+                                .required_features = .{ .@"387", .cmov, .slow_incdec, null },
                                 .src_constraints = .{
                                     .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                                     .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -83715,7 +82469,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, .cmov, null, null },
+                                .required_features = .{ .@"387", .cmov, null, null },
                                 .src_constraints = .{
                                     .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                                     .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -83770,7 +82524,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, null, null, null },
+                                .required_features = .{ .@"387", null, null, null },
                                 .src_constraints = .{
                                     .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                                     .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -83830,7 +82584,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, .cmov, .slow_incdec, null },
+                                .required_features = .{ .@"387", .cmov, .slow_incdec, null },
                                 .src_constraints = .{
                                     .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                                     .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -83885,7 +82639,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, .cmov, null, null },
+                                .required_features = .{ .@"387", .cmov, null, null },
                                 .src_constraints = .{
                                     .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                                     .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -83940,7 +82694,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                                 } },
                             }, .{
-                                .required_features = .{ .x87, null, null, null },
+                                .required_features = .{ .@"387", null, null, null },
                                 .src_constraints = .{
                                     .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                                     .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -88170,7 +86924,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, .cmov, .slow_incdec, null },
+                            .required_features = .{ .@"387", .cmov, .slow_incdec, null },
                             .src_constraints = .{
                                 .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                                 .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -88232,7 +86986,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, .cmov, null, null },
+                            .required_features = .{ .@"387", .cmov, null, null },
                             .src_constraints = .{
                                 .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                                 .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -88294,7 +87048,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, null, null, null },
+                            .required_features = .{ .@"387", null, null, null },
                             .src_constraints = .{
                                 .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
                                 .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } },
@@ -88347,7 +87101,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, .cmov, .slow_incdec, null },
+                            .required_features = .{ .@"387", .cmov, .slow_incdec, null },
                             .src_constraints = .{
                                 .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                                 .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -88409,7 +87163,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, .cmov, null, null },
+                            .required_features = .{ .@"387", .cmov, null, null },
                             .src_constraints = .{
                                 .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                                 .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -88471,7 +87225,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .memi(.dst0b, .tmp1), .tmp2b, ._, ._ },
                             } },
                         }, .{
-                            .required_features = .{ .x87, null, null, null },
+                            .required_features = .{ .@"387", null, null, null },
                             .src_constraints = .{
                                 .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                                 .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -89170,22 +87924,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dbg_var_ptr => op_ty.childType(zcu),
                     .dbg_var_val, .dbg_arg_inline => op_ty,
                 };
-                var ops = try cg.tempsFromOperands(inst, .{pl_op.operand});
-                var mcv = ops[0].tracking(cg).short;
-                switch (mcv) {
-                    else => {},
-                    .eflags => |cc| switch (cc) {
-                        else => {},
-                        // These values would self destruct. Maybe we make them use their
-                        // turing complete dwarf expression interpreters for once?
-                        .z_and_np, .nz_or_p => {
-                            try cg.spillEflagsIfOccupied();
-                            mcv = ops[0].tracking(cg).short;
-                        },
-                    },
-                }
-
-                try cg.mir_locals.append(cg.gpa, .{
+                const local: Mir.Local = .{
                     .name = switch (air_name) {
                         .none => switch (air_tag) {
                             else => unreachable,
@@ -89194,10 +87933,25 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         else => try cg.addString(air_name.toSlice(cg.air)),
                     },
                     .type = local_ty.toIntern(),
-                });
-
-                try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short);
-                try ops[0].die(cg);
+                };
+                if (pl_op.operand.toInterned()) |known| {
+                    try cg.mir_locals.append(cg.gpa, local);
+                    _ = try cg.addInst(.{
+                        .tag = .pseudo,
+                        .ops = switch (air_tag) {
+                            else => unreachable,
+                            .dbg_var_ptr => unreachable, // unexpected comptime-known local pointer
+                            .dbg_var_val => .pseudo_dbg_var_val,
+                            .dbg_arg_inline => .pseudo_dbg_arg_val,
+                        },
+                        .data = .{ .ip_index = known },
+                    });
+                } else {
+                    const ops = try cg.tempsFromOperands(inst, .{pl_op.operand});
+                    try cg.mir_locals.append(cg.gpa, local);
+                    try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short);
+                    try ops[0].die(cg);
+                }
             },
             .is_null => {
                 const un_op = air_datas[@backingInt(inst)].un_op;
@@ -90156,7 +88910,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ss, .cvtsd2, .dst0x, .src0q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -90275,7 +89029,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -90685,7 +89439,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -90711,7 +89465,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0d, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -90740,7 +89494,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -90766,7 +89520,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -91575,7 +90329,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse, .x87, null, null },
+                    .required_features = .{ .sse, .@"387", null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -92187,7 +90941,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .f16c, .x87, null, null },
+                    .required_features = .{ .f16c, .@"387", null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -92215,7 +90969,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse, .x87, null, null },
+                    .required_features = .{ .sse, .@"387", null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -92472,6 +91226,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92498,6 +91253,35 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse, null, null, null },
+                    .src_constraints = .{ .{ .scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
+                    .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendhftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92530,6 +91314,40 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .avx, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendhftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-2, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"8", .tmp0), ._, ._ },
+                        .{ ._, .vp_, .xor, .tmp2x, .tmp2x, .tmp2x, ._ },
+                        .{ ._, .vp_w, .insr, .tmp2x, .tmp2x, .memi(.src0w, .tmp0), .ui(0) },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(2), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92562,6 +91380,40 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse2, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendhftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-2, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"8", .tmp0), ._, ._ },
+                        .{ ._, .p_, .xor, .tmp2x, .tmp2x, ._, ._ },
+                        .{ ._, .p_w, .insr, .tmp2x, .memi(.src0w, .tmp0), .ui(0), ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(2), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92591,6 +91443,40 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ss, .mov, .tmp3x, .mem(.tmp2d), ._, ._ },
                         .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._ps, .mova, .memsi(.dst0x, .@"8", .tmp0), .tmp3x, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(2), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .word, .is = .word } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f16, .kind = .{ .reg = .ax } },
+                        .{ .type = .f32, .kind = .mem },
+                        .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendhftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-2, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0x, .@"8", .tmp0), ._, ._ },
+                        .{ ._, ._, .movzx, .tmp2d, .memi(.src0w, .tmp0), ._, ._ },
+                        .{ ._, ._, .mov, .mem(.tmp3d), .tmp2d, ._, ._ },
+                        .{ ._, ._ss, .mov, .tmp4x, .mem(.tmp3d), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(2), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -92631,7 +91517,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .cvtss2, .dst0x, .src0d, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -92750,7 +91636,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -92779,7 +91665,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -92804,7 +91690,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -92833,6 +91719,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92859,6 +91746,35 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse, null, null, null },
+                    .src_constraints = .{ .{ .scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendsftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92890,6 +91806,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .avx, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f32, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendsftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-4, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"4", .tmp0), ._, ._ },
+                        .{ ._, .v_ss, .mov, .tmp2x, .memi(.src0d, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(4), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92921,6 +91870,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -92952,7 +91902,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f32, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extendsftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-4, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"4", .tmp0), ._, ._ },
+                        .{ ._, ._ss, .mov, .tmp2x, .memi(.src0d, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(4), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -92977,7 +91959,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -93006,6 +91988,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -93032,6 +92015,35 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse, null, null, null },
+                    .src_constraints = .{ .{ .scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
+                    .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extenddftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -93063,6 +92075,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .avx, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f64, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extenddftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-8, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"2", .tmp0), ._, ._ },
+                        .{ ._, .v_sd, .mov, .tmp2x, .memi(.src0q, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -93094,6 +92139,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse2, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f64, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extenddftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-8, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"2", .tmp0), ._, ._ },
+                        .{ ._, ._sd, .mov, .tmp2x, .memi(.src0q, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -93122,6 +92200,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ps, .movl, .tmp1x, .memi(.src0q, .tmp0), ._, ._ },
                         .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                         .{ ._, ._ps, .mova, .memsi(.dst0x, .@"2", .tmp0), .tmp1x, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .sse, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .f64, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__extenddftf2" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-8, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"2", .tmp0), ._, ._ },
+                        .{ ._, ._ps, .xor, .tmp2x, .tmp2x, ._, ._ },
+                        .{ ._, ._ps, .movl, .tmp2x, .memi(.src0q, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -93214,7 +92325,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .scalar_float = .{ .of = .xword, .is = .xword } }, .any },
                     .patterns = &.{
@@ -93223,6 +92333,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__extendxftf2" } },
                         .unused,
                         .unused,
@@ -93232,13 +92343,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -93270,70 +92381,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .v_dqa, .mov, .mem(.tmp2x), .tmp1x, ._, ._ },
                         .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                         .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp1x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
-                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
-                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .none, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__extendxftf2" } },
-                        .{ .type = .f80, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
-                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .none, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__extendxftf2" } },
-                        .{ .type = .f80, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -93405,7 +92452,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
                     .patterns = &.{
@@ -93415,8 +92461,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__extendxftf2" } },
-                        .{ .type = .f80, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -93429,9 +92475,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -96532,7 +95578,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .movsx, .tmp2q, .memia(.src0b, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._r, .sa, .tmp2q, .si(63), ._, ._ },
@@ -96565,7 +95611,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .movsx, .tmp2q, .memia(.src0b, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._r, .sa, .tmp2q, .si(63), ._, ._ },
@@ -96598,7 +95644,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .movzx, .tmp2d, .memia(.src0b, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._, .xor, .tmp2d, .tmp2d, ._, ._ },
@@ -96631,7 +95677,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .movzx, .tmp2d, .memia(.src0b, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._, .xor, .tmp2d, .tmp2d, ._, ._ },
@@ -97484,7 +96530,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .movsx, .tmp2q, .memia(.src0w, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._r, .sa, .tmp2q, .si(63), ._, ._ },
@@ -97517,7 +96563,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .movzx, .tmp2d, .memia(.src0w, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._, .xor, .tmp2d, .tmp2d, ._, ._ },
@@ -98011,7 +97057,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._d, .movsx, .tmp2q, .memia(.src0d, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._r, .sa, .tmp2q, .si(63), ._, ._ },
@@ -98044,7 +97090,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0p, .sa(.src0, .sub_unaligned_size), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
                         .{ .@"0:", ._, .mov, .tmp2d, .memia(.src0d, .tmp0, .add_unaligned_size), ._, ._ },
                         .{ ._, ._sq, .sto, ._, ._, ._, ._ },
                         .{ ._, ._, .xor, .tmp2d, .tmp2d, ._, ._ },
@@ -104035,7 +103081,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const field_ty = ty_pl.ty;
                 const field_off: u31 = switch (agg_ty.containerLayout(zcu)) {
                     .auto, .@"extern" => @intCast(agg_ty.structFieldOffset(struct_field.field_index, zcu)),
-                    .@"packed" => unreachable,
+                    .@"bitpack" => unreachable,
                 };
                 var ops = try cg.tempsFromOperands(inst, .{struct_field.struct_operand});
                 var res = if (!hack_around_sema_opv_bugs or field_ty.hasRuntimeBits(zcu))
@@ -104070,7 +103116,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
-                try ops[0].toPair(&ops[1], cg);
+                try ops[0].toPair(&ops[1], ty_pl.ty, cg);
                 try ops[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
             .slice_len => {
@@ -104487,7 +103533,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var len = try cg.tempInit(.usize, .{
                     .immediate = cg.typeOf(ty_op.operand).childType(zcu).arrayLen(zcu),
                 });
-                try ops[0].toPair(&len, cg);
+                try ops[0].toPair(&len, ty_op.ty, cg);
                 try ops[0].finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .int_from_float, .int_from_float_optimized => |air_tag| {
@@ -108518,7 +107564,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .cvttsd2si, .dst0d, .src0q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .signed_int = .byte }, .any },
                     .patterns = &.{
@@ -108550,7 +107596,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .movsx, .dst0d, .tmp2b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
@@ -108582,7 +107628,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .movzx, .dst0d, .tmp2b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .word }, .any },
                     .patterns = &.{
@@ -108613,7 +107659,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .dword }, .any },
                     .patterns = &.{
@@ -108668,7 +107714,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .cvttsd2si, .dst0q, .src0q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .qword }, .any },
                     .patterns = &.{
@@ -108763,7 +107809,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .@"or", .dst0q, .tmp0q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{ .{ .float = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .exact_unsigned_int = 64 }, .any },
                     .patterns = &.{
@@ -108792,7 +107838,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .@"or", .memd(.tmp2b, 1), .ui(0b000_0_11_00), ._, ._ },
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                         .{ ._, ._, .mov, .memd(.tmp2b, 1), .dst0b, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .mem(.tmp3), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .mem(.tmp3), ._, ._ },
                         .{ ._, .fi_p, .st, .tmp4q, ._, ._, ._ },
                         .{ ._, .f_, .sub, .lea(.dst0d), ._, ._, ._ },
                         .{ ._, ._, .mov, .tmp5q, .tmp4q, ._, ._ },
@@ -109204,7 +108250,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -109241,7 +108287,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -109693,7 +108739,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any },
                     .patterns = &.{
@@ -109728,7 +108774,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any },
                     .patterns = &.{
@@ -109953,7 +108999,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -109988,7 +109034,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -110271,7 +109317,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -111094,7 +110140,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_int = .byte }, .any },
                     .patterns = &.{
@@ -111121,7 +110167,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .movsx, .dst0d, .tmp1b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_int = .byte }, .any },
                     .patterns = &.{
@@ -111154,7 +110200,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .movsx, .dst0d, .tmp2b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
@@ -111181,7 +110227,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .movzx, .dst0d, .tmp1b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
@@ -111214,7 +110260,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .movzx, .dst0d, .tmp2b, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, .slow_incdec, null },
+                    .required_features = .{ .sse3, .@"387", .slow_incdec, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111247,7 +110293,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111280,7 +110326,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111319,7 +110365,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111358,7 +110404,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, .slow_incdec, null },
+                    .required_features = .{ .sse3, .@"387", .slow_incdec, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111391,7 +110437,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111424,7 +110470,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111463,7 +110509,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any },
                     .patterns = &.{
@@ -111502,7 +110548,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .word }, .any },
                     .patterns = &.{
@@ -111528,7 +110574,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .fi_p, .stt, .dst0w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .word }, .any },
                     .patterns = &.{
@@ -111560,7 +110606,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any },
                     .patterns = &.{
@@ -111589,7 +110635,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any },
                     .patterns = &.{
@@ -111624,7 +110670,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any },
                     .patterns = &.{
@@ -111655,7 +110701,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any },
                     .patterns = &.{
@@ -111692,7 +110738,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .dword }, .any },
                     .patterns = &.{
@@ -111718,7 +110764,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .fi_p, .stt, .dst0d, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .dword }, .any },
                     .patterns = &.{
@@ -111750,7 +110796,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -111779,7 +110825,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -111814,7 +110860,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -111845,7 +110891,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any },
                     .patterns = &.{
@@ -111882,7 +110928,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_cw, .ld, .tmp1w, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .qword }, .any },
                     .patterns = &.{
@@ -111908,7 +110954,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .fi_p, .stt, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .signed_or_exclusive_int = .qword }, .any },
                     .patterns = &.{
@@ -111941,7 +110987,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .@"64bit", .sse3, .x87, null },
+                    .required_features = .{ .@"64bit", .sse3, .@"387", null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .exact_unsigned_int = 64 }, .any },
                     .patterns = &.{
@@ -111978,7 +111024,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .exact_unsigned_int = 64 }, .any },
                     .patterns = &.{
@@ -112008,7 +111054,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .@"or", .memd(.tmp2b, 1), .ui(0b000_0_11_00), ._, ._ },
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                         .{ ._, ._, .mov, .memd(.tmp2b, 1), .dst0b, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .mem(.tmp3), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .mem(.tmp3), ._, ._ },
                         .{ ._, .fi_p, .st, .tmp4q, ._, ._, ._ },
                         .{ ._, .f_, .sub, .lea(.dst0d), ._, ._, ._ },
                         .{ ._, ._, .mov, .tmp5q, .tmp4q, ._, ._ },
@@ -112021,7 +111067,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{ .{ .float = .tbyte }, .any, .any },
                     .dst_constraints = .{ .{ .exact_unsigned_int = 64 }, .any },
                     .patterns = &.{
@@ -112051,7 +111097,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .@"or", .memd(.tmp2b, 1), .ui(0b000_0_11_11), ._, ._ },
                         .{ ._, .f_cw, .ld, .tmp2w, ._, ._, ._ },
                         .{ ._, ._, .mov, .memd(.tmp2b, 1), .dst0b, ._, ._ },
-                        .{ ._, ._, .lea, .dst0q, .mem(.tmp3), ._, ._ },
+                        .{ ._, ._, .lea, .dst0p, .mem(.tmp3), ._, ._ },
                         .{ ._, .fi_p, .st, .tmp4q, ._, ._, ._ },
                         .{ ._, .f_, .sub, .lea(.dst0d), ._, ._, ._ },
                         .{ ._, ._, .mov, .tmp5q, .tmp4q, ._, ._ },
@@ -112063,7 +111109,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .@"or", .dst0q, .tmp5q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .sse3, .x87, null, null },
+                    .required_features = .{ .sse3, .@"387", null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -112092,7 +111138,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any },
                     .patterns = &.{
@@ -120991,7 +120037,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .cvtsi2, .dst0x, .tmp0q, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121019,7 +120065,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121047,7 +120093,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_or_exclusive_int = .word }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121072,7 +120118,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 16 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121100,7 +120146,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_or_exclusive_int = .dword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121125,7 +120171,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 32 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121242,7 +120288,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._sd, .add, .dst0x, .tmp0x, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_or_exclusive_int = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -121267,7 +120313,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .qword }, .any },
                     .patterns = &.{
@@ -123706,7 +122752,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123734,7 +122780,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123762,7 +122808,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_or_exclusive_int = .word }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123787,7 +122833,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 16 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123815,7 +122861,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_or_exclusive_int = .dword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123840,7 +122886,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .@"64bit", .x87, null, null },
+                    .required_features = .{ .@"64bit", .@"387", null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 32 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123868,7 +122914,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .signed_or_exclusive_int = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123894,7 +122940,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .gnu,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -123925,7 +122971,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_abi = .msvc,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .any, .any },
                     .dst_constraints = .{ .{ .float = .tbyte }, .any },
                     .patterns = &.{
@@ -124189,7 +123235,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124222,7 +123268,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124255,7 +123301,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124288,7 +123334,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124322,7 +123368,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124391,7 +123437,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124459,7 +123505,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, .slow_incdec, null, null },
+                    .required_features = .{ .@"387", .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124528,7 +123574,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124595,7 +123641,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124625,7 +123671,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124689,7 +123735,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124752,7 +123798,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124782,7 +123828,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124846,7 +123892,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124909,7 +123955,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -124939,7 +123985,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -125003,7 +124049,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -125067,7 +124113,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -125132,7 +124178,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -125197,7 +124243,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -125267,7 +124313,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .x87, null, null, null },
+                    .required_features = .{ .@"387", null, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any },
                     .patterns = &.{
@@ -125336,6 +124382,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .signed_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125364,6 +124411,36 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .signed_int = .byte }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .mem, .none, .none } },
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .movsx, .tmp1d, .src0b, ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .byte }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125392,6 +124469,36 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .unsigned_int = .byte }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .mem, .none, .none } },
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .movzx, .tmp1d, .src0b, ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .signed_int = .word }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125420,6 +124527,36 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .signed_int = .word }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .mem, .none, .none } },
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .movsx, .tmp1d, .src0w, ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .word }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125448,6 +124585,36 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .unsigned_int = .word }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .mem, .none, .none } },
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .movzx, .tmp1d, .src0w, ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .signed_int = .dword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125474,6 +124641,34 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .signed_int = .dword }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .dword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125500,6 +124695,34 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .unsigned_int = .dword }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .signed_int = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125526,6 +124749,35 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .signed_int = .qword }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatditf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .qword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125550,6 +124802,34 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .unsigned_int = .qword }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .{ .to_param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } }, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunditf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -125580,7 +124860,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .signed_int = .xword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
                     .patterns = &.{
@@ -125589,6 +124868,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .call_frame = .{ .alignment = .@"16" },
                     .extra_temps = .{
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__floattitf" } },
                         .unused,
                         .unused,
@@ -125598,15 +124878,16 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .call, .tmp1d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .unsigned_int = .xword }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125633,6 +124914,35 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp0d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .unsigned_int = .xword }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatuntitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125661,6 +124971,37 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floateitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2d, .sa(.src0, .add_bit_size), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .float = .xword }, .any },
@@ -125689,6 +125030,37 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatuneitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2d, .sa(.src0, .add_bit_size), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125722,6 +125094,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125755,6 +125128,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125788,6 +125162,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125821,6 +125196,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125854,6 +125230,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125887,6 +125264,74 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .slow_incdec, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-1, .src0, .add_unaligned_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .memad(.dst0, .add_unaligned_size, -16), ._, ._ },
+                        .{ .@"0:", ._, .mov, .tmp2p, .tmp1p, ._, ._ },
+                        .{ ._, ._, .movsx, .tmp3d, .memi(.src0b, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .lead(.tmp1, -16), ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(1), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .byte, .is = .byte } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-1, .src0, .add_unaligned_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .memad(.dst0, .add_unaligned_size, -16), ._, ._ },
+                        .{ .@"0:", ._, .mov, .tmp2p, .tmp1p, ._, ._ },
+                        .{ ._, ._, .movsx, .tmp3d, .memi(.src0b, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .lead(.tmp1, -16), ._, ._ },
+                        .{ ._, ._c, .de, .tmp0d, ._, ._, ._ },
+                        .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125920,6 +125365,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125953,6 +125399,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -125986,6 +125433,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126019,6 +125467,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, .slow_incdec, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126052,6 +125501,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126085,6 +125535,74 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .slow_incdec, null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-1, .src0, .add_unaligned_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .memad(.dst0, .add_unaligned_size, -16), ._, ._ },
+                        .{ .@"0:", ._, .mov, .tmp2p, .tmp1p, ._, ._ },
+                        .{ ._, ._, .movzx, .tmp3d, .memi(.src0b, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .lead(.tmp1, -16), ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(1), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .byte, .is = .byte } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-1, .src0, .add_unaligned_size), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .memad(.dst0, .add_unaligned_size, -16), ._, ._ },
+                        .{ .@"0:", ._, .mov, .tmp2p, .tmp1p, ._, ._ },
+                        .{ ._, ._, .movzx, .tmp3d, .memi(.src0b, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .lead(.tmp1, -16), ._, ._ },
+                        .{ ._, ._c, .de, .tmp0d, ._, ._, ._ },
+                        .{ ._, ._ns, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126116,6 +125634,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126147,6 +125666,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126178,6 +125698,38 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .word, .is = .word } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-2, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"8", .tmp0), ._, ._ },
+                        .{ ._, ._, .movsx, .tmp2d, .memi(.src0w, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(2), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126209,6 +125761,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126240,6 +125793,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126271,6 +125825,38 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .word, .is = .word } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-2, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"8", .tmp0), ._, ._ },
+                        .{ ._, ._, .movzx, .tmp2d, .memi(.src0w, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(2), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126302,6 +125888,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126333,6 +125920,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126364,6 +125952,38 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-4, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"4", .tmp0), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2d, .memi(.src0d, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(4), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126395,6 +126015,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126426,6 +126047,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126457,6 +126079,38 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u32, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunsitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-4, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"4", .tmp0), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2d, .memi(.src0d, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(4), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .avx, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126488,6 +126142,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse2, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126519,6 +126174,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126550,6 +126206,39 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .qword, .is = .qword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .i64, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatditf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-8, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"2", .tmp0), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2q, .memi(.src0q, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .avx, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126581,6 +126270,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse2, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126612,6 +126302,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .qword, .is = .qword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126639,6 +126330,38 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .@"0:", ._, .mov, .tmp1q, .memi(.src0q, .tmp0), ._, ._ },
                         .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
                         .{ ._, ._ps, .mova, .memsi(.dst0x, .@"2", .tmp0), .tmp3x, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .qword, .is = .qword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .u64, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatunditf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-8, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memsi(.dst0, .@"2", .tmp0), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2q, .memi(.src0q, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(8), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -126676,38 +126399,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
-                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .xword, .is = .xword } }, .any, .any },
-                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .none, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__floattitf" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
                     .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .xword, .is = .xword } }, .any, .any },
@@ -126741,38 +126432,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .xword, .is = .xword } }, .any, .any },
-                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .none, .none } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "__floattitf" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
                     .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .xword, .is = .xword } }, .any, .any },
@@ -126807,7 +126466,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_signed_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
                     .patterns = &.{
@@ -126817,8 +126475,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .extra_temps = .{
                         .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "__floattitf" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -126831,13 +126489,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp2d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp3x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126870,6 +126529,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse2, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126902,6 +126562,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .xword, .is = .xword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126934,6 +126595,38 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .src_constraints = .{ .{ .multiple_scalar_unsigned_int = .{ .of = .xword, .is = .xword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatuntitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .avx, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -126968,6 +126661,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse2, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -127002,6 +126696,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -127036,6 +126731,42 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .scalar_remainder_signed_int = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floateitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mema(.src0, .add_unaligned_size_sub_elem_size), ._, ._ },
+                        .{ ._, ._, .mov, .tmp1d, .sia(-16, .dst0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp2p, .memi(.dst0, .tmp1), ._, ._ },
+                        .{ ._, ._, .mov, .tmp3p, .tmp0p, ._, ._ },
+                        .{ ._, ._, .mov, .tmp4d, .sa(.src0, .add_bit_size), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .leaa(.tmp0, .sub_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .sub, .tmp1d, .si(16), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .avx, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -127070,6 +126801,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse2, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -127104,6 +126836,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
                 }, .{
+                    .required_cc_abi = .sysv64,
                     .required_features = .{ .@"64bit", .sse, null, null },
                     .src_constraints = .{ .{ .scalar_remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
                     .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
@@ -127133,6 +126866,41 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .tmp3d, .sa(.src0, .add_bit_size), ._, ._ },
                         .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                         .{ ._, ._ps, .mova, .memi(.dst0x, .tmp1), .tmp5x, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .leaa(.tmp0, .sub_src0_elem_size), ._, ._ },
+                        .{ ._, ._, .sub, .tmp1d, .si(16), ._, ._ },
+                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
+                    } },
+                }, .{
+                    .required_cc_abi = .win64,
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .scalar_remainder_unsigned_int = .{ .of = .dword, .is = .dword } }, .any, .any },
+                    .dst_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_mem, .none, .none } },
+                    },
+                    .call_frame = .{ .alignment = .@"16" },
+                    .extra_temps = .{
+                        .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                        .{ .type = .usize, .kind = .{ .extern_func = "__floatuneitf" } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .mem, .unused },
+                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .lea, .tmp0p, .mema(.src0, .add_unaligned_size_sub_elem_size), ._, ._ },
+                        .{ ._, ._, .mov, .tmp1d, .sia(-16, .dst0, .add_unaligned_size), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp2p, .memi(.dst0, .tmp1), ._, ._ },
+                        .{ ._, ._, .mov, .tmp3p, .tmp0p, ._, ._ },
+                        .{ ._, ._, .mov, .tmp4d, .sa(.src0, .add_bit_size), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                         .{ ._, ._, .lea, .tmp0p, .leaa(.tmp0, .sub_src0_elem_size), ._, ._ },
                         .{ ._, ._, .sub, .tmp1d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
@@ -132481,7 +132249,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 .{ ._, ._, .mov, .tmp3d, .sa(.dst0, .add_size_div_8), ._, ._ },
                                 .{ ._, .@"rep _sq", .mov, ._, ._, ._, ._ },
                                 .{ .@"0:", ._, .mov, .tmp1d, .sia(-8, .dst0, .add_size), ._, ._ },
-                                .{ ._, ._, .lea, .tmp2q, .memi(.src0, .tmp0), ._, ._ },
+                                .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
                                 .{ .@"1:", ._, .mov, .tmp3q, .leai(.tmp2q, .tmp1), ._, ._ },
                                 .{ ._, ._, mir_tag, .memi(.dst0q, .tmp1), .tmp3q, ._, ._ },
                                 .{ ._, ._, .sub, .tmp1d, .si(8), ._, ._ },
@@ -142259,7 +142027,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._pd, .@"or", .dst0x, .tmp3x, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -142294,7 +142062,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -142334,7 +142102,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -142374,7 +142142,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -142409,7 +142177,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -142449,7 +142217,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -142586,7 +142354,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -142597,8 +142364,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -142606,83 +142373,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -152484,7 +152183,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._pd, .@"or", .dst0x, .tmp3x, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -152521,7 +152220,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -152562,7 +152261,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -152603,7 +152302,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -152640,7 +152339,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -152681,7 +152380,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -152819,7 +152518,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -152830,8 +152528,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -152839,83 +152537,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -156644,7 +156274,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._, .mov, .tmp3d, .sa(.dst0, .add_size_div_8), ._, ._ },
                             .{ ._, .@"rep _sq", .mov, ._, ._, ._, ._ },
                             .{ .@"0:", ._, .mov, .tmp1p, .sa(.dst0, .sub_size_div_8), ._, ._ },
-                            .{ ._, ._, .lea, .tmp2q, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
                             .{ ._, ._c, .cl, ._, ._, ._, ._ },
                             .{ .@"1:", ._, .mov, .tmp3q, .leasia(.tmp2q, .@"8", .tmp1, .add_src0_elem_size), ._, ._ },
                             .{ ._, ._, .adc, .memsia(.dst0q, .@"8", .tmp1, .add_size), .tmp3q, ._, ._ },
@@ -156748,9 +156378,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .sse } }, .unused },
                         .each = .{ .once = &.{
                             .{ ._, .v_ps, .cvtph2, .dst0x, .src0q, ._, ._ },
-                            .{ ._, .v_ps, .shuf, .tmp0x, .dst0x, .dst0x, .ui(0b11_10) },
-                            .{ ._, .v_ss, .add, .dst0x, .dst0x, .tmp0x, ._ },
                             .{ ._, .v_ps, .shuf, .tmp0x, .dst0x, .dst0x, .ui(0b01) },
+                            .{ ._, .v_ss, .add, .dst0x, .dst0x, .tmp0x, ._ },
+                            .{ ._, .v_ps, .shuf, .tmp0x, .dst0x, .dst0x, .ui(0b11_10) },
                             .{ ._, .v_ss, .add, .dst0x, .dst0x, .tmp0x, ._ },
                             .{ ._, .v_, .cvtps2ph, .dst0q, .dst0x, .rm(.{}), ._ },
                         } },
@@ -157043,9 +156673,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .sse } }, .unused },
                         .each = .{ .once = &.{
-                            .{ ._, .v_ps, .movhl, .tmp0x, .src0x, .src0x, ._ },
+                            .{ ._, .v_ps, .shuf, .tmp0x, .src0x, .src0x, .ui(0b01) },
                             .{ ._, .v_ss, .add, .tmp0x, .src0x, .tmp0x, ._ },
-                            .{ ._, .v_ps, .shuf, .dst0x, .src0x, .src0x, .ui(0b01) },
+                            .{ ._, .v_ps, .movhl, .dst0x, .src0x, .src0x, ._ },
                             .{ ._, .v_ss, .add, .dst0x, .tmp0x, .dst0x, ._ },
                         } },
                     }, .{
@@ -157076,6 +156706,33 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._ss, .add, .dst0x, .tmp0x, ._, ._ },
                         } },
                     }, .{
+                        .required_features = .{ .sse3, null, null, null },
+                        .dst_constraints = .{ .{ .float = .dword }, .any },
+                        .src_constraints = .{ .{ .exclusive_scalar_float = .{ .of = .xword, .is = .dword } }, .any, .any },
+                        .patterns = &.{
+                            .{ .src = .{ .to_mut_sse, .none, .none } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .vector_4_f32, .kind = .{ .rc = .sse } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src0 }, .unused },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .movshdup, .tmp0x, .src0x, ._, ._ },
+                            .{ ._, ._ss, .add, .dst0x, .tmp0x, ._, ._ },
+                            .{ ._, ._ps, .movhl, .tmp0x, .dst0x, ._, ._ },
+                            .{ ._, ._ss, .add, .dst0x, .tmp0x, ._, ._ },
+                        } },
+                    }, .{
                         .required_features = .{ .sse, null, null, null },
                         .dst_constraints = .{ .{ .float = .dword }, .any },
                         .src_constraints = .{ .{ .exclusive_scalar_float = .{ .of = .xword, .is = .dword } }, .any, .any },
@@ -157097,10 +156754,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .dst_temps = .{ .{ .ref = .src0 }, .unused },
                         .each = .{ .once = &.{
-                            .{ ._, ._ps, .xor, .tmp0x, .tmp0x, ._, ._ },
+                            .{ ._, ._ps, .mova, .tmp0x, .src0x, ._, ._ },
+                            .{ ._, ._ps, .shuf, .tmp0x, .src0x, .ui(0b01), ._ },
+                            .{ ._, ._ss, .add, .dst0x, .tmp0x, ._, ._ },
                             .{ ._, ._ps, .movhl, .tmp0x, .src0x, ._, ._ },
-                            .{ ._, ._ss, .add, .tmp0x, .src0x, ._, ._ },
-                            .{ ._, ._ps, .shuf, .dst0x, .src0x, .ui(0b01), ._ },
                             .{ ._, ._ss, .add, .dst0x, .tmp0x, ._, ._ },
                         } },
                     }, .{
@@ -157282,9 +156939,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .sse } }, .unused },
                         .each = .{ .once = &.{
-                            .{ ._, .v_f128, .extract, .tmp0x, .src0y, .ui(1), ._ },
+                            .{ ._, .v_ps, .movhl, .tmp0x, .src0x, .src0x, ._ },
                             .{ ._, .v_sd, .add, .tmp0x, .src0x, .tmp0x, ._ },
-                            .{ ._, .v_ps, .movhl, .dst0x, .src0x, .src0x, ._ },
+                            .{ ._, .v_f128, .extract, .dst0x, .src0y, .ui(1), ._ },
                             .{ ._, .v_sd, .add, .dst0x, .tmp0x, .dst0x, ._ },
                         } },
                     }, .{
@@ -157346,7 +157003,45 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_abi = .gnu,
+                        .required_features = .{ .@"387", null, null, null },
+                        .dst_constraints = .{ .{ .float = .qword }, .any },
+                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
+                        .patterns = &.{
+                            .{ .src = .{ .to_mem, .none, .none } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .u16, .kind = .mem },
+                            .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .f64, .kind = .{ .reg = .st7 } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .mem, .unused },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .fn_cw, .st, .tmp0w, ._, ._, ._ },
+                            .{ ._, ._, .movzx, .tmp1d, .memd(.tmp0b, 1), ._, ._ },
+                            .{ ._, ._, .@"and", .memd(.tmp0b, 1), .ui(0b111_1_11_10), ._, ._ },
+                            .{ ._, .f_cw, .ld, .tmp0w, ._, ._, ._ },
+                            .{ ._, ._, .mov, .memd(.tmp0b, 1), .tmp1b, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1p, .sia(8, .src0, .sub_unaligned_size), ._, ._ },
+                            .{ ._, .f_, .ld, .mem(.src0q), ._, ._, ._ },
+                            .{ .@"0:", .f_, .add, .memia(.src0q, .tmp1, .add_unaligned_size), ._, ._, ._ },
+                            .{ ._, ._, .add, .tmp1p, .si(8), ._, ._ },
+                            .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
+                            .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
+                            .{ ._, .f_cw, .ld, .tmp0w, ._, ._, ._ },
+                        } },
+                    }, .{
+                        .required_abi = .msvc,
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -157377,7 +157072,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .gnu,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -157409,7 +157104,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .msvc,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -157543,7 +157238,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -157554,8 +157248,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -157563,83 +157257,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0p, .sia(16, .src0, .sub_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .add, .tmp0p, .si(16), ._, ._ },
-                            .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0p, .sia(16, .src0, .sub_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .add, .tmp0p, .si(16), ._, ._ },
-                            .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0p, .sia(16, .src0, .sub_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .add, .tmp0p, .si(16), ._, ._ },
                             .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -160584,9 +160210,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .sse } }, .unused },
                         .each = .{ .once = &.{
                             .{ ._, .v_ps, .cvtph2, .dst0x, .src0q, ._, ._ },
-                            .{ ._, .v_ps, .shuf, .tmp0x, .dst0x, .dst0x, .ui(0b11_10) },
-                            .{ ._, .v_ss, .mul, .dst0x, .dst0x, .tmp0x, ._ },
                             .{ ._, .v_ps, .shuf, .tmp0x, .dst0x, .dst0x, .ui(0b01) },
+                            .{ ._, .v_ss, .mul, .dst0x, .dst0x, .tmp0x, ._ },
+                            .{ ._, .v_ps, .shuf, .tmp0x, .dst0x, .dst0x, .ui(0b11_10) },
                             .{ ._, .v_ss, .mul, .dst0x, .dst0x, .tmp0x, ._ },
                             .{ ._, .v_, .cvtps2ph, .dst0q, .dst0x, .rm(.{}), ._ },
                         } },
@@ -160798,10 +160424,37 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .sse } }, .unused },
                         .each = .{ .once = &.{
-                            .{ ._, .v_ps, .movhl, .tmp0x, .src0x, .src0x, ._ },
+                            .{ ._, .v_ps, .shuf, .tmp0x, .src0x, .src0x, .ui(0b01) },
                             .{ ._, .v_ss, .mul, .tmp0x, .src0x, .tmp0x, ._ },
-                            .{ ._, .v_ps, .shuf, .dst0x, .src0x, .src0x, .ui(0b01) },
+                            .{ ._, .v_ps, .movhl, .dst0x, .src0x, .src0x, ._ },
                             .{ ._, .v_ss, .mul, .dst0x, .tmp0x, .dst0x, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .sse3, null, null, null },
+                        .dst_constraints = .{ .{ .float = .dword }, .any },
+                        .src_constraints = .{ .{ .exclusive_scalar_float = .{ .of = .xword, .is = .dword } }, .any, .any },
+                        .patterns = &.{
+                            .{ .src = .{ .to_mut_sse, .none, .none } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .vector_4_f32, .kind = .{ .rc = .sse } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src0 }, .unused },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .movshdup, .tmp0x, .src0x, ._, ._ },
+                            .{ ._, ._ss, .mul, .dst0x, .tmp0x, ._, ._ },
+                            .{ ._, ._ps, .movhl, .tmp0x, .dst0x, ._, ._ },
+                            .{ ._, ._ss, .mul, .dst0x, .tmp0x, ._, ._ },
                         } },
                     }, .{
                         .required_features = .{ .sse, null, null, null },
@@ -160825,10 +160478,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .dst_temps = .{ .{ .ref = .src0 }, .unused },
                         .each = .{ .once = &.{
-                            .{ ._, ._ps, .xor, .tmp0x, .tmp0x, ._, ._ },
+                            .{ ._, ._ps, .mova, .tmp0x, .src0x, ._, ._ },
+                            .{ ._, ._ps, .shuf, .tmp0x, .src0x, .ui(0b01), ._ },
+                            .{ ._, ._ss, .mul, .dst0x, .tmp0x, ._, ._ },
                             .{ ._, ._ps, .movhl, .tmp0x, .src0x, ._, ._ },
-                            .{ ._, ._ss, .mul, .tmp0x, .src0x, ._, ._ },
-                            .{ ._, ._ps, .shuf, .dst0x, .src0x, .ui(0b01), ._ },
                             .{ ._, ._ss, .mul, .dst0x, .tmp0x, ._, ._ },
                         } },
                     }, .{
@@ -160962,9 +160615,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         },
                         .dst_temps = .{ .{ .mut_rc = .{ .ref = .src0, .rc = .sse } }, .unused },
                         .each = .{ .once = &.{
-                            .{ ._, .v_f128, .extract, .tmp0x, .src0y, .ui(1), ._ },
+                            .{ ._, .v_ps, .movhl, .tmp0x, .src0x, .src0x, ._ },
                             .{ ._, .v_sd, .mul, .tmp0x, .src0x, .tmp0x, ._ },
-                            .{ ._, .v_ps, .movhl, .dst0x, .src0x, .src0x, ._ },
+                            .{ ._, .v_f128, .extract, .dst0x, .src0y, .ui(1), ._ },
                             .{ ._, .v_sd, .mul, .dst0x, .tmp0x, .dst0x, ._ },
                         } },
                     }, .{
@@ -161026,7 +160679,45 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_abi = .gnu,
+                        .required_features = .{ .@"387", null, null, null },
+                        .dst_constraints = .{ .{ .float = .qword }, .any },
+                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
+                        .patterns = &.{
+                            .{ .src = .{ .to_mem, .none, .none } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .u16, .kind = .mem },
+                            .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .f64, .kind = .{ .reg = .st7 } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .mem, .unused },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .fn_cw, .st, .tmp0w, ._, ._, ._ },
+                            .{ ._, ._, .movzx, .tmp1d, .memd(.tmp0b, 1), ._, ._ },
+                            .{ ._, ._, .@"and", .memd(.tmp0b, 1), .ui(0b111_1_11_10), ._, ._ },
+                            .{ ._, .f_cw, .ld, .tmp0w, ._, ._, ._ },
+                            .{ ._, ._, .mov, .memd(.tmp0b, 1), .tmp1b, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1p, .sia(8, .src0, .sub_unaligned_size), ._, ._ },
+                            .{ ._, .f_, .ld, .mem(.src0q), ._, ._, ._ },
+                            .{ .@"0:", .f_, .mul, .memia(.src0q, .tmp1, .add_unaligned_size), ._, ._, ._ },
+                            .{ ._, ._, .add, .tmp1p, .si(8), ._, ._ },
+                            .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
+                            .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
+                            .{ ._, .f_cw, .ld, .tmp0w, ._, ._, ._ },
+                        } },
+                    }, .{
+                        .required_abi = .msvc,
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -161050,17 +160741,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0p, .sia(8, .src0, .sub_unaligned_size), ._, ._ },
                             .{ ._, .f_, .ld, .mem(.src0q), ._, ._, ._ },
-                            .{ ._, ._mp, .j, .@"1f", ._, ._, ._ },
-                            .{ .pseudo, .f_cstp, .in, ._, ._, ._, ._ },
-                            .{ .@"0:", .f_, .ld, .dst0q, ._, ._, ._ },
-                            .{ .@"1:", .f_, .mul, .memia(.src0q, .tmp0, .add_unaligned_size), ._, ._, ._ },
+                            .{ .@"0:", .f_, .mul, .memia(.src0q, .tmp0, .add_unaligned_size), ._, ._, ._ },
                             .{ ._, ._, .add, .tmp0p, .si(8), ._, ._ },
-                            .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                             .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
+                            .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
                         .required_abi = .gnu,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -161092,7 +160780,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .msvc,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -161226,7 +160914,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -161237,8 +160924,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -161246,83 +160933,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0p, .sia(16, .src0, .sub_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .add, .tmp0p, .si(16), ._, ._ },
-                            .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0p, .sia(16, .src0, .sub_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .add, .tmp0p, .si(16), ._, ._ },
-                            .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .isize, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0p, .sia(16, .src0, .sub_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memia(.src0, .tmp0, .add_unaligned_size), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .add, .tmp0p, .si(16), ._, ._ },
                             .{ ._, ._nc, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -162746,7 +162365,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._sd, .min, .dst0x, .tmp3x, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -162779,7 +162398,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -162815,7 +162434,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -162851,7 +162470,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -162884,7 +162503,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -162920,7 +162539,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -163053,7 +162672,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -163064,8 +162682,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -163073,83 +162691,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fminf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -164543,7 +164093,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._sd, .max, .dst0x, .tmp3x, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -164576,7 +164126,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -164612,7 +164162,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -164648,7 +164198,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0q, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, .cmov, null, null },
+                        .required_features = .{ .@"387", .cmov, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -164681,7 +164231,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .sahf, .x87, null, null },
+                        .required_features = .{ .sahf, .@"387", null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -164717,7 +164267,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, .f_p, .st, .dst0t, ._, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -164850,7 +164400,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -164861,8 +164410,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -164870,83 +164419,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "fmaxf128" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -167056,7 +166537,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._sd, .add, .dst0x, .tmp2x, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -167087,7 +166568,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .gnu,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -167119,7 +166600,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .msvc,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -167253,7 +166734,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -167264,8 +166744,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -167273,83 +166753,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__addtf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -168743,7 +168155,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._sd, .mul, .dst0x, .tmp3x, ._, ._ },
                         } },
                     }, .{
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .qword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .qword, .is = .qword } }, .any, .any },
                         .patterns = &.{
@@ -168774,7 +168186,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .gnu,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -168806,7 +168218,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_abi = .msvc,
-                        .required_features = .{ .x87, null, null, null },
+                        .required_features = .{ .@"387", null, null, null },
                         .dst_constraints = .{ .{ .float = .tbyte }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } }, .any, .any },
                         .patterns = &.{
@@ -168940,7 +168352,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         } },
                     }, .{
                         .required_cc_abi = .win64,
-                        .required_features = .{ .avx, null, null, null },
                         .dst_constraints = .{ .{ .float = .xword }, .any },
                         .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
                         .patterns = &.{
@@ -168951,8 +168362,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                             .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
                             .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                            .{ .type = .f128, .kind = .mem },
                             .unused,
                             .unused,
                             .unused,
@@ -168960,83 +168371,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .unused,
                             .unused,
                         },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                        .dst_temps = .{ .mem, .unused },
                         .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                         .each = .{ .once = &.{
                             .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, .v_dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse2, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._dqa, .mov, .lea(.tmp1x), .dst0x, ._, ._ },
-                            .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                            .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
-                        } },
-                    }, .{
-                        .required_cc_abi = .win64,
-                        .required_features = .{ .sse, null, null, null },
-                        .dst_constraints = .{ .{ .float = .xword }, .any },
-                        .src_constraints = .{ .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } }, .any, .any },
-                        .patterns = &.{
-                            .{ .src = .{ .to_mem, .none, .none } },
-                        },
-                        .call_frame = .{ .alignment = .@"16" },
-                        .extra_temps = .{
-                            .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                            .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                            .{ .type = .usize, .kind = .{ .extern_func = "__multf3" } },
-                            .{ .type = .f128, .kind = .mem },
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                            .unused,
-                        },
-                        .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
-                        .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                        .each = .{ .once = &.{
-                            .{ ._, ._, .mov, .tmp0d, .sia(-32, .src0, .add_unaligned_size), ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
-                            .{ .@"0:", ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
-                            .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
-                            .{ ._, ._, .lea, .tmp1p, .mem(.tmp4), ._, ._ },
-                            .{ ._, ._ps, .mova, .lea(.tmp1x), .dst0x, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .memad(.src0, .add_unaligned_size, -16), ._, ._ },
+                            .{ .@"0:", ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                            .{ ._, ._, .lea, .tmp3p, .memi(.src0, .tmp0), ._, ._ },
+                            .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
+                            .{ ._, ._, .lea, .tmp2p, .mem(.dst0), ._, ._ },
                             .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                             .{ ._, ._nb, .j, .@"0b", ._, ._, ._ },
                         } },
@@ -169093,7 +168436,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .each = .{ .once = &.{
                         .{ ._, ._, .bt, .src0d, .si(0), ._, ._ },
                         .{ ._, ._, .sbb, .tmp1b, .tmp1b, ._, ._ },
-                        .{ ._, ._, .lea, .tmp0q, .dst0b, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
                         .{ ._, ._, .mov, .tmp2d, .sia(1, .dst0, .add_bit_size_sub_1_div_8_down_1), ._, ._ },
                         .{ ._, .@"rep _sb", .sto, ._, ._, ._, ._ },
                         .{ ._, ._, .@"and", .memad(.dst0b, .add_bit_size_sub_1_div_8_down_1, 0), .ua(.dst0, .bit_size_last_byte_mask), ._, ._ },
@@ -170845,8 +170188,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .mem, .unused },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sa(.dst0, .add_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp2q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
                         .{ ._, ._, .mov, .tmp3d, .sa(.src0, .add_size_div_8), ._, ._ },
                         .{ ._, .@"rep _sq", .mov, ._, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(1), ._, ._ },
@@ -170875,8 +170218,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dst_temps = .{ .mem, .unused },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sa(.dst0, .add_len), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .mem(.dst0), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp2q, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.dst0), ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp2p, .mem(.src0), ._, ._ },
                         .{ ._, ._, .mov, .tmp3d, .sa(.src0, .add_size_div_8), ._, ._ },
                         .{ ._, .@"rep _sq", .mov, ._, ._, ._, ._ },
                         .{ ._, ._c, .de, .tmp0d, ._, ._, ._ },
@@ -170952,13 +170295,2039 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 for (ops) |op| try op.die(cg);
             },
-            .cmpxchg_weak, .cmpxchg_strong => try cg.airCmpxchg(inst),
-            .atomic_load => try cg.airAtomicLoad(inst),
-            .atomic_store_unordered => try cg.airAtomicStore(inst, .unordered),
-            .atomic_store_monotonic => try cg.airAtomicStore(inst, .monotonic),
-            .atomic_store_release => try cg.airAtomicStore(inst, .release),
-            .atomic_store_seq_cst => try cg.airAtomicStore(inst, .seq_cst),
-            .atomic_rmw => try cg.airAtomicRmw(inst),
+            .cmpxchg_weak, .cmpxchg_strong => |air_tag| {
+                const ty_pl = air_datas[@backingInt(inst)].ty_pl;
+                const extra = cg.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
+                var ops = try cg.tempsFromOperands(inst, .{ extra.ptr, extra.expected_value, extra.new_value });
+                var res: [2]Temp = undefined;
+                (if (ty_pl.ty.optionalReprIsPayload(zcu))
+                    cg.select(res[0..1], &.{ty_pl.ty}, &ops, comptime &.{.{
+                        .required_features = .{ .@"64bit", .cmov, null, null },
+                        .src_constraints = .{ .any, .{ .size = .qword }, .{ .size = .qword } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .xor, .tmp0d, .tmp0d, ._, ._ },
+                            .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .src2q, ._, ._ },
+                            .{ ._, ._e, .cmov, .dst0q, .tmp0q, ._, ._ },
+                        } },
+                    }})
+                else
+                    cg.select(&res, &.{ ty_pl.ty.childType(zcu), .u1 }, &ops, comptime &.{ .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .byte }, .{ .int = .byte } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .src2b, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .word }, .{ .int = .word } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .src2w, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .dword }, .{ .int = .dword } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .src2d, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .qword }, .{ .int = .qword } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .src2q, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", .cx16, null, null },
+                        .src_constraints = .{ .any, .{ .int = .xword }, .{ .int = .xword } },
+                        .patterns = &.{.{
+                            .src = .{
+                                .to_gpr,
+                                .{ .to_reg_pair = .{ .rax, .rdx } },
+                                .{ .to_reg_pair = .{ .rbx, .rcx } },
+                            },
+                        }},
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                        } },
+                    } })) catch |err| switch (err) {
+                    error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f}", .{
+                        @tagName(air_tag),
+                        ty_pl.ty.fmt(zcu),
+                        ops[0].tracking(cg),
+                        ops[1].tracking(cg),
+                        ops[2].tracking(cg),
+                    }),
+                    else => |e| return e,
+                };
+                if (!ty_pl.ty.optionalReprIsPayload(zcu))
+                    try res[0].withOverflow(&res[1], ty_pl.ty, cg);
+                try res[0].finish(inst, &.{ extra.ptr, extra.expected_value, extra.new_value }, &ops, cg);
+            },
+            .atomic_load => |air_tag| {
+                const atomic_load = air_datas[@backingInt(inst)].atomic_load;
+                const ptr_ty = cg.typeOf(atomic_load.ptr);
+                const elem_ty = ptr_ty.childType(zcu);
+                var ops = try cg.tempsFromOperands(inst, .{atomic_load.ptr});
+                var res: [1]Temp = undefined;
+                cg.select(&res, &.{elem_ty}, &ops, comptime &.{ .{
+                    .dst_constraints = .{ .{ .int = .byte }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .ref = .src0 }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .movzx, .dst0d, .lea(.src0b), ._, ._ },
+                    } },
+                }, .{
+                    .dst_constraints = .{ .{ .int_or_float = .word }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .ref = .src0 }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .movzx, .dst0d, .lea(.src0w), ._, ._ },
+                    } },
+                }, .{
+                    .dst_constraints = .{ .{ .int_or_float = .dword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .ref = .src0 }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .dst_constraints = .{ .{ .int_or_float = .qword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .ref = .src0 }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .avx, null, null, null },
+                    .dst_constraints = .{ .{ .int_or_float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .dst_temps = .{ .{ .rc = .sse }, .unused },
+                    .each = .{ .once = &.{
+                        .{ ._, .v_dqa, .mov, .dst0x, .lea(.src0x), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", .cx16, null, null },
+                    .dst_constraints = .{ .{ .int_or_float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .none, .none } },
+                    },
+                    .extra_temps = .{
+                        .{ .type = .u128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .xor, .dst0d0, .dst0d0, ._, ._ },
+                        .{ ._, ._, .xor, .dst0d1, .dst0d1, ._, ._ },
+                        .{ ._, ._, .xor, .tmp0d0, .tmp0d0, ._, ._ },
+                        .{ ._, ._, .xor, .tmp0d1, .tmp0d1, ._, ._ },
+                        .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                    } },
+                } }) catch |err| switch (err) {
+                    error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
+                        @tagName(air_tag),
+                        ptr_ty.fmt(zcu),
+                        ops[0].tracking(cg),
+                    }),
+                    else => |e| return e,
+                };
+                try res[0].finish(inst, &.{atomic_load.ptr}, &ops, cg);
+            },
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            => |air_tag| {
+                const bin_op = air_datas[@backingInt(inst)].bin_op;
+                const ptr_ty = cg.typeOf(bin_op.lhs);
+                var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+                cg.select(&.{}, &.{}, &ops, comptime &.{ .{
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .lea(.src0b), .src1b, ._, ._ },
+                    } },
+                }, .{
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .word }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .lea(.src0w), .src1w, ._, ._ },
+                    } },
+                }, .{
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .dword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .lea(.src0d), .src1d, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .qword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .lea(.src0q), .src1q, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .avx, null, null, null },
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_sse, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, .v_dqa, .mov, .lea(.src0x), .src1x, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", .cx16, null, null },
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .{ .to_reg_pair = .{ .rbx, .rcx } }, .none } },
+                    },
+                    .extra_temps = .{
+                        .{ .type = .u128, .kind = .{ .reg_pair = .{ .rax, .rdx } } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0q0, .lea(.src0q), ._, ._ },
+                        .{ ._, ._, .mov, .tmp0q1, .lead(.src0q, 8), ._, ._ },
+                        .{ .@"0:", .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                        .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                    } },
+                } }) catch |err| switch (err) {
+                    error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
+                        @tagName(air_tag),
+                        ptr_ty.fmt(zcu),
+                        ops[0].tracking(cg),
+                        ops[1].tracking(cg),
+                    }),
+                    else => |e| return e,
+                };
+                for (ops) |op| try op.die(cg);
+            },
+            .atomic_store_seq_cst => |air_tag| {
+                const bin_op = air_datas[@backingInt(inst)].bin_op;
+                const ptr_ty = cg.typeOf(bin_op.lhs);
+                var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+                cg.select(&.{}, &.{}, &ops, comptime &.{ .{
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._g, .xch, .lea(.src0b), .src1b, ._, ._ },
+                    } },
+                }, .{
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .word }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._g, .xch, .lea(.src0w), .src1w, ._, ._ },
+                    } },
+                }, .{
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .dword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._g, .xch, .lea(.src0d), .src1d, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", null, null, null },
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .qword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                    },
+                    .each = .{ .once = &.{
+                        .{ ._, ._g, .xch, .lea(.src0q), .src1q, ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .avx, null, null, null },
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .to_sse, .none } },
+                    },
+                    .extra_temps = .{
+                        .{ .type = .u32, .kind = .mem },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, .v_dqa, .mov, .lea(.src0x), .src1x, ._, ._ },
+                        .{ ._, .@"lock _", .@"or", .tmp0d, .si(0), ._, ._ },
+                    } },
+                }, .{
+                    .required_features = .{ .@"64bit", .cx16, null, null },
+                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .xword }, .any },
+                    .patterns = &.{
+                        .{ .src = .{ .to_gpr, .{ .to_reg_pair = .{ .rbx, .rcx } }, .none } },
+                    },
+                    .extra_temps = .{
+                        .{ .type = .u128, .kind = .{ .reg_pair = .{ .rax, .rdx } } },
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                        .unused,
+                    },
+                    .clobbers = .{ .eflags = true },
+                    .each = .{ .once = &.{
+                        .{ ._, ._, .mov, .tmp0q0, .lea(.src0q), ._, ._ },
+                        .{ ._, ._, .mov, .tmp0q1, .lead(.src0q, 8), ._, ._ },
+                        .{ .@"0:", .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                        .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                    } },
+                } }) catch |err| switch (err) {
+                    error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
+                        @tagName(air_tag),
+                        ptr_ty.fmt(zcu),
+                        ops[0].tracking(cg),
+                        ops[1].tracking(cg),
+                    }),
+                    else => |e| return e,
+                };
+                for (ops) |op| try op.die(cg);
+            },
+            .atomic_rmw => |air_tag| {
+                const pl_op = air_datas[@backingInt(inst)].pl_op;
+                const extra = cg.air.extraData(Air.AtomicRmw, pl_op.payload).data;
+                const elem_ty = cg.typeOf(extra.operand);
+                var ops = try cg.tempsFromOperands(inst, .{ pl_op.operand, extra.operand });
+
+                const unused_direct = cg.liveness.isUnused(inst) and elem_ty.abiSize(zcu) <= 8 and switch (extra.op()) {
+                    .Xchg, .And, .Or, .Xor => true,
+                    .Add, .Sub => !elem_ty.isRuntimeFloat(),
+                    .Nand, .Min, .Max => false,
+                };
+                if (unused_direct) {
+                    cg.select(&.{}, &.{}, &ops, switch (extra.op()) {
+                        .Nand, .Min, .Max => unreachable,
+                        .Xchg => switch (extra.ordering()) {
+                            inline else => |ordering| comptime b: {
+                                const mnem: Mir.Inst.Tag, const fix: Mir.Inst.Fixes = switch (ordering) {
+                                    .seq_cst, .acq_rel => .{ .xch, ._g },
+                                    else => .{ .mov, ._ },
+                                };
+                                break :b &.{ .{
+                                    .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                                    .patterns = &.{
+                                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                    },
+                                    .each = .{ .once = &.{
+                                        .{ ._, fix, mnem, .lea(.src0b), .src1b, ._, ._ },
+                                    } },
+                                }, .{
+                                    .src_constraints = .{ .{ .int = .ptr }, .{ .int = .word }, .any },
+                                    .patterns = &.{
+                                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                    },
+                                    .each = .{ .once = &.{
+                                        .{ ._, fix, mnem, .lea(.src0w), .src1w, ._, ._ },
+                                    } },
+                                }, .{
+                                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .dword }, .any },
+                                    .patterns = &.{
+                                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                    },
+                                    .each = .{ .once = &.{
+                                        .{ ._, fix, mnem, .lea(.src0d), .src1d, ._, ._ },
+                                    } },
+                                }, .{
+                                    .required_features = .{ .@"64bit", null, null, null },
+                                    .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .qword }, .any },
+                                    .patterns = &.{
+                                        .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                    },
+                                    .each = .{ .once = &.{
+                                        .{ ._, fix, mnem, .lea(.src0q), .src1q, ._, ._ },
+                                    } },
+                                } };
+                            },
+                        },
+                        inline .Add, .Sub, .And, .Or, .Xor => |op| comptime b: {
+                            const mnem: Mir.Inst.Tag = switch (op) {
+                                .Add => .add,
+                                .Sub => .sub,
+                                .And => .@"and",
+                                .Or => .@"or",
+                                .Xor => .xor,
+                                else => unreachable,
+                            };
+                            break :b &.{ .{
+                                .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                                .patterns = &.{
+                                    .{ .src = .{ .to_gpr, .imm8, .none } },
+                                    .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                },
+                                .clobbers = .{ .eflags = true },
+                                .each = .{ .once = &.{
+                                    .{ ._, .@"lock _", mnem, .lea(.src0b), .src1b, ._, ._ },
+                                } },
+                            }, .{
+                                .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .word }, .any },
+                                .patterns = &.{
+                                    .{ .src = .{ .to_gpr, .imm16, .none } },
+                                    .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                },
+                                .clobbers = .{ .eflags = true },
+                                .each = .{ .once = &.{
+                                    .{ ._, .@"lock _", mnem, .lea(.src0w), .src1w, ._, ._ },
+                                } },
+                            }, .{
+                                .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .dword }, .any },
+                                .patterns = &.{
+                                    .{ .src = .{ .to_gpr, .imm32, .none } },
+                                    .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                },
+                                .clobbers = .{ .eflags = true },
+                                .each = .{ .once = &.{
+                                    .{ ._, .@"lock _", mnem, .lea(.src0d), .src1d, ._, ._ },
+                                } },
+                            }, .{
+                                .required_features = .{ .@"64bit", null, null, null },
+                                .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .qword }, .any },
+                                .patterns = &.{
+                                    .{ .src = .{ .to_gpr, .simm32, .none } },
+                                    .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                                },
+                                .clobbers = .{ .eflags = true },
+                                .each = .{ .once = &.{
+                                    .{ ._, .@"lock _", mnem, .lea(.src0q), .src1q, ._, ._ },
+                                } },
+                            } };
+                        },
+                    }) catch |err| switch (err) {
+                        error.SelectFailed => return cg.fail("failed to select {s} {t} {t} {f} {f} {f}", .{
+                            @tagName(air_tag),
+                            extra.op(),
+                            extra.ordering(),
+                            elem_ty.fmt(zcu),
+                            ops[0].tracking(cg),
+                            ops[1].tracking(cg),
+                        }),
+                        else => |e| return e,
+                    };
+                    for (ops) |op| try op.die(cg);
+                } else {
+                    var res: [1]Temp = undefined;
+                    cg.select(&res, &.{elem_ty}, &ops, switch (extra.op()) {
+                        .Xchg => comptime &.{ .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .each = .{ .once = &.{
+                                .{ ._, ._g, .xch, .lea(.src0b), .src1b, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .each = .{ .once = &.{
+                                .{ ._, ._g, .xch, .lea(.src0w), .src1w, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .each = .{ .once = &.{
+                                .{ ._, ._g, .xch, .lea(.src0d), .src1d, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .each = .{ .once = &.{
+                                .{ ._, ._g, .xch, .lea(.src0q), .src1q, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int_or_float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .{ .to_reg_pair = .{ .rbx, .rcx } }, .none } },
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        } },
+                        inline .Add, .Sub => |op| comptime &.{ .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                else => unreachable,
+                                .Add => &.{
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0b), .src1b, ._, ._ },
+                                },
+                                .Sub => &.{
+                                    .{ ._, ._, .neg, .src1b, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0b), .src1b, ._, ._ },
+                                },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                else => unreachable,
+                                .Add => &.{
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0w), .src1w, ._, ._ },
+                                },
+                                .Sub => &.{
+                                    .{ ._, ._, .neg, .src1d, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0w), .src1w, ._, ._ },
+                                },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                else => unreachable,
+                                .Add => &.{
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0d), .src1d, ._, ._ },
+                                },
+                                .Sub => &.{
+                                    .{ ._, ._, .neg, .src1d, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0d), .src1d, ._, ._ },
+                                },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mut_gpr, .none } },
+                            },
+                            .dst_temps = .{ .{ .ref = .src1 }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                else => unreachable,
+                                .Add => &.{
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0q), .src1q, ._, ._ },
+                                },
+                                .Sub => &.{
+                                    .{ ._, ._, .neg, .src1q, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .xadd, .lea(.src0q), .src1q, ._, ._ },
+                                },
+                            } },
+                        }, .{
+                            .required_features = .{ .f16c, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .movzx, .dst0d, .lea(.src0w), ._, ._ },
+                                .{ ._, .v_ps, .cvtph2, .tmp1x, .src1q, ._, ._ },
+                                .{ .@"0:", .v_d, .mov, .tmp0x, .dst0d, ._, ._ },
+                                .{ ._, .v_ps, .cvtph2, .tmp0x, .tmp0q, ._, ._ },
+                                .{ ._, .v_ss, switch (op) {
+                                    .Add => .add,
+                                    .Sub => .sub,
+                                    else => unreachable,
+                                }, .tmp0x, .tmp0x, .tmp1d, ._ },
+                                .{ ._, .v_, .cvtps2ph, .tmp0q, .tmp0x, .rm(.{}), ._ },
+                                .{ ._, .v_d, .mov, .tmp2d, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp2w, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .avx, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", .v_d, .mov, .tmp0x, .dst0d, ._, ._ },
+                                .{ ._, .v_ss, switch (op) {
+                                    .Add => .add,
+                                    .Sub => .sub,
+                                    else => unreachable,
+                                }, .tmp0x, .tmp0x, .src1d, ._ },
+                                .{ ._, .v_d, .mov, .tmp1d, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp1d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse2, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", ._d, .mov, .tmp0x, .dst0d, ._, ._ },
+                                .{ ._, ._ss, switch (op) {
+                                    .Add => .add,
+                                    .Sub => .sub,
+                                    else => unreachable,
+                                }, .tmp0x, .src1d, ._, ._ },
+                                .{ ._, ._d, .mov, .tmp1d, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp1d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .avx, .@"64bit", null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", .v_q, .mov, .tmp0x, .dst0q, ._, ._ },
+                                .{ ._, .v_sd, switch (op) {
+                                    .Add => .add,
+                                    .Sub => .sub,
+                                    else => unreachable,
+                                }, .tmp0x, .tmp0x, .src1q, ._ },
+                                .{ ._, .v_q, .mov, .tmp1q, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp1q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse2, .@"64bit", null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", ._q, .mov, .tmp0x, .dst0q, ._, ._ },
+                                .{ ._, ._sd, switch (op) {
+                                    .Add => .add,
+                                    .Sub => .sub,
+                                    else => unreachable,
+                                }, .tmp0x, .src1q, ._, ._ },
+                                .{ ._, ._q, .mov, .tmp1q, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp1q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .u128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                .{ ._, ._, switch (op) {
+                                    .Add => .add,
+                                    .Sub => .sub,
+                                    else => unreachable,
+                                }, .tmp0q0, .src1q0, ._, ._ },
+                                .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                .{ ._, ._, switch (op) {
+                                    .Add => .adc,
+                                    .Sub => .sbb,
+                                    else => unreachable,
+                                }, .tmp0q1, .src1q1, ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_cc_abi = .sysv64,
+                            .required_features = .{ .@"64bit", .cx16, .avx, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Add => "__addtf3",
+                                    .Sub => "__subtf3",
+                                    else => unreachable,
+                                } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .mem(.tmp2q), .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .memd(.tmp2q, 8), .dst0q1, ._, ._ },
+                                .{ ._, .v_dqa, .mov, .tmp0x, .mem(.tmp2x), ._, ._ },
+                                .{ ._, .v_dqa, .mov, .tmp1x, .mem(.src1x), ._, ._ },
+                                .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                                .{ ._, .v_dqa, .mov, .mem(.tmp3x), .tmp0x, ._, ._ },
+                                .{ ._, ._, .mov, .dst0q0, .mem(.tmp2q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .memd(.tmp2q, 8), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q0, .mem(.tmp3q), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q1, .memd(.tmp3q, 8), ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_cc_abi = .sysv64,
+                            .required_features = .{ .@"64bit", .cx16, .sse2, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Add => "__addtf3",
+                                    .Sub => "__subtf3",
+                                    else => unreachable,
+                                } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .mem(.tmp2q), .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .memd(.tmp2q, 8), .dst0q1, ._, ._ },
+                                .{ ._, ._dqa, .mov, .tmp0x, .mem(.tmp2x), ._, ._ },
+                                .{ ._, ._dqa, .mov, .tmp1x, .mem(.src1x), ._, ._ },
+                                .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                                .{ ._, ._dqa, .mov, .mem(.tmp3x), .tmp0x, ._, ._ },
+                                .{ ._, ._, .mov, .dst0q0, .mem(.tmp2q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .memd(.tmp2q, 8), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q0, .mem(.tmp3q), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q1, .memd(.tmp3q, 8), ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_cc_abi = .win64,
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                                .{ .type = .u64, .kind = .{ .reg = .rbx } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Add => "__addtf3",
+                                    .Sub => "__subtf3",
+                                    else => unreachable,
+                                } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .mem(.tmp0q), .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .memd(.tmp0q, 8), .dst0q1, ._, ._ },
+                                .{ ._, ._, .lea, .tmp2p, .mem(.tmp1), ._, ._ },
+                                .{ ._, ._, .lea, .tmp3p, .mem(.tmp0), ._, ._ },
+                                .{ ._, ._, .lea, .tmp4p, .mem(.src1), ._, ._ },
+                                .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
+                                .{ ._, ._, .mov, .dst0q0, .mem(.tmp0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .memd(.tmp0q, 8), ._, ._ },
+                                .{ ._, ._, .mov, .tmp5q, .mem(.tmp1q), ._, ._ },
+                                .{ ._, ._, .mov, .tmp2q, .memd(.tmp1q, 8), ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        } },
+                        inline .And, .Nand, .Or, .Xor => |op| comptime &.{ .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .byte }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .imm8, .none } },
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                else => unreachable,
+                                .And => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0b), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0b, .src1b, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .tmp0b, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Nand => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0b), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0b, .src1b, ._, ._ },
+                                    .{ ._, ._, .not, .tmp0b, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .tmp0b, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Or => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0b), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"or", .tmp0b, .src1b, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .tmp0b, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Xor => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0b), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .xor, .tmp0b, .src1b, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .tmp0b, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .imm16, .none } },
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                else => unreachable,
+                                .And => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0w), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp0w, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Nand => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0w), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, ._, .not, .tmp0d, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp0w, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Or => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0w), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"or", .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp0w, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Xor => &.{
+                                    .{ ._, ._, .movzx, .dst0d, .lea(.src0w), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .xor, .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp0w, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .imm32, .none } },
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                .And => &.{
+                                    .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp0d, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Nand => &.{
+                                    .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, ._, .not, .tmp0d, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp0d, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Or => &.{
+                                    .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .@"or", .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp0d, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Xor => &.{
+                                    .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                    .{ ._, ._, .xor, .tmp0d, .src1d, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp0d, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                else => unreachable,
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .simm32, .none } },
+                                .{ .src = .{ .to_gpr, .mem, .none } },
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                .And => &.{
+                                    .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q, .dst0q, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0q, .src1q, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp0q, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Nand => &.{
+                                    .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q, .dst0q, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0q, .src1q, ._, ._ },
+                                    .{ ._, ._, .not, .tmp0q, ._, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp0q, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Or => &.{
+                                    .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q, .dst0q, ._, ._ },
+                                    .{ ._, ._, .@"or", .tmp0q, .src1q, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp0q, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Xor => &.{
+                                    .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q, .dst0q, ._, ._ },
+                                    .{ ._, ._, .xor, .tmp0q, .src1q, ._, ._ },
+                                    .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp0q, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                else => unreachable,
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .int = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .u128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = switch (op) {
+                                .And => &.{
+                                    .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                    .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0q0, .src1q0, ._, ._ },
+                                    .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0q1, .src1q1, ._, ._ },
+                                    .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Nand => &.{
+                                    .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                    .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0q0, .src1q0, ._, ._ },
+                                    .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                    .{ ._, ._, .@"and", .tmp0q1, .src1q1, ._, ._ },
+                                    .{ ._, ._, .not, .tmp0q0, ._, ._, ._ },
+                                    .{ ._, ._, .not, .tmp0q1, ._, ._, ._ },
+                                    .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Or => &.{
+                                    .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                    .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                    .{ ._, ._, .@"or", .tmp0q0, .src1q0, ._, ._ },
+                                    .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                    .{ ._, ._, .@"or", .tmp0q1, .src1q1, ._, ._ },
+                                    .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                .Xor => &.{
+                                    .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                    .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                    .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                    .{ ._, ._, .xor, .tmp0q0, .src1q0, ._, ._ },
+                                    .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                    .{ ._, ._, .xor, .tmp0q1, .src1q1, ._, ._ },
+                                    .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                    .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                                },
+                                else => unreachable,
+                            } },
+                        } },
+                        inline .Min, .Max => |op| comptime &.{ .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .signed_int = .byte }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0b, .lea(.src0b), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0b, .dst0b, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0b, .src1b, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._g,
+                                    .Max => ._l,
+                                    else => unreachable,
+                                }, .cmov, .tmp0w, .src1w, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .tmp0b, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .unsigned_int = .byte }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0b, .lea(.src0b), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0b, .dst0b, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0b, .src1b, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._a,
+                                    .Max => ._b,
+                                    else => unreachable,
+                                }, .cmov, .tmp0w, .src1w, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0b), .tmp0b, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .signed_int = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0w, .lea(.src0w), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0w, .dst0w, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0w, .src1w, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._g,
+                                    .Max => ._l,
+                                    else => unreachable,
+                                }, .cmov, .tmp0w, .src1w, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp0w, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .unsigned_int = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0w, .lea(.src0w), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0w, .dst0w, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0w, .src1w, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._a,
+                                    .Max => ._b,
+                                    else => unreachable,
+                                }, .cmov, .tmp0w, .src1w, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp0w, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .signed_int = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0d, .src1d, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._g,
+                                    .Max => ._l,
+                                    else => unreachable,
+                                }, .cmov, .tmp0d, .src1d, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp0d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .unsigned_int = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0d, .dst0d, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0d, .src1d, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._a,
+                                    .Max => ._b,
+                                    else => unreachable,
+                                }, .cmov, .tmp0d, .src1d, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp0d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .signed_int = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0q, .dst0q, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0q, .src1q, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._g,
+                                    .Max => ._l,
+                                    else => unreachable,
+                                }, .cmov, .tmp0q, .src1q, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp0q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .unsigned_int = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_gpr, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0q, .dst0q, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0q, .src1q, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._a,
+                                    .Max => ._b,
+                                    else => unreachable,
+                                }, .cmov, .tmp0q, .src1q, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp0q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .avx, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .f16, .kind = .{ .rc = .general_purpose } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Min => "__fminh",
+                                    .Max => "__fmaxh",
+                                    else => unreachable,
+                                } } },
+                                .{ .type = .f16, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0w, .lea(.src0w), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp2w, .dst0w, ._, ._ },
+                                .{ ._, .vp_, .xor, .tmp0x, .tmp0x, .tmp0x, ._ },
+                                .{ ._, .vp_, .xor, .tmp1x, .tmp1x, .tmp1x, ._ },
+                                .{ ._, .vp_w, .insr, .tmp0x, .tmp0x, .dst0d, .ui(0) },
+                                .{ ._, .vp_w, .insr, .tmp1x, .tmp1x, .src1w, .ui(0) },
+                                .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                                .{ ._, .vp_w, .extr, .tmp4d, .tmp0x, .ui(0), ._ },
+                                .{ ._, ._, .mov, .dst0w, .tmp2w, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp4w, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse2, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .word }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .f16, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .f16, .kind = .{ .rc = .general_purpose } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Min => "__fminh",
+                                    .Max => "__fmaxh",
+                                    else => unreachable,
+                                } } },
+                                .{ .type = .f16, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0w, .lea(.src0w), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp2w, .dst0w, ._, ._ },
+                                .{ ._, .p_, .xor, .tmp0x, .tmp0x, ._, ._ },
+                                .{ ._, .p_, .xor, .tmp1x, .tmp1x, ._, ._ },
+                                .{ ._, .p_w, .insr, .tmp0x, .dst0d, .ui(0), ._ },
+                                .{ ._, .p_w, .insr, .tmp1x, .src1w, .ui(0), ._ },
+                                .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                                .{ ._, .p_w, .extr, .tmp4d, .tmp0x, .ui(0), ._ },
+                                .{ ._, ._, .mov, .dst0w, .tmp2w, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0w), .tmp4w, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .avx, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", .v_d, .mov, .tmp0x, .dst0d, ._, ._ },
+                                .{ ._, .v_ss, switch (op) {
+                                    .Min => .min,
+                                    .Max => .max,
+                                    else => unreachable,
+                                }, .tmp1x, .src1x, .tmp0d, ._ },
+                                .{ ._, .v_ss, .cmp, .tmp0x, .tmp0x, .tmp0d, .vp(.unord) },
+                                .{ ._, .v_ps, .blendv, .tmp1x, .tmp1x, .src1x, .tmp0x },
+                                .{ ._, .v_d, .mov, .tmp2d, .tmp1x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp2d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse4_1, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f32, .kind = .{ .reg = .xmm0 } },
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", ._d, .mov, .tmp0x, .dst0d, ._, ._ },
+                                .{ ._, ._ps, .mova, .tmp1x, .src1x, ._, ._ },
+                                .{ ._, ._ss, switch (op) {
+                                    .Min => .min,
+                                    .Max => .max,
+                                    else => unreachable,
+                                }, .tmp1x, .tmp0d, ._, ._ },
+                                .{ ._, ._ss, .cmp, .tmp0x, .tmp0d, .sp(.unord), ._ },
+                                .{ ._, ._ps, .blendv, .tmp1x, .src1x, .tmp0x, ._ },
+                                .{ ._, ._d, .mov, .tmp2d, .tmp1x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp2d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse2, null, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .dword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .f32, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0d, .lea(.src0d), ._, ._ },
+                                .{ .@"0:", ._d, .mov, .tmp0x, .dst0d, ._, ._ },
+                                .{ ._, ._ps, .mova, .tmp1x, .src1x, ._, ._ },
+                                .{ ._, ._ss, switch (op) {
+                                    .Min => .min,
+                                    .Max => .max,
+                                    else => unreachable,
+                                }, .tmp1x, .tmp0d, ._, ._ },
+                                .{ ._, ._ss, .cmp, .tmp0x, .tmp0d, .sp(.ord), ._ },
+                                .{ ._, ._ps, .@"and", .tmp1x, .tmp0x, ._, ._ },
+                                .{ ._, ._ps, .andn, .tmp0x, .src1x, ._, ._ },
+                                .{ ._, ._ps, .@"or", .tmp0x, .tmp1x, ._, ._ },
+                                .{ ._, ._d, .mov, .tmp2d, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0d), .tmp2d, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .avx, .@"64bit", null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", .v_q, .mov, .tmp0x, .dst0q, ._, ._ },
+                                .{ ._, .v_sd, switch (op) {
+                                    .Min => .min,
+                                    .Max => .max,
+                                    else => unreachable,
+                                }, .tmp1x, .src1x, .tmp0q, ._ },
+                                .{ ._, .v_sd, .cmp, .tmp0x, .tmp0x, .tmp0q, .vp(.unord) },
+                                .{ ._, .v_pd, .blendv, .tmp1x, .tmp1x, .src1x, .tmp0x },
+                                .{ ._, .v_q, .mov, .tmp2q, .tmp1x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp2q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse4_1, .@"64bit", null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f64, .kind = .{ .reg = .xmm0 } },
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", ._q, .mov, .tmp0x, .dst0q, ._, ._ },
+                                .{ ._, ._pd, .mova, .tmp1x, .src1x, ._, ._ },
+                                .{ ._, ._sd, switch (op) {
+                                    .Min => .min,
+                                    .Max => .max,
+                                    else => unreachable,
+                                }, .tmp1x, .tmp0q, ._, ._ },
+                                .{ ._, ._sd, .cmp, .tmp0x, .tmp0q, .sp(.unord), ._ },
+                                .{ ._, ._pd, .blendv, .tmp1x, .src1x, .tmp0x, ._ },
+                                .{ ._, ._q, .mov, .tmp2q, .tmp1x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp2q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .sse2, .@"64bit", null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .qword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_sse, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .f64, .kind = .{ .rc = .sse } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg = .rax }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q, .lea(.src0q), ._, ._ },
+                                .{ .@"0:", ._q, .mov, .tmp0x, .dst0q, ._, ._ },
+                                .{ ._, ._pd, .mova, .tmp1x, .src1x, ._, ._ },
+                                .{ ._, ._sd, switch (op) {
+                                    .Min => .min,
+                                    .Max => .max,
+                                    else => unreachable,
+                                }, .tmp1x, .tmp0q, ._, ._ },
+                                .{ ._, ._sd, .cmp, .tmp0x, .tmp0q, .sp(.ord), ._ },
+                                .{ ._, ._pd, .@"and", .tmp1x, .tmp0x, ._, ._ },
+                                .{ ._, ._pd, .andn, .tmp0x, .src1x, ._, ._ },
+                                .{ ._, ._pd, .@"or", .tmp0x, .tmp1x, ._, ._ },
+                                .{ ._, ._q, .mov, .tmp2q, .tmp0x, ._, ._ },
+                                .{ ._, .@"lock _", .cmpxchg, .lea(.src0q), .tmp2q, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .signed_int = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .u128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                .{ ._, ._, .mov, .tmp1q, .tmp0q1, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0q0, .src1q0, ._, ._ },
+                                .{ ._, ._, .sbb, .tmp1q, .src1q1, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._ge,
+                                    .Max => ._l,
+                                    else => unreachable,
+                                }, .cmov, .tmp0q0, .src1q0, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._ge,
+                                    .Max => ._l,
+                                    else => unreachable,
+                                }, .cmov, .tmp0q1, .src1q1, ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .unsigned_int = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .extra_temps = .{
+                                .{ .type = .u128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .tmp0q0, .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .tmp0q1, .dst0q1, ._, ._ },
+                                .{ ._, ._, .mov, .tmp1q, .tmp0q1, ._, ._ },
+                                .{ ._, ._, .cmp, .tmp0q0, .src1q0, ._, ._ },
+                                .{ ._, ._, .sbb, .tmp1q, .src1q1, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._ae,
+                                    .Max => ._b,
+                                    else => unreachable,
+                                }, .cmov, .tmp0q0, .src1q0, ._, ._ },
+                                .{ ._, switch (op) {
+                                    .Min => ._ae,
+                                    .Max => ._b,
+                                    else => unreachable,
+                                }, .cmov, .tmp0q1, .src1q1, ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_cc_abi = .sysv64,
+                            .required_features = .{ .@"64bit", .cx16, .avx, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Min => "fminf128",
+                                    .Max => "fmaxf128",
+                                    else => unreachable,
+                                } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .mem(.tmp2q), .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .memd(.tmp2q, 8), .dst0q1, ._, ._ },
+                                .{ ._, .v_dqa, .mov, .tmp0x, .mem(.tmp2x), ._, ._ },
+                                .{ ._, .v_dqa, .mov, .tmp1x, .mem(.src1x), ._, ._ },
+                                .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                                .{ ._, .v_dqa, .mov, .mem(.tmp3x), .tmp0x, ._, ._ },
+                                .{ ._, ._, .mov, .dst0q0, .mem(.tmp2q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .memd(.tmp2q, 8), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q0, .mem(.tmp3q), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q1, .memd(.tmp3q, 8), ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_cc_abi = .sysv64,
+                            .required_features = .{ .@"64bit", .cx16, .sse2, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .f128, .kind = .{ .param_sse = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .{ .reg_pair = .{ .rbx, .rcx } } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Min => "fminf128",
+                                    .Max => "fmaxf128",
+                                    else => unreachable,
+                                } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .mem(.tmp2q), .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .memd(.tmp2q, 8), .dst0q1, ._, ._ },
+                                .{ ._, ._dqa, .mov, .tmp0x, .mem(.tmp2x), ._, ._ },
+                                .{ ._, ._dqa, .mov, .tmp1x, .mem(.src1x), ._, ._ },
+                                .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
+                                .{ ._, ._dqa, .mov, .mem(.tmp3x), .tmp0x, ._, ._ },
+                                .{ ._, ._, .mov, .dst0q0, .mem(.tmp2q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .memd(.tmp2q, 8), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q0, .mem(.tmp3q), ._, ._ },
+                                .{ ._, ._, .mov, .tmp4q1, .memd(.tmp3q, 8), ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        }, .{
+                            .required_cc_abi = .win64,
+                            .required_features = .{ .@"64bit", .cx16, null, null },
+                            .src_constraints = .{ .{ .int = .ptr }, .{ .float = .xword }, .any },
+                            .patterns = &.{
+                                .{ .src = .{ .to_gpr, .to_mem, .none } },
+                            },
+                            .call_frame = .{ .alignment = .@"16" },
+                            .extra_temps = .{
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .f128, .kind = .mem },
+                                .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
+                                .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
+                                .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                                .{ .type = .u64, .kind = .{ .reg = .rbx } },
+                                .{ .type = .usize, .kind = .{ .extern_func = switch (op) {
+                                    .Min => "fminf128",
+                                    .Max => "fmaxf128",
+                                    else => unreachable,
+                                } } },
+                                .unused,
+                                .unused,
+                                .unused,
+                                .unused,
+                            },
+                            .dst_temps = .{ .{ .reg_pair = .{ .rax, .rdx } }, .unused },
+                            .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
+                            .each = .{ .once = &.{
+                                .{ ._, ._, .mov, .dst0q0, .lea(.src0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .lead(.src0q, 8), ._, ._ },
+                                .{ .@"0:", ._, .mov, .mem(.tmp0q), .dst0q0, ._, ._ },
+                                .{ ._, ._, .mov, .memd(.tmp0q, 8), .dst0q1, ._, ._ },
+                                .{ ._, ._, .lea, .tmp2p, .mem(.tmp1), ._, ._ },
+                                .{ ._, ._, .lea, .tmp3p, .mem(.tmp0), ._, ._ },
+                                .{ ._, ._, .lea, .tmp4p, .mem(.src1), ._, ._ },
+                                .{ ._, ._, .call, .tmp6d, ._, ._, ._ },
+                                .{ ._, ._, .mov, .dst0q0, .mem(.tmp0q), ._, ._ },
+                                .{ ._, ._, .mov, .dst0q1, .memd(.tmp0q, 8), ._, ._ },
+                                .{ ._, ._, .mov, .tmp5q, .mem(.tmp1q), ._, ._ },
+                                .{ ._, ._, .mov, .tmp3q, .memd(.tmp1q, 8), ._, ._ },
+                                .{ ._, .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                                .{ ._, ._nz, .j, .@"0b", ._, ._, ._ },
+                            } },
+                        } },
+                    }) catch |err| switch (err) {
+                        error.SelectFailed => return cg.fail("failed to select {s} {t} {t}, {f} {f} {f}", .{
+                            @tagName(air_tag),
+                            extra.op(),
+                            extra.ordering(),
+                            elem_ty.fmt(zcu),
+                            ops[0].tracking(cg),
+                            ops[1].tracking(cg),
+                        }),
+                        else => |e| return e,
+                    };
+                    try res[0].finish(inst, &.{ pl_op.operand, extra.operand }, &ops, cg);
+                }
+            },
             .is_named_enum_value => |air_tag| {
                 const un_op = air_datas[@backingInt(inst)].un_op;
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
@@ -171294,7 +172663,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
-                if (res[0].tracking(cg).short != .register_pair) try ops[0].toPair(&res[0], cg);
+                if (res[0].tracking(cg).short != .register_pair) try ops[0].toPair(&res[0], .slice_const_u8_sentinel_0, cg);
                 try res[0].finish(inst, &.{un_op}, &ops, cg);
             },
             .error_name => |air_tag| {
@@ -171397,7 +172766,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     else => |e| return e,
                 };
                 const orig_res = res;
-                try res[0].toPair(&res[1], cg);
+                try res[0].toPair(&res[1], .slice_const_u8_sentinel_0, cg);
                 for (&ops) |*op| for (orig_res) |orig_r| {
                     if (op.index != orig_r.index) continue;
                     op.* = res[0];
@@ -171540,7 +172909,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     }
                                 }
                             },
-                            .@"packed" => unreachable,
+                            .@"bitpack" => unreachable,
                         }
                     },
                     .tuple_type => |tuple_type| {
@@ -172590,7 +173959,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse, .x87, null, null },
+                    .required_features = .{ .sse, .@"387", null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -172659,7 +174028,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
-                    .required_features = .{ .sse, .x87, null, null },
+                    .required_features = .{ .sse, .@"387", null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .tbyte } },
@@ -172770,7 +174139,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
                     .src_constraints = .{
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .scalar_float = .{ .of = .xword, .is = .xword } },
@@ -172784,6 +174152,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 3, .at = 3 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmaf128" } },
                         .unused,
                         .unused,
@@ -172791,15 +174160,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .unused,
                         .unused,
                         .unused,
-                        .unused,
                     },
-                    .dst_temps = .{ .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } }, .unused },
+                    .dst_temps = .{ .mem, .unused },
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0p, .mem(.src0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1p, .mem(.src1), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .mem(.src2), ._, ._ },
-                        .{ ._, ._, .call, .tmp3d, ._, ._, ._ },
+                        .{ ._, ._, .lea, .tmp0p, .mem(.dst0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1p, .mem(.src0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .mem(.src1), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .mem(.src2), ._, ._ },
+                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
                     } },
                 }, .{
                     .required_cc_abi = .sysv64,
@@ -172914,7 +174283,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } },
                 }, .{
                     .required_cc_abi = .win64,
-                    .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
                         .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
@@ -172929,8 +174297,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
                         .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
+                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 3, .at = 3 } } },
                         .{ .type = .usize, .kind = .{ .extern_func = "fmaf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
                         .unused,
                         .unused,
                         .unused,
@@ -172941,85 +174309,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp3p, .memi(.src2, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                        .{ ._, .v_dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse2, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .to_mem } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmaf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp3p, .memi(.src2, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                        .{ ._, ._dqa, .mov, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
-                        .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
-                        .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
-                    } },
-                }, .{
-                    .required_cc_abi = .win64,
-                    .required_features = .{ .sse, null, null, null },
-                    .src_constraints = .{
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                        .{ .multiple_scalar_float = .{ .of = .xword, .is = .xword } },
-                    },
-                    .patterns = &.{
-                        .{ .src = .{ .to_mem, .to_mem, .to_mem } },
-                    },
-                    .call_frame = .{ .alignment = .@"16" },
-                    .extra_temps = .{
-                        .{ .type = .u32, .kind = .{ .rc = .general_purpose } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 1, .at = 1 } } },
-                        .{ .type = .usize, .kind = .{ .param_gpr = .{ .cc = .ccc, .after = 2, .at = 2 } } },
-                        .{ .type = .usize, .kind = .{ .extern_func = "fmaf128" } },
-                        .{ .type = .f128, .kind = .{ .ret_sse = .{ .cc = .ccc, .after = 0, .at = 0 } } },
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                        .unused,
-                    },
-                    .dst_temps = .{ .mem, .unused },
-                    .clobbers = .{ .eflags = true, .caller_preserved = .ccc },
-                    .each = .{ .once = &.{
-                        .{ ._, ._, .mov, .tmp0d, .sia(-16, .src0, .add_unaligned_size), ._, ._ },
-                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.src0, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp2p, .memi(.src1, .tmp0), ._, ._ },
-                        .{ ._, ._, .lea, .tmp3p, .memi(.src2, .tmp0), ._, ._ },
-                        .{ ._, ._, .call, .tmp4d, ._, ._, ._ },
-                        .{ ._, ._ps, .mova, .memi(.dst0x, .tmp0), .tmp5x, ._, ._ },
+                        .{ .@"0:", ._, .lea, .tmp1p, .memi(.dst0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp2p, .memi(.src0, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp3p, .memi(.src1, .tmp0), ._, ._ },
+                        .{ ._, ._, .lea, .tmp4p, .memi(.src2, .tmp0), ._, ._ },
+                        .{ ._, ._, .call, .tmp5d, ._, ._, ._ },
                         .{ ._, ._, .sub, .tmp0d, .si(16), ._, ._ },
                         .{ ._, ._ae, .j, .@"0b", ._, ._, ._ },
                     } },
@@ -173164,7 +174458,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .save_err_return_trace_index => {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const agg_ty = ty_pl.ty;
-                assert(agg_ty.containerLayout(zcu) != .@"packed");
+                assert(agg_ty.containerLayout(zcu) != .@"bitpack");
                 var ert: Temp = .{ .index = err_ret_trace_index };
                 var res = try ert.load(.usize, .{ .disp = @intCast(agg_ty.structFieldOffset(ty_pl.payload, zcu)) }, cg);
                 try ert.die(cg);
@@ -173176,7 +174470,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const is_threadlocal = zcu.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal";
 
                 if (is_threadlocal) switch (cg.target.ofmt) {
-                    .elf => if (cg.mod.pic) {
+                    .elf => if (zcu.comp.config.pic) {
                         // LD model: `__tls_get_addr` uses the standard ABI
                         try cg.spillEflagsIfOccupied();
                         try cg.spillRegisters(abi.getCallerPreservedRegs(.x86_64_sysv));
@@ -173889,7 +175183,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
             for (0..tag_names.len) |tag_index| {
                 var enum_temp = try cg.tempInit(enum_ty, if (enum_ty.abiSize(zcu) <= @as(u4, switch (cg.target.cpu.arch) {
                     else => unreachable,
-                    .x86 => 4,
+                    .x86, .x86c16 => 4,
                     .x86_64 => 8,
                 })) .{ .register = param_reg } else .{ .indirect = .{ .reg = param_reg } });
 
@@ -173981,7 +175275,10 @@ fn getValue(self: *CodeGen, value: MCValue, inst: ?Air.Inst.Index) !void {
     for (value.getRegs()) |reg| try self.register_manager.getReg(reg, inst);
     switch (value) {
         else => {},
-        .eflags, .register_overflow => self.eflags_inst = inst,
+        .eflags,
+        .register_overflow,
+        .register_pair_overflow,
+        => self.eflags_inst = inst,
     }
 }
 
@@ -174007,6 +175304,10 @@ fn freeValue(self: *CodeGen, value: MCValue, comptime opts: FreeOptions) !void {
         .register_offset, .indirect => |reg_off| try self.freeReg(reg_off.reg, opts),
         .register_overflow => |reg_ov| {
             try self.freeReg(reg_ov.reg, opts);
+            self.eflags_inst = null;
+        },
+        .register_pair_overflow => |rpo| {
+            for (rpo.pair) |r| try self.freeReg(r, opts);
             self.eflags_inst = null;
         },
         .register_mask => |reg_mask| try self.freeReg(reg_mask.reg, opts),
@@ -174046,7 +175347,7 @@ fn finishAir(
 ) !void {
     const tomb_bits = self.liveness.getTombBits(inst);
     for (0.., operands) |op_index, op| {
-        if (tomb_bits & @as(Air.Liveness.Bpi, 1) << @intCast(op_index) == 0) continue;
+        if (tomb_bits & (@as(Air.Liveness.Bpi, 1) << @intCast(op_index)) == 0) continue;
         if (self.reused_operands.isSet(op_index)) continue;
         try self.processDeath(op.toIndexAllowNone() orelse continue, .{});
     }
@@ -174551,7 +175852,12 @@ fn reuseOperandAdvanced(
         return false;
 
     switch (mcv) {
-        .register, .register_pair, .register_overflow, .register_mask => for (mcv.getRegs()) |reg| {
+        .register,
+        .register_pair,
+        .register_overflow,
+        .register_pair_overflow,
+        .register_mask,
+        => for (mcv.getRegs()) |reg| {
             // If it's in the registers table, need to associate the register(s) with the
             // new instruction.
             if (maybe_tracked_inst) |tracked_inst| {
@@ -174566,7 +175872,10 @@ fn reuseOperandAdvanced(
         else => return false,
     }
     switch (mcv) {
-        .eflags, .register_overflow => self.eflags_inst = maybe_tracked_inst,
+        .eflags,
+        .register_overflow,
+        .register_pair_overflow,
+        => self.eflags_inst = maybe_tracked_inst,
         else => {},
     }
 
@@ -174593,6 +175902,7 @@ fn load(self: *CodeGen, dst_mcv: MCValue, ptr_ty: Type, ptr_mcv: MCValue) InnerE
         .register_triple,
         .register_quadruple,
         .register_overflow,
+        .register_pair_overflow,
         .register_mask,
         .indirect_load_frame,
         .indirect_mask,
@@ -174652,6 +175962,7 @@ fn store(
         .register_triple,
         .register_quadruple,
         .register_overflow,
+        .register_pair_overflow,
         .register_mask,
         .indirect_load_frame,
         .indirect_mask,
@@ -174703,6 +176014,7 @@ fn genUnOpMir(self: *CodeGen, mir_tag: Mir.Inst.FixedTag, dst_ty: Type, dst_mcv:
         .register_offset,
         .eflags,
         .register_overflow,
+        .register_pair_overflow,
         .register_mask,
         .indirect_load_frame,
         .indirect_mask,
@@ -175399,6 +176711,7 @@ fn genBinOpMir(
         .immediate,
         .eflags,
         .register_overflow,
+        .register_pair_overflow,
         .register_mask,
         .lea_frame,
         .lea_nav,
@@ -175447,6 +176760,7 @@ fn genBinOpMir(
                     .dead,
                     .undef,
                     .register_overflow,
+                    .register_pair_overflow,
                     .register_mask,
                     .indirect_load_frame,
                     .indirect_mask,
@@ -175625,6 +176939,7 @@ fn genBinOpMir(
                 .dead,
                 .undef,
                 .register_overflow,
+                .register_pair_overflow,
                 .register_mask,
                 .indirect_load_frame,
                 .indirect_mask,
@@ -175735,6 +177050,7 @@ fn genBinOpMir(
                     .dead,
                     .undef,
                     .register_overflow,
+                    .register_pair_overflow,
                     .register_mask,
                     .indirect_load_frame,
                     .indirect_mask,
@@ -176329,7 +177645,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
     // We need a properly aligned and sized call frame to be able to call this function.
     {
         const needed_call_frame: FrameAlloc = .init(.{
-            .size = call_info.stack_byte_count,
+            .size = call_info.stack_align.forward(call_info.stack_byte_count),
             .alignment = call_info.stack_align,
         });
         const frame_allocs_slice = cg.frame_allocs.slice();
@@ -176472,7 +177788,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                             .scale = .@"8",
                             .disp = @as(i32, regs_frame_addr.info.frame_off) - 8 * param_reg_len,
                         } },
-                    });
+                    }, .none);
                 } else {
                     const elem_reg =
                         try cg.register_manager.allocReg(null, regSetForRegClass(elem_rc));
@@ -176673,7 +177989,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             ) |dst_reg, elem_index| if (elem_ty.toIntern() == .bool_type) {
                 try cg.asmRegisterRegister(.{ ._, .xor }, dst_reg.to32(), dst_reg.to32());
                 try cg.asmMemoryImmediate(.{ ._, .bt }, src_mem, .u(elem_index));
-                try cg.asmSetccRegister(.c, dst_reg.to8());
+                try cg.asmSetccRegister(.c, dst_reg.to8(), .none);
             } else try strat.read(cg, dst_reg.toSize(elem_size, cg.target), .{
                 .base = src_mem.base,
                 .mod = .{ .rm = .{
@@ -176708,32 +178024,50 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         else => unreachable,
     };
 
+    const CallTarget = union(enum) {
+        nav: InternPool.Nav.Index,
+        reg: Register,
+        extern_func: Mir.NullTerminatedString,
+    };
+    const call_target: CallTarget = target: switch (info) {
+        .air => |callee| {
+            if (callee.toInterned()) |known_callee| known: {
+                const callee_key = ip.indexToKey(known_callee);
+                const nav = switch (switch (callee_key) {
+                    else => callee_key,
+                    .ptr => |ptr| if (ptr.byte_offset == 0) switch (ptr.base_addr) {
+                        .nav => |nav| ip.indexToKey(zcu.navValue(nav).toIntern()),
+                        else => callee_key,
+                    } else callee_key,
+                }) {
+                    .func => |func| func.owner_nav,
+                    .@"extern" => |@"extern"| @"extern".owner_nav,
+                    else => break :known,
+                };
+                break :target .{ .nav = nav };
+            }
+
+            assert(cg.typeOf(callee).zigTypeTag(zcu) == .pointer);
+            const scratch_reg = if (fn_info.is_var_args and fn_info.cc == .x86_64_sysv) scratch: {
+                const param_regs = abi.getCAbiIntParamRegs(fn_info.cc);
+                break :scratch if (call_info.gp_count < param_regs.len)
+                    param_regs[call_info.gp_count]
+                else
+                    .r10;
+            } else abi.getCAbiLinkerScratchReg(fn_info.cc);
+            try cg.genSetReg(scratch_reg, .usize, .{ .air_ref = callee }, opts);
+            break :target .{ .reg = scratch_reg };
+        },
+        .extern_func => |extern_func| .{ .extern_func = try cg.addString(extern_func.sym) },
+    };
+
     if (fn_info.is_var_args and fn_info.cc == .x86_64_sysv)
         try cg.asmRegisterImmediate(.{ ._, .mov }, .al, .u(call_info.fp_count));
 
-    // Due to incremental compilation, how function calls are generated depends
-    // on linking.
-    switch (info) {
-        .air => |callee| if (callee.toInterned()) |func_ip_index| {
-            const func_key = ip.indexToKey(func_ip_index);
-            switch (switch (func_key) {
-                else => func_key,
-                .ptr => |ptr| if (ptr.byte_offset == 0) switch (ptr.base_addr) {
-                    .nav => |nav| ip.indexToKey(zcu.navValue(nav).toIntern()),
-                    else => func_key,
-                } else func_key,
-            }) {
-                else => unreachable,
-                .func => |func| try cg.asmImmediate(.{ ._, .call }, .{ .nav = .{ .index = func.owner_nav } }),
-                .@"extern" => |@"extern"| try cg.asmImmediate(.{ ._, .call }, .{ .nav = .{ .index = @"extern".owner_nav } }),
-            }
-        } else {
-            assert(cg.typeOf(callee).zigTypeTag(zcu) == .pointer);
-            const scratch_reg = abi.getCAbiLinkerScratchReg(fn_info.cc);
-            try cg.genSetReg(scratch_reg, .usize, .{ .air_ref = callee }, opts);
-            try cg.asmRegister(.{ ._, .call }, scratch_reg);
-        },
-        .extern_func => |extern_func| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(extern_func.sym) }),
+    switch (call_target) {
+        .nav => |nav| try cg.asmImmediate(.{ ._, .call }, .{ .nav = .{ .index = nav } }),
+        .reg => |reg| try cg.asmRegister(.{ ._, .call }, reg),
+        .extern_func => |extern_func| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = extern_func }),
     }
     return call_info.return_value.short;
 }
@@ -176886,6 +178220,7 @@ fn genTry(
 ) !MCValue {
     const liveness_cond_br = self.liveness.getCondBr(inst);
 
+    try self.spillEflagsIfOccupied();
     const operand_mcv = try self.resolveInst(operand);
     const is_err_mcv = if (operand_is_ptr)
         try self.isErrPtr(null, operand_ty, operand_mcv)
@@ -176950,6 +178285,13 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const then_body = cond_br.then_body;
     const else_body = cond_br.else_body;
 
+    if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
+        else => {},
+        // Spilling these clobbers them and takes a scratch register, so do it
+        // before the condition is resolved and its register can be freed
+        .z_and_np, .nz_or_p => if (cond_br.condition.toIndex() != eflags_inst or
+            !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
+    };
     const cond = try self.resolveInst(cond_br.condition);
     const cond_ty = self.typeOf(cond_br.condition);
 
@@ -177109,10 +178451,11 @@ fn lowerSwitchBr(
 ) !void {
     const zcu = cg.pt.zcu;
     const condition_ty = cg.typeOf(switch_br.operand);
-    const unsigned_condition_ty = try cg.pt.intType(.unsigned, cg.intInfo(condition_ty).?.bits);
+    const condition_bits = cg.intInfo(condition_ty).?.bits;
+    const unsigned_condition_ty = try cg.pt.intType(.unsigned, condition_bits);
 
     const ExpectedContents = extern struct {
-        liveness_deaths: [1 << 8 | 1]Air.Inst.Index,
+        liveness_deaths: [(1 << 8) | 1]Air.Inst.Index,
         bigint_limbs: [std.math.big.int.calcTwosCompLimbCount(1 << 10)]std.math.big.Limb,
         relocs: [1 << 6]Mir.Inst.Index,
     };
@@ -177120,12 +178463,10 @@ fn lowerSwitchBr(
     var bfa: std.heap.BufferFirstAllocator = .init(@ptrCast(&bfa_buf), cg.gpa);
     const allocator = bfa.allocator();
 
-    const state = try cg.saveState();
-
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!cg.mod.pic and cg.target.ofmt == .elf) table: {
+    if (!zcu.comp.config.pic and cg.target.ofmt == .elf) table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;
@@ -177179,31 +178520,35 @@ fn lowerSwitchBr(
             condition_index,
             .{ .air_ref = Air.internedToRef(min.?.toIntern()) },
         );
-        const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
-            var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
-            var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
-            const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
-                error.SelectFailed => unreachable,
-                else => |e| return e,
-            };
-            try cond_temp.die(cg);
-            try table_max_temp.die(cg);
-            const else_reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
-            try cc_temp.die(cg);
-            break :else_reloc else_reloc;
-        } else undefined;
         const table_start: u31 = @intCast(cg.mir_table.items.len);
-        {
+        const else_reloc = dispatch: {
+            var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
+            const index_ty: Type = if (condition_bits <= cg.target.ptrBitWidth())
+                unsigned_condition_ty
+            else
+                .usize;
             const condition_index_reg = condition_index_reg: {
                 if (condition_index.isRegister()) {
                     const condition_index_reg = condition_index.getReg().?;
                     if (condition_index_reg.isClass(.general_purpose)) break :condition_index_reg condition_index_reg;
                 }
-                break :condition_index_reg try cg.copyToTmpRegister(.usize, condition_index);
+                break :condition_index_reg try cg.copyToTmpRegister(index_ty, cond_temp.tracking(cg).short);
             };
             const condition_index_lock = cg.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| cg.register_manager.unlockReg(lock);
-            try cg.truncateRegister(unsigned_condition_ty, condition_index_reg);
+            try cg.truncateRegister(index_ty, condition_index_reg);
+            const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
+                var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
+                const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
+                    error.SelectFailed => unreachable,
+                    else => |e| return e,
+                };
+                try table_max_temp.die(cg);
+                const reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
+                try cc_temp.die(cg);
+                break :else_reloc reloc;
+            } else undefined;
+            try cond_temp.die(cg);
             const ptr_size = @divExact(cg.target.ptrBitWidth(), 8);
             try cg.asmMemory(.{ ._mp, .j }, .{
                 .base = .table,
@@ -177214,7 +178559,8 @@ fn lowerSwitchBr(
                     .disp = table_start * ptr_size,
                 } },
             });
-        }
+            break :dispatch else_reloc;
+        };
         const else_reloc_marker: u32 = 0;
         assert(cg.mir_instructions.len > else_reloc_marker);
         try cg.mir_table.appendNTimes(cg.gpa, else_reloc_marker, table_len);
@@ -177232,6 +178578,7 @@ fn lowerSwitchBr(
             }
         };
         var cases_it = switch_br.iterateCases();
+        const state = try cg.saveState();
         while (cases_it.next()) |case| {
             {
                 const table = cg.mir_table.items[table_start..][0..table_len];
@@ -177388,6 +178735,7 @@ fn lowerSwitchBr(
 
         // The jump to skip this case if the conditions all failed.
         const skip_case_reloc = try cg.asmJmpReloc(undefined);
+        const state = try cg.saveState();
 
         for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
 
@@ -177406,6 +178754,7 @@ fn lowerSwitchBr(
     }
     if (switch_br.else_body_len > 0) {
         const else_body = cases_it.elseBody();
+        const state = try cg.saveState();
 
         const else_deaths = liveness.deaths.len - 1;
         for (liveness.deaths[else_deaths]) |operand| try cg.processDeath(operand, .{});
@@ -177422,6 +178771,13 @@ fn lowerSwitchBr(
 
 fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
+    if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
+        else => {},
+        // Spilling these clobbers them and takes a scratch register, so do it
+        // before the condition is resolved and its register can be freed
+        .z_and_np, .nz_or_p => if (switch_br.operand.toIndex() != eflags_inst or
+            !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
+    };
     const condition = try self.resolveInst(switch_br.operand);
 
     // If the condition dies here in this switch instruction, process
@@ -177438,6 +178794,13 @@ fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
 fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
+    if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
+        else => {},
+        // Spilling these clobbers them and takes a scratch register, so do it
+        // before the condition is resolved and its register can be freed
+        .z_and_np, .nz_or_p => if (switch_br.operand.toIndex() != eflags_inst or
+            !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
+    };
     const condition = try self.resolveInst(switch_br.operand);
 
     const mat_cond = if (condition.isModifiable() and
@@ -177671,6 +179034,7 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
 fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     @setEvalBranchQuota(1_100 + @typeInfo(Mir.Inst.Fixes).@"enum".field_names.len);
+    const gpa = self.gpa;
     const pt = self.pt;
     const zcu = pt.zcu;
     const unwrapped_asm = self.air.unwrapAsm(inst);
@@ -177679,22 +179043,22 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     const inputs = unwrapped_asm.inputs;
 
     var result: MCValue = .none;
-    var args = try self.gpa.alloc(MCValue, outputs.len + inputs.len);
+    var args = try gpa.alloc(MCValue, outputs.len + inputs.len);
     var args_len: usize = 0;
     defer {
         for (args[0..args_len]) |arg| if (arg.getReg()) |reg| self.register_manager.unlockReg(.{
             .tracked_index = RegisterManager.indexOfRegIntoTracked(reg) orelse continue,
         });
-        self.gpa.free(args);
+        gpa.free(args);
     }
-    var arg_map: std.StringHashMap(u8) = .init(self.gpa);
-    try arg_map.ensureTotalCapacity(@intCast(outputs.len + inputs.len));
-    defer arg_map.deinit();
+    var arg_map: std.hash_map.String(u8) = .empty;
+    try arg_map.ensureTotalCapacity(gpa, @intCast(outputs.len + inputs.len));
+    defer arg_map.deinit(gpa);
 
     var it = unwrapped_asm.iterateOutputs();
     while (it.next()) |out| {
-        const maybe_inst = switch (out.operand) {
-            .none => inst,
+        const maybe_inst: ?Air.Inst.Index = switch (out.operand) {
+            .none => if (self.liveness.isUnused(inst)) null else inst,
             else => null,
         };
         const ty = switch (out.operand) {
@@ -177761,14 +179125,14 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             };
         };
         if (arg_mcv.getReg()) |reg| if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| {
-            try self.register_manager.getRegIndex(tracked_index, if (out.operand == .none) inst else null);
+            try self.register_manager.getRegIndex(tracked_index, maybe_inst);
             _ = self.register_manager.lockRegIndexAssumeUnused(tracked_index);
         };
         if (!std.mem.eql(u8, out.name, "_"))
             arg_map.putAssumeCapacityNoClobber(out.name, @intCast(args_len));
         args[args_len] = arg_mcv;
         args_len += 1;
-        if (out.operand == .none) result = arg_mcv;
+        if (maybe_inst != null) result = arg_mcv;
         if (is_read) try self.load(arg_mcv, self.typeOf(out.operand), .{ .air_ref = out.operand });
     }
 
@@ -177928,8 +179292,8 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     var labels: std.StringHashMapUnmanaged(Label) = .empty;
     defer {
         var label_it = labels.valueIterator();
-        while (label_it.next()) |label| label.pending_relocs.deinit(self.gpa);
-        labels.deinit(self.gpa);
+        while (label_it.next()) |label| label.pending_relocs.deinit(gpa);
+        labels.deinit(gpa);
     }
 
     const asm_source = unwrapped_asm.source;
@@ -177949,7 +179313,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             const label_name = mnem_str[0 .. mnem_str.len - ":".len];
             if (!Label.isValid(.definition, label_name))
                 return self.fail("invalid label: '{s}'", .{label_name});
-            const label_gop = try labels.getOrPut(self.gpa, label_name);
+            const label_gop = try labels.getOrPut(gpa, label_name);
             if (!label_gop.found_existing) label_gop.value_ptr.* = .{} else {
                 const anon = std.ascii.isDigit(label_name[0]);
                 if (!anon and label_gop.value_ptr.pending_relocs.items.len == 0)
@@ -177959,7 +179323,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 if (anon)
                     label_gop.value_ptr.pending_relocs.clearRetainingCapacity()
                 else
-                    label_gop.value_ptr.pending_relocs.clearAndFree(self.gpa);
+                    label_gop.value_ptr.pending_relocs.clearAndFree(gpa);
             }
             label_gop.value_ptr.target = @intCast(self.mir_instructions.len);
         } else continue;
@@ -178100,7 +179464,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 else
                     "";
                 op.* = switch (args[
-                    arg_map.get(op_str["%[".len .. colon orelse op_str.len - "]".len]) orelse
+                    arg_map.get(op_str["%[".len .. colon orelse (op_str.len - "]".len)]) orelse
                         return self.fail("no matching constraint: '{s}'", .{op_str})
                 ]) {
                     .immediate => |imm| if (std.mem.eql(u8, modifier, "") or
@@ -178186,7 +179550,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 if (base_str.len > 0 and !std.mem.startsWith(u8, base_str, "%%"))
                     return self.fail("invalid memory operand: '{s}'", .{op_str});
                 const index_str = sib_it.next() orelse "";
-                if (index_str.len > 0 and !std.mem.startsWith(u8, base_str, "%%"))
+                if (index_str.len > 0 and !std.mem.startsWith(u8, index_str, "%%"))
                     return self.fail("invalid memory operand: '{s}'", .{op_str});
                 const scale_str = sib_it.next() orelse "";
                 if (index_str.len == 0 and scale_str.len > 0)
@@ -178209,7 +179573,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     Label.isValid(.reference, op_str[0..open]))
                 op: {
                     const anon = std.ascii.isDigit(op_str[0]);
-                    const label_gop = try labels.getOrPut(self.gpa, op_str[0..if (anon) 1 else open]);
+                    const label_gop = try labels.getOrPut(gpa, op_str[0..if (anon) 1 else open]);
                     if (anon and (op_str[1] == 'b' or op_str[1] == 'B') and !label_gop.found_existing)
                         return self.fail("undefined label: '{s}'", .{op_str});
                     if (!label_gop.found_existing) label_gop.value_ptr.* = .{};
@@ -178218,7 +179582,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                         op_str[1] == 'f' or op_str[1] == 'F'
                     else
                         !label_gop.found_existing or pending_relocs.items.len > 0)
-                        try pending_relocs.append(self.gpa, @intCast(self.mir_instructions.len));
+                        try pending_relocs.append(gpa, @intCast(self.mir_instructions.len));
                     break :op .{ .mem = .{ .base = .{ .rip_inst = label_gop.value_ptr.target } } };
                 } else .{ .mem = .{
                     .base = if (base_str.len > 0)
@@ -178244,7 +179608,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                             else
                                 "";
                             break :disp switch (args[
-                                arg_map.get(op_str["%[".len .. colon orelse open - "]".len]) orelse
+                                arg_map.get(op_str["%[".len .. colon orelse (open - "]".len)]) orelse
                                     return self.fail("no matching constraint: '{s}'", .{op_str})
                             ]) {
                                 .immediate => |imm| if (std.mem.eql(u8, modifier, "") or
@@ -178264,7 +179628,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 } };
             } else if (Label.isValid(.reference, op_str)) {
                 const anon = std.ascii.isDigit(op_str[0]);
-                const label_gop = try labels.getOrPut(self.gpa, op_str[0..if (anon) 1 else op_str.len]);
+                const label_gop = try labels.getOrPut(gpa, op_str[0..if (anon) 1 else op_str.len]);
                 if (anon and (op_str[1] == 'b' or op_str[1] == 'B') and !label_gop.found_existing)
                     return self.fail("undefined label: '{s}'", .{op_str});
                 if (!label_gop.found_existing) label_gop.value_ptr.* = .{};
@@ -178273,7 +179637,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     op_str[1] == 'f' or op_str[1] == 'F'
                 else
                     !label_gop.found_existing or pending_relocs.items.len > 0)
-                    try pending_relocs.append(self.gpa, @intCast(self.mir_instructions.len));
+                    try pending_relocs.append(gpa, @intCast(self.mir_instructions.len));
                 op.* = .{ .inst = label_gop.value_ptr.target };
             } else return self.fail("invalid operand: '{s}'", .{op_str});
             ops_len += 1;
@@ -178474,7 +179838,11 @@ const MoveStrategy = union(enum) {
                     .lea => if (dst_reg.size().bitSize(cg.target) >= 32) dst_reg else dst_reg.to32(),
                 }, src_mem);
             },
-            .load_store_x87 => if (dst_reg != .st0 and cg.register_manager.isKnownRegFree(.st7)) {
+            .load_store_x87 => if (dst_reg == .st0) {
+                try cg.asmRegister(.{ .f_, .free }, .st0);
+                try cg.asmOpOnly(.{ .f_cstp, .in });
+                try cg.asmMemory(.{ .f_, .ld }, src_mem);
+            } else if (cg.register_manager.isKnownRegFree(.st7)) {
                 try cg.asmMemory(.{ .f_, .ld }, src_mem);
                 switch (dst_reg) {
                     .st1, .st2, .st3, .st4, .st5, .st6 => try cg.asmRegister(.{ .f_p, .st }, @fromBackingInt(@intCast(@backingInt(dst_reg) + 1))),
@@ -178484,11 +179852,7 @@ const MoveStrategy = union(enum) {
             } else {
                 try cg.asmRegister(.{ .f_p, .st }, dst_reg);
                 try cg.asmMemory(.{ .f_, .ld }, src_mem);
-                switch (dst_reg) {
-                    .st0 => {},
-                    .st1, .st2, .st3, .st4, .st5, .st6, .st7 => try cg.asmRegister(.{ .f_, .xch }, dst_reg),
-                    else => unreachable,
-                }
+                try cg.asmRegister(.{ .f_, .xch }, dst_reg);
             },
             .insert_extract, .insert_or_extract_through_gpr => |ie| {
                 try cg.asmRegisterRegister(.{ .p_, .xor }, dst_reg, dst_reg);
@@ -178843,6 +180207,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
         .immediate,
         .eflags,
         .register_overflow,
+        .register_pair_overflow,
         .register_mask,
         .indirect_load_frame,
         .indirect_mask,
@@ -178867,6 +180232,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
             .dead,
             .undef,
             .register_overflow,
+            .register_pair_overflow,
             .register_tee,
             .elementwise_gpr,
             .elementwise_sse,
@@ -179070,6 +180436,7 @@ fn genSetReg(
         .ywordwise_sse,
         .zwordwise_sse,
         .reserved_frame,
+        .register_pair_overflow,
         => unreachable,
         .undef => if (opts.safety) switch (dst_reg.class()) {
             .general_purpose, .gphi => switch (abi_size) {
@@ -179101,9 +180468,18 @@ fn genSetReg(
             ), opts),
             .ip, .cr, .dr => unreachable,
         },
-        .eflags => |cc| try cg.asmSetccRegister(cc, dst_reg.to8()),
-        .immediate => |imm| {
-            if (imm == 0) {
+        .eflags => |cc| switch (cc) {
+            else => try cg.asmSetccRegister(cc, dst_reg.to8(), .none),
+            .z_and_np, .nz_or_p => {
+                const dst_lock = cg.register_manager.lockReg(dst_reg);
+                defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
+                const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+
+                try cg.asmSetccRegister(cc, dst_reg.to8(), tmp_reg.to8());
+            },
+        },
+        .immediate => |imm| switch (dst_reg.class()) {
+            .general_purpose => if (imm == 0) {
                 // 32-bit moves zero-extend to 64-bit, so xoring the 32-bit
                 // register is the fastest way to zero a register.
                 try cg.spillEflagsIfOccupied();
@@ -179123,7 +180499,73 @@ fn genSetReg(
                     dst_alias,
                     .u(imm),
                 );
-            }
+            },
+            // Xoring the 32-bit alias would also clobber the low byte.
+            .gphi => try cg.asmRegisterImmediate(.{ ._, .mov }, dst_reg, .u(@as(u8, @truncate(imm)))),
+            .sse => if (imm == 0) {
+                if (cg.hasFeature(.avx))
+                    try cg.asmRegisterRegisterRegister(.{ .v_ps, .xor }, dst_reg.to128(), dst_reg.to128(), dst_reg.to128())
+                else
+                    try cg.asmRegisterRegister(.{ ._ps, .xor }, dst_reg.to128(), dst_reg.to128());
+            } else if (cg.hasFeature(.sse2) and switch (abi_size) {
+                // Bits past the abi size are don't-care in an sse register,
+                // but bits past the bit size within it must stay extended.
+                1...8 => all_ones: {
+                    const mask = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - abi_size * 8);
+                    break :all_ones imm & mask == mask;
+                },
+                else => unreachable,
+            }) {
+                if (cg.hasFeature(.avx))
+                    try cg.asmRegisterRegisterRegister(.{ .vp_d, .cmpeq }, dst_reg.to128(), dst_reg.to128(), dst_reg.to128())
+                else
+                    try cg.asmRegisterRegister(.{ .p_d, .cmpeq }, dst_reg.to128(), dst_reg.to128());
+            } else if (cg.hasFeature(.sse2)) {
+                const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+                switch (abi_size) {
+                    1...4 => {
+                        try cg.asmRegisterImmediate(.{ ._, .mov }, tmp_reg.to32(), .u(@as(u32, @truncate(imm))));
+                        try cg.asmRegisterRegister(
+                            if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov },
+                            dst_reg.to128(),
+                            tmp_reg.to32(),
+                        );
+                    },
+                    5...8 => {
+                        if (std.math.cast(u32, imm) != null)
+                            // 32-bit moves zero-extend to 64-bit.
+                            try cg.asmRegisterImmediate(.{ ._, .mov }, tmp_reg.to32(), .u(imm))
+                        else
+                            try cg.asmRegisterImmediate(.{ ._, .mov }, tmp_reg.to64(), .u(imm));
+                        try cg.asmRegisterRegister(
+                            if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov },
+                            dst_reg.to128(),
+                            tmp_reg.to64(),
+                        );
+                    },
+                    else => unreachable,
+                }
+            } else {
+                const frame_size = std.math.ceilPowerOfTwoAssert(u32, @max(abi_size, 4));
+                const frame_index = try cg.allocFrameIndex(.init(.{
+                    .size = frame_size,
+                    .alignment = .fromNonzeroByteUnits(frame_size),
+                }));
+                try cg.genSetMem(.{ .frame = frame_index }, 0, ty, src_mcv, opts);
+                switch (frame_size) {
+                    else => {},
+                    8 => try cg.asmRegisterRegister(.{ ._ps, .xor }, dst_reg.to128(), dst_reg.to128()),
+                }
+                try cg.asmRegisterMemory(switch (frame_size) {
+                    4 => .{ ._ss, .mov },
+                    8 => .{ ._ps, .movl },
+                    else => unreachable,
+                }, dst_reg.to128(), .{
+                    .base = .{ .frame = frame_index },
+                    .mod = .{ .rm = .{ .size = .fromSize(frame_size) } },
+                });
+            },
+            .segment, .x87, .mmx, .ip, .cr, .dr => unreachable,
         },
         .register => |src_reg| if (dst_reg.id() != src_reg.id()) switch (dst_reg.class()) {
             .general_purpose => switch (src_reg.class()) {
@@ -179217,7 +180659,8 @@ fn genSetReg(
                     .st0 => try cg.asmRegister(.{ .f_, .st }, dst_reg),
                     .st1, .st2, .st3, .st4, .st5, .st6 => switch (dst_reg) {
                         .st0 => {
-                            try cg.asmRegister(.{ .f_p, .st }, .st0);
+                            try cg.asmRegister(.{ .f_, .free }, .st0);
+                            try cg.asmOpOnly(.{ .f_cstp, .in });
                             try cg.asmRegister(.{ .f_, .ld }, @fromBackingInt(@intCast(@backingInt(src_reg) - 1)));
                         },
                         .st2, .st3, .st4, .st5, .st6 => if (cg.register_manager.isKnownRegFree(.st7)) {
@@ -179476,7 +180919,7 @@ fn genSetReg(
             try cg.asmSetccMemory(src_reg_ov.eflags, .{
                 .base = .{ .frame = frame_index },
                 .mod = .{ .rm = .{ .size = .byte, .disp = first_size } },
-            });
+            }, .none);
             try cg.asmRegisterMemory(.{ ._, .mov }, registerAlias(dst_reg, abi_size), .{
                 .base = .{ .frame = frame_index },
                 .mod = .{ .rm = .{ .size = .fromSize(frame_size) } },
@@ -179775,7 +181218,10 @@ fn genSetMem(
         },
         .eflags => |cc| try cg.asmSetccMemory(cc, .{ .base = base, .mod = .{
             .rm = .{ .size = .byte, .disp = disp },
-        } }),
+        } }, switch (cc) {
+            else => .none,
+            .z_and_np, .nz_or_p => (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
+        }),
         .register => |src_reg| {
             const ip = &zcu.intern_pool;
             const mem_size = switch (base) {
@@ -179866,6 +181312,23 @@ fn genSetMem(
                     disp + @as(i32, @intCast(child_ty.abiSize(zcu))),
                     .bool,
                     .{ .eflags = ro.eflags },
+                    opts,
+                );
+            },
+            else => return cg.fail("TODO implement genSetMem for {s} of {f}", .{
+                @tagName(src_mcv), ty.fmt(zcu),
+            }),
+        },
+        .register_pair_overflow => |rpo| switch (ty.zigTypeTag(zcu)) {
+            .optional => {
+                assert(!ty.optionalReprIsPayload(zcu));
+                const child_ty = ty.optionalChild(zcu);
+                try cg.genSetMem(base, disp, child_ty, .{ .register_pair = rpo.pair }, opts);
+                try cg.genSetMem(
+                    base,
+                    disp + @as(i32, @intCast(child_ty.abiSize(zcu))),
+                    .bool,
+                    .{ .eflags = rpo.eflags },
                     opts,
                 );
             },
@@ -180144,7 +181607,7 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
 
         switch (dst_ty.zigTypeTag(zcu)) {
             .float, .error_union, .error_set, .vector => break :result dst_mcv,
-            .@"struct", .@"union" => if (dst_ty.containerLayout(zcu) != .@"packed") break :result dst_mcv,
+            .@"struct", .@"union" => if (dst_ty.containerLayout(zcu) != .@"bitpack") break :result dst_mcv,
             .optional, .pointer => if (!dst_ty.isPtrAtRuntime(zcu)) break :result dst_mcv,
             else => {},
         }
@@ -180207,524 +181670,6 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
     return self.finishAir(inst, result, .{ ty_op.operand, .none, .none });
 }
 
-fn airCmpxchg(self: *CodeGen, inst: Air.Inst.Index) !void {
-    const pt = self.pt;
-    const zcu = pt.zcu;
-    const ty_pl = self.air.instructions.items(.data)[@backingInt(inst)].ty_pl;
-    const extra = self.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
-
-    const dst_ty = self.typeOfIndex(inst);
-    const ptr_ty = self.typeOf(extra.ptr);
-    const val_ty = self.typeOf(extra.expected_value);
-    const val_abi_size: u32 = @intCast(val_ty.abiSize(zcu));
-
-    try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
-    const regs_lock = self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx });
-    defer for (regs_lock) |lock| self.register_manager.unlockReg(lock);
-
-    const exp_mcv = try self.resolveInst(extra.expected_value);
-    if (val_abi_size > 8) {
-        const exp_addr_mcv: MCValue = switch (exp_mcv) {
-            .memory, .indirect, .load_frame => exp_mcv.address(),
-            else => .{ .register = try self.copyToTmpRegister(.usize, exp_mcv.address()) },
-        };
-        const exp_addr_lock =
-            if (exp_addr_mcv.getReg()) |reg| self.register_manager.lockReg(reg) else null;
-        defer if (exp_addr_lock) |lock| self.register_manager.unlockReg(lock);
-
-        try self.genSetReg(.rax, .usize, exp_addr_mcv.deref(), .{});
-        try self.genSetReg(.rdx, .usize, exp_addr_mcv.offset(8).deref(), .{});
-    } else try self.genSetReg(.rax, val_ty, exp_mcv, .{});
-
-    const new_mcv = try self.resolveInst(extra.new_value);
-    const new_reg = if (val_abi_size > 8) new: {
-        const new_addr_mcv: MCValue = switch (new_mcv) {
-            .memory, .indirect, .load_frame => new_mcv.address(),
-            else => .{ .register = try self.copyToTmpRegister(.usize, new_mcv.address()) },
-        };
-        const new_addr_lock =
-            if (new_addr_mcv.getReg()) |reg| self.register_manager.lockReg(reg) else null;
-        defer if (new_addr_lock) |lock| self.register_manager.unlockReg(lock);
-
-        try self.genSetReg(.rbx, .usize, new_addr_mcv.deref(), .{});
-        try self.genSetReg(.rcx, .usize, new_addr_mcv.offset(8).deref(), .{});
-        break :new null;
-    } else try self.copyToTmpRegister(val_ty, new_mcv);
-    const new_lock = if (new_reg) |reg| self.register_manager.lockRegAssumeUnused(reg) else null;
-    defer if (new_lock) |lock| self.register_manager.unlockReg(lock);
-
-    const ptr_mcv = try self.resolveInst(extra.ptr);
-    const mem_size: Memory.Size = .fromSize(val_abi_size);
-    const ptr_mem: Memory = switch (ptr_mcv) {
-        .immediate, .register, .register_offset, .lea_frame => try ptr_mcv.deref().mem(self, .{ .size = mem_size }),
-        else => .{
-            .base = .{ .reg = try self.copyToTmpRegister(ptr_ty, ptr_mcv) },
-            .mod = .{ .rm = .{ .size = mem_size } },
-        },
-    };
-    switch (ptr_mem.mod) {
-        .rm => {},
-        .off => return self.fail("TODO airCmpxchg with {s}", .{@tagName(ptr_mcv)}),
-    }
-    const ptr_lock = switch (ptr_mem.base) {
-        .none, .frame, .nav, .uav => null,
-        .reg => |reg| self.register_manager.lockReg(reg),
-        .table, .rip_inst, .lazy_sym, .extern_func => unreachable,
-    };
-    defer if (ptr_lock) |lock| self.register_manager.unlockReg(lock);
-
-    try self.spillEflagsIfOccupied();
-    const null_reg = if (dst_ty.optionalReprIsPayload(zcu) and !self.liveness.isUnused(inst)) null_reg: {
-        const null_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
-        try self.asmRegisterRegister(.{ ._, .xor }, null_reg.to32(), null_reg.to32());
-        break :null_reg null_reg;
-    } else null;
-    const null_lock = if (null_reg) |reg| self.register_manager.lockRegAssumeUnused(reg) else null;
-    defer if (null_lock) |lock| self.register_manager.unlockReg(lock);
-
-    if (val_abi_size <= 8) try self.asmMemoryRegister(
-        .{ .@"lock _", .cmpxchg },
-        ptr_mem,
-        registerAlias(new_reg.?, val_abi_size),
-    ) else try self.asmMemory(.{ .@"lock _16b", .cmpxchg }, ptr_mem);
-
-    const result: MCValue = result: {
-        if (self.liveness.isUnused(inst)) break :result .unreach;
-
-        if (null_reg) |reg| try self.asmCmovccRegisterRegister(
-            .e,
-            registerAlias(.rax, val_abi_size),
-            registerAlias(reg, val_abi_size),
-        );
-
-        if (val_abi_size <= 8) {
-            if (null_reg) |_| break :result .{ .register = .rax };
-            self.eflags_inst = inst;
-            break :result .{ .register_overflow = .{ .reg = .rax, .eflags = .ne } };
-        }
-
-        const dst_mcv = try self.allocRegOrMem(inst, false);
-        try self.genCopy(.usize, dst_mcv, .{ .register = .rax }, .{});
-        try self.genCopy(.usize, dst_mcv.address().offset(8).deref(), .{ .register = .rdx }, .{});
-        if (null_reg == null) try self.genCopy(.bool, dst_mcv.address().offset(16).deref(), .{ .eflags = .ne }, .{});
-        break :result dst_mcv;
-    };
-    return self.finishAir(inst, result, .{ extra.ptr, extra.expected_value, extra.new_value });
-}
-
-fn atomicOp(
-    self: *CodeGen,
-    ptr_mcv: MCValue,
-    val_mcv: MCValue,
-    ptr_ty: Type,
-    val_ty: Type,
-    unused: bool,
-    rmw_op: ?std.lang.AtomicRmwOp,
-    order: std.lang.AtomicOrder,
-) InnerError!MCValue {
-    const pt = self.pt;
-    const zcu = pt.zcu;
-    const ptr_lock = switch (ptr_mcv) {
-        .register => |reg| self.register_manager.lockReg(reg),
-        else => null,
-    };
-    defer if (ptr_lock) |lock| self.register_manager.unlockReg(lock);
-
-    const val_lock = switch (val_mcv) {
-        .register => |reg| self.register_manager.lockReg(reg),
-        else => null,
-    };
-    defer if (val_lock) |lock| self.register_manager.unlockReg(lock);
-
-    const val_abi_size: u32 = @intCast(val_ty.abiSize(zcu));
-    const mem_size: Memory.Size = .fromSize(val_abi_size);
-    const ptr_mem: Memory = switch (ptr_mcv) {
-        .immediate, .register, .register_offset, .lea_frame => try ptr_mcv.deref().mem(self, .{ .size = mem_size }),
-        else => .{
-            .base = .{ .reg = try self.copyToTmpRegister(ptr_ty, ptr_mcv) },
-            .mod = .{ .rm = .{ .size = mem_size } },
-        },
-    };
-    switch (ptr_mem.mod) {
-        .rm => {},
-        .off => return self.fail("TODO airCmpxchg with {s}", .{@tagName(ptr_mcv)}),
-    }
-    const mem_lock = switch (ptr_mem.base) {
-        .none, .frame, .nav, .uav => null,
-        .reg => |reg| self.register_manager.lockReg(reg),
-        .table, .rip_inst, .lazy_sym, .extern_func => unreachable,
-    };
-    defer if (mem_lock) |lock| self.register_manager.unlockReg(lock);
-
-    const use_sse = rmw_op orelse .Xchg != .Xchg and val_ty.isRuntimeFloat();
-    const strat: enum { lock, loop, libcall } = if (use_sse) .loop else switch (rmw_op orelse .Xchg) {
-        .Xchg,
-        .Add,
-        .Sub,
-        => if (val_abi_size <= 8) .lock else if (val_abi_size <= 16) .loop else .libcall,
-        .And,
-        .Or,
-        .Xor,
-        => if (val_abi_size <= 8 and unused) .lock else if (val_abi_size <= 16) .loop else .libcall,
-        .Nand,
-        .Max,
-        .Min,
-        => if (val_abi_size <= 16) .loop else .libcall,
-    };
-    switch (strat) {
-        .lock => {
-            const mir_tag: Mir.Inst.FixedTag = if (rmw_op) |op| switch (op) {
-                .Xchg => if (unused) .{ ._, .mov } else .{ ._g, .xch },
-                .Add => .{ .@"lock _", if (unused) .add else .xadd },
-                .Sub => .{ .@"lock _", if (unused) .sub else .xadd },
-                .And => .{ .@"lock _", .@"and" },
-                .Or => .{ .@"lock _", .@"or" },
-                .Xor => .{ .@"lock _", .xor },
-                else => unreachable,
-            } else switch (order) {
-                .unordered, .monotonic, .release, .acq_rel => .{ ._, .mov },
-                .acquire => unreachable,
-                .seq_cst => .{ ._g, .xch },
-            };
-
-            const dst_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
-            const dst_mcv = MCValue{ .register = dst_reg };
-            const dst_lock = self.register_manager.lockRegAssumeUnused(dst_reg);
-            defer self.register_manager.unlockReg(dst_lock);
-
-            try self.genSetReg(dst_reg, val_ty, val_mcv, .{});
-            if (rmw_op == std.lang.AtomicRmwOp.Sub and mir_tag[1] == .xadd) {
-                try self.genUnOpMir(.{ ._, .neg }, val_ty, dst_mcv);
-            }
-            try self.asmMemoryRegister(mir_tag, ptr_mem, registerAlias(dst_reg, val_abi_size));
-
-            return if (unused) .unreach else dst_mcv;
-        },
-        .loop => _ = if (val_abi_size <= 8) {
-            const sse_reg: Register = if (use_sse)
-                try self.register_manager.allocReg(null, abi.RegisterClass.sse)
-            else
-                undefined;
-            const sse_lock =
-                if (use_sse) self.register_manager.lockRegAssumeUnused(sse_reg) else undefined;
-            defer if (use_sse) self.register_manager.unlockReg(sse_lock);
-
-            const tmp_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
-            const tmp_mcv = MCValue{ .register = tmp_reg };
-            const tmp_lock = self.register_manager.lockRegAssumeUnused(tmp_reg);
-            defer self.register_manager.unlockReg(tmp_lock);
-
-            try self.asmRegisterMemory(.{ ._, .mov }, registerAlias(.rax, val_abi_size), ptr_mem);
-            const loop: Mir.Inst.Index = @intCast(self.mir_instructions.len);
-            if (!use_sse and rmw_op orelse .Xchg != .Xchg) {
-                try self.genSetReg(tmp_reg, val_ty, .{ .register = .rax }, .{});
-            }
-            if (rmw_op) |op| if (use_sse) {
-                const mir_tag = @as(?Mir.Inst.FixedTag, switch (op) {
-                    .Add => switch (val_ty.floatBits(self.target)) {
-                        32 => if (self.hasFeature(.avx)) .{ .v_ss, .add } else .{ ._ss, .add },
-                        64 => if (self.hasFeature(.avx)) .{ .v_sd, .add } else .{ ._sd, .add },
-                        else => null,
-                    },
-                    .Sub => switch (val_ty.floatBits(self.target)) {
-                        32 => if (self.hasFeature(.avx)) .{ .v_ss, .sub } else .{ ._ss, .sub },
-                        64 => if (self.hasFeature(.avx)) .{ .v_sd, .sub } else .{ ._sd, .sub },
-                        else => null,
-                    },
-                    .Min => switch (val_ty.floatBits(self.target)) {
-                        32 => if (self.hasFeature(.avx)) .{ .v_ss, .min } else .{ ._ss, .min },
-                        64 => if (self.hasFeature(.avx)) .{ .v_sd, .min } else .{ ._sd, .min },
-                        else => null,
-                    },
-                    .Max => switch (val_ty.floatBits(self.target)) {
-                        32 => if (self.hasFeature(.avx)) .{ .v_ss, .max } else .{ ._ss, .max },
-                        64 => if (self.hasFeature(.avx)) .{ .v_sd, .max } else .{ ._sd, .max },
-                        else => null,
-                    },
-                    else => unreachable,
-                }) orelse return self.fail("TODO implement atomicOp of {s} for {f}", .{
-                    @tagName(op), val_ty.fmt(zcu),
-                });
-                try self.genSetReg(sse_reg, val_ty, .{ .register = .rax }, .{});
-                switch (mir_tag[0]) {
-                    .v_ss, .v_sd => if (val_mcv.isBase()) try self.asmRegisterRegisterMemory(
-                        mir_tag,
-                        sse_reg.to128(),
-                        sse_reg.to128(),
-                        try val_mcv.mem(self, .{ .size = self.memSize(val_ty, sse_reg.class()) }),
-                    ) else try self.asmRegisterRegisterRegister(
-                        mir_tag,
-                        sse_reg.to128(),
-                        sse_reg.to128(),
-                        (if (val_mcv.isRegister())
-                            val_mcv.getReg().?
-                        else
-                            try self.copyToTmpRegister(val_ty, val_mcv)).to128(),
-                    ),
-                    ._ss, ._sd => if (val_mcv.isBase()) try self.asmRegisterMemory(
-                        mir_tag,
-                        sse_reg.to128(),
-                        try val_mcv.mem(self, .{ .size = self.memSize(val_ty, sse_reg.class()) }),
-                    ) else try self.asmRegisterRegister(
-                        mir_tag,
-                        sse_reg.to128(),
-                        (if (val_mcv.isRegister())
-                            val_mcv.getReg().?
-                        else
-                            try self.copyToTmpRegister(val_ty, val_mcv)).to128(),
-                    ),
-                    else => unreachable,
-                }
-                try self.genSetReg(tmp_reg, val_ty, .{ .register = sse_reg }, .{});
-            } else switch (op) {
-                .Xchg => try self.genSetReg(tmp_reg, val_ty, val_mcv, .{}),
-                .Add => try self.genBinOpMir(.{ ._, .add }, val_ty, tmp_mcv, val_mcv),
-                .Sub => try self.genBinOpMir(.{ ._, .sub }, val_ty, tmp_mcv, val_mcv),
-                .And => try self.genBinOpMir(.{ ._, .@"and" }, val_ty, tmp_mcv, val_mcv),
-                .Nand => {
-                    try self.genBinOpMir(.{ ._, .@"and" }, val_ty, tmp_mcv, val_mcv);
-                    try self.genUnOpMir(.{ ._, .not }, val_ty, tmp_mcv);
-                },
-                .Or => try self.genBinOpMir(.{ ._, .@"or" }, val_ty, tmp_mcv, val_mcv),
-                .Xor => try self.genBinOpMir(.{ ._, .xor }, val_ty, tmp_mcv, val_mcv),
-                .Min, .Max => {
-                    const cc: Condition = switch (if (val_ty.isAbiInt(zcu))
-                        val_ty.intInfo(zcu).signedness
-                    else
-                        .unsigned) {
-                        .unsigned => switch (op) {
-                            .Min => .a,
-                            .Max => .b,
-                            else => unreachable,
-                        },
-                        .signed => switch (op) {
-                            .Min => .g,
-                            .Max => .l,
-                            else => unreachable,
-                        },
-                    };
-
-                    const cmov_abi_size = @max(val_abi_size, 2);
-                    switch (val_mcv) {
-                        .register => |val_reg| {
-                            try self.genBinOpMir(.{ ._, .cmp }, val_ty, tmp_mcv, val_mcv);
-                            try self.asmCmovccRegisterRegister(
-                                cc,
-                                registerAlias(tmp_reg, cmov_abi_size),
-                                registerAlias(val_reg, cmov_abi_size),
-                            );
-                        },
-                        .memory, .indirect, .load_frame => {
-                            try self.genBinOpMir(.{ ._, .cmp }, val_ty, tmp_mcv, val_mcv);
-                            try self.asmCmovccRegisterMemory(
-                                cc,
-                                registerAlias(tmp_reg, cmov_abi_size),
-                                try val_mcv.mem(self, .{ .size = .fromSize(cmov_abi_size) }),
-                            );
-                        },
-                        else => {
-                            const mat_reg = try self.copyToTmpRegister(val_ty, val_mcv);
-                            const mat_lock = self.register_manager.lockRegAssumeUnused(mat_reg);
-                            defer self.register_manager.unlockReg(mat_lock);
-
-                            try self.genBinOpMir(
-                                .{ ._, .cmp },
-                                val_ty,
-                                tmp_mcv,
-                                .{ .register = mat_reg },
-                            );
-                            try self.asmCmovccRegisterRegister(
-                                cc,
-                                registerAlias(tmp_reg, cmov_abi_size),
-                                registerAlias(mat_reg, cmov_abi_size),
-                            );
-                        },
-                    }
-                },
-            };
-            try self.asmMemoryRegister(
-                .{ .@"lock _", .cmpxchg },
-                ptr_mem,
-                registerAlias(tmp_reg, val_abi_size),
-            );
-            _ = try self.asmJccReloc(.ne, loop);
-            return if (unused) .unreach else .{ .register = .rax };
-        } else {
-            try self.asmRegisterMemory(.{ ._, .mov }, .rax, .{
-                .base = ptr_mem.base,
-                .mod = .{ .rm = .{
-                    .size = .qword,
-                    .index = ptr_mem.mod.rm.index,
-                    .scale = ptr_mem.mod.rm.scale,
-                    .disp = ptr_mem.mod.rm.disp + 0,
-                } },
-            });
-            try self.asmRegisterMemory(.{ ._, .mov }, .rdx, .{
-                .base = ptr_mem.base,
-                .mod = .{ .rm = .{
-                    .size = .qword,
-                    .index = ptr_mem.mod.rm.index,
-                    .scale = ptr_mem.mod.rm.scale,
-                    .disp = ptr_mem.mod.rm.disp + 8,
-                } },
-            });
-            const loop: Mir.Inst.Index = @intCast(self.mir_instructions.len);
-            const val_mem_mcv: MCValue = switch (val_mcv) {
-                .memory, .indirect, .load_frame => val_mcv,
-                else => .{ .indirect = .{
-                    .reg = try self.copyToTmpRegister(.usize, val_mcv.address()),
-                } },
-            };
-            const val_lo_mem = try val_mem_mcv.mem(self, .{ .size = .qword });
-            const val_hi_mem = try val_mem_mcv.address().offset(8).deref().mem(self, .{ .size = .qword });
-            if (rmw_op != std.lang.AtomicRmwOp.Xchg) {
-                try self.asmRegisterRegister(.{ ._, .mov }, .rbx, .rax);
-                try self.asmRegisterRegister(.{ ._, .mov }, .rcx, .rdx);
-            }
-            if (rmw_op) |op| switch (op) {
-                .Xchg => {
-                    try self.asmRegisterMemory(.{ ._, .mov }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .mov }, .rcx, val_hi_mem);
-                },
-                .Add => {
-                    try self.asmRegisterMemory(.{ ._, .add }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .adc }, .rcx, val_hi_mem);
-                },
-                .Sub => {
-                    try self.asmRegisterMemory(.{ ._, .sub }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .sbb }, .rcx, val_hi_mem);
-                },
-                .And => {
-                    try self.asmRegisterMemory(.{ ._, .@"and" }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .@"and" }, .rcx, val_hi_mem);
-                },
-                .Nand => {
-                    try self.asmRegisterMemory(.{ ._, .@"and" }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .@"and" }, .rcx, val_hi_mem);
-                    try self.asmRegister(.{ ._, .not }, .rbx);
-                    try self.asmRegister(.{ ._, .not }, .rcx);
-                },
-                .Or => {
-                    try self.asmRegisterMemory(.{ ._, .@"or" }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .@"or" }, .rcx, val_hi_mem);
-                },
-                .Xor => {
-                    try self.asmRegisterMemory(.{ ._, .xor }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .xor }, .rcx, val_hi_mem);
-                },
-                .Min, .Max => {
-                    const cc: Condition = switch (if (val_ty.isAbiInt(zcu))
-                        val_ty.intInfo(zcu).signedness
-                    else
-                        .unsigned) {
-                        .unsigned => switch (op) {
-                            .Min => .a,
-                            .Max => .b,
-                            else => unreachable,
-                        },
-                        .signed => switch (op) {
-                            .Min => .g,
-                            .Max => .l,
-                            else => unreachable,
-                        },
-                    };
-
-                    const tmp_reg = try self.copyToTmpRegister(.usize, .{ .register = .rcx });
-                    const tmp_lock = self.register_manager.lockRegAssumeUnused(tmp_reg);
-                    defer self.register_manager.unlockReg(tmp_lock);
-
-                    try self.asmRegisterMemory(.{ ._, .cmp }, .rbx, val_lo_mem);
-                    try self.asmRegisterMemory(.{ ._, .sbb }, tmp_reg, val_hi_mem);
-                    try self.asmCmovccRegisterMemory(cc, .rbx, val_lo_mem);
-                    try self.asmCmovccRegisterMemory(cc, .rcx, val_hi_mem);
-                },
-            };
-            try self.asmMemory(.{ .@"lock _16b", .cmpxchg }, ptr_mem);
-            _ = try self.asmJccReloc(.ne, loop);
-
-            if (unused) return .unreach;
-            const dst_mcv = try self.allocTempRegOrMem(val_ty, false);
-            try self.asmMemoryRegister(.{ ._, .mov }, .{
-                .base = .{ .frame = dst_mcv.load_frame.index },
-                .mod = .{ .rm = .{
-                    .size = .qword,
-                    .disp = dst_mcv.load_frame.off + 0,
-                } },
-            }, .rax);
-            try self.asmMemoryRegister(.{ ._, .mov }, .{
-                .base = .{ .frame = dst_mcv.load_frame.index },
-                .mod = .{ .rm = .{
-                    .size = .qword,
-                    .disp = dst_mcv.load_frame.off + 8,
-                } },
-            }, .rdx);
-            return dst_mcv;
-        },
-        .libcall => return self.fail("TODO implement x86 atomic libcall", .{}),
-    }
-}
-
-fn airAtomicRmw(self: *CodeGen, inst: Air.Inst.Index) !void {
-    const pl_op = self.air.instructions.items(.data)[@backingInt(inst)].pl_op;
-    const extra = self.air.extraData(Air.AtomicRmw, pl_op.payload).data;
-
-    try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
-    const regs_lock = self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx });
-    defer for (regs_lock) |lock| self.register_manager.unlockReg(lock);
-
-    const unused = self.liveness.isUnused(inst);
-
-    const ptr_ty = self.typeOf(pl_op.operand);
-    const ptr_mcv = try self.resolveInst(pl_op.operand);
-
-    const val_ty = self.typeOf(extra.operand);
-    const val_mcv = try self.resolveInst(extra.operand);
-
-    const result =
-        try self.atomicOp(ptr_mcv, val_mcv, ptr_ty, val_ty, unused, extra.op(), extra.ordering());
-    return self.finishAir(inst, result, .{ pl_op.operand, extra.operand, .none });
-}
-
-fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
-    const atomic_load = self.air.instructions.items(.data)[@backingInt(inst)].atomic_load;
-    const result: MCValue = result: {
-        const ptr_ty = self.typeOf(atomic_load.ptr);
-        const ptr_mcv = try self.resolveInst(atomic_load.ptr);
-        const ptr_lock = switch (ptr_mcv) {
-            .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
-            else => null,
-        };
-        defer if (ptr_lock) |lock| self.register_manager.unlockReg(lock);
-
-        const unused = self.liveness.isUnused(inst);
-
-        const dst_mcv: MCValue = if (unused)
-            .{ .register = try self.register_manager.allocReg(null, self.regSetForType(ptr_ty.childType(self.pt.zcu))) }
-        else if (self.reuseOperand(inst, atomic_load.ptr, 0, ptr_mcv))
-            ptr_mcv
-        else
-            try self.allocRegOrMem(inst, true);
-
-        try self.load(dst_mcv, ptr_ty, ptr_mcv);
-
-        break :result if (unused) .unreach else dst_mcv;
-    };
-    return self.finishAir(inst, result, .{ atomic_load.ptr, .none, .none });
-}
-
-fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOrder) !void {
-    const bin_op = self.air.instructions.items(.data)[@backingInt(inst)].bin_op;
-
-    const ptr_ty = self.typeOf(bin_op.lhs);
-    const ptr_mcv = try self.resolveInst(bin_op.lhs);
-
-    const val_ty = self.typeOf(bin_op.rhs);
-    const val_mcv = try self.resolveInst(bin_op.rhs);
-
-    const result = try self.atomicOp(ptr_mcv, val_mcv, ptr_ty, val_ty, true, null, order);
-    return self.finishAir(inst, result, .{ bin_op.lhs, bin_op.rhs, .none });
-}
-
 fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
     const pt = self.pt;
     const zcu = pt.zcu;
@@ -180779,6 +181724,8 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
             .one => .{ dst, .{ .immediate = dst_ty.childType(zcu).arrayLen(zcu) } },
             .c, .many => unreachable,
         };
+        const dst_ptr_lock = if (dst_ptr.getReg()) |reg| self.register_manager.lockReg(reg) else null;
+        defer if (dst_ptr_lock) |lock| self.register_manager.unlockReg(lock);
         const len_lock: ?RegisterLock = switch (len) {
             .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
             else => null,
@@ -181806,7 +182753,7 @@ fn resolveCallingConventionValues(
             result.return_value = .init(.unreach);
             result.stack_align = switch (cg.target.cpu.arch) {
                 else => unreachable,
-                .x86 => .@"4",
+                .x86, .x86c16 => .@"4",
                 .x86_64 => .@"8",
             };
         },
@@ -182202,7 +183149,7 @@ fn resolveCallingConventionValues(
                     if (abi.zigcc.return_in_regs) switch (cg.regClassForType(ret_ty)) {
                         .general_purpose, .gphi => if (ret_size <= @as(u4, switch (cg.target.cpu.arch) {
                             else => unreachable,
-                            .x86 => 4,
+                            .x86, .x86c16 => 4,
                             .x86_64 => 8,
                         }))
                             break :return_value .init(.{ .register = registerAlias(ret_gpr[0], ret_size) })
@@ -182233,7 +183180,7 @@ fn resolveCallingConventionValues(
                     if (abi.zigcc.params_in_regs) switch (cg.regClassForType(param_ty)) {
                         .general_purpose, .gphi => if (param_gpr.len >= 1 and param_size <= @as(u4, switch (cg.target.cpu.arch) {
                             else => unreachable,
-                            .x86 => 4,
+                            .x86, .x86c16 => 4,
                             .x86_64 => 8,
                         })) {
                             arg.* = .{ .register = registerAlias(param_gpr[0], param_size) };
@@ -182273,7 +183220,6 @@ fn resolveCallingConventionValues(
         else => return cg.fail("TODO implement function parameters and return values for {} on x86_64", .{cc}),
     }
 
-    result.stack_byte_count = @intCast(result.stack_align.forward(result.stack_byte_count));
     return result;
 }
 
@@ -182403,7 +183349,7 @@ fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Ty
             },
             .float => .f32,
             .float_combine => try pt.arrayType(.{ .len = 2, .child = .f32_type }),
-            .sse => .f64,
+            .sse, .sseup => .f64,
             else => break,
         };
     } else {
@@ -182467,16 +183413,17 @@ fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
     return switch (feature) {
         .@"64bit" => switch (cg.target.cpu.arch) {
             else => unreachable,
-            .x86 => false,
+            .x86, .x86c16 => false,
             .x86_64 => true,
         },
         .false_deps_getmant,
-        .false_deps_lzcnt_tzcnt,
+        .false_deps_lzcnt,
         .false_deps_mulc,
         .false_deps_mullq,
         .false_deps_perm,
         .false_deps_popcnt,
         .false_deps_range,
+        .false_deps_tzcnt,
         .slow_3ops_lea,
         .slow_incdec,
         .slow_lea,
@@ -182514,7 +183461,7 @@ fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
         .mmx => false,
         .sahf => switch (cg.target.cpu.arch) {
             else => unreachable,
-            .x86 => true,
+            .x86, .x86c16 => true,
             .x86_64 => null,
         },
         else => null,
@@ -182592,17 +183539,15 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             .one, .many, .c => .{ .signedness = .unsigned, .bits = cg.target.ptrBitWidth() },
             .slice => null,
         },
-        .opt_type => |opt_child| return if (!Type.fromInterned(opt_child).hasRuntimeBits(zcu))
-            .{ .signedness = .unsigned, .bits = 1 }
-        else switch (ip.indexToKey(opt_child)) {
-            .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
-                .one, .many => switch (ptr_type.flags.is_allowzero) {
-                    false => .{ .signedness = .unsigned, .bits = cg.target.ptrBitWidth() },
-                    true => null,
-                },
-                .slice, .c => null,
-            },
-            else => null,
+        .opt_type => |opt_child| {
+            if (!Type.fromInterned(opt_child).hasRuntimeBits(zcu)) {
+                return .{ .signedness = .unsigned, .bits = 1 };
+            }
+            if (Type.fromInterned(ty_index).optionalReprIsPayload(zcu)) {
+                ty_index = opt_child;
+                continue;
+            }
+            return null;
         },
         .error_union_type => |error_union_type| return if (!Type.fromInterned(error_union_type.payload_type)
             .hasRuntimeBits(zcu)) .{ .signedness = .unsigned, .bits = zcu.errorSetBits() } else null,
@@ -182638,14 +183583,14 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             const loaded_struct = ip.loadStructType(ty_index);
             switch (loaded_struct.layout) {
                 .auto, .@"extern" => return null,
-                .@"packed" => ty_index = loaded_struct.packed_backing_int_type,
+                .@"bitpack" => ty_index = loaded_struct.bitpack_backing_int_type,
             }
         },
         .union_type => {
             const loaded_union = ip.loadUnionType(ty_index);
             switch (loaded_union.layout) {
                 .auto, .@"extern" => return null,
-                .@"packed" => ty_index = loaded_union.packed_backing_int_type,
+                .@"bitpack" => ty_index = loaded_union.bitpack_backing_int_type,
             }
         },
         .enum_type => ty_index = ip.loadEnumType(ty_index).int_tag_type,
@@ -182727,6 +183672,7 @@ const Temp = struct {
                 .register_triple,
                 .register_quadruple,
                 .register_overflow,
+                .register_pair_overflow,
                 => true,
                 .load_frame => |frame_addr| !frame_addr.index.isNamed(),
             },
@@ -183107,7 +184053,7 @@ const Temp = struct {
         return true;
     }
 
-    fn toPair(first_temp: *Temp, second_temp: *Temp, cg: *CodeGen) InnerError!void {
+    fn toPair(first_temp: *Temp, second_temp: *Temp, result_ty: Type, cg: *CodeGen) InnerError!void {
         while (true) for ([_]*Temp{ first_temp, second_temp }) |part_temp| {
             if (try part_temp.toRegClass(true, .general_purpose, cg)) break;
         } else break;
@@ -183122,13 +184068,13 @@ const Temp = struct {
         assert(cg.reuseTemp(result_temp.index, first_temp.index, first_temp_tracking));
         assert(cg.reuseTemp(result_temp.index, second_temp.index, second_temp_tracking));
         result_temp_index.tracking(cg).* = .init(result);
-        cg.temp_type[@backingInt(result_temp_index)] = .slice_const_u8;
+        cg.temp_type[@backingInt(result_temp_index)] = result_ty;
         cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(result_temp_index) + 1));
         first_temp.* = result_temp;
         second_temp.* = result_temp;
     }
 
-    fn withOverflow(temp: *Temp, overflow_temp: *Temp, cg: *CodeGen) InnerError!void {
+    fn withOverflow(temp: *Temp, overflow_temp: *Temp, result_ty: Type, cg: *CodeGen) InnerError!void {
         const temp_index = temp.unwrap(cg).temp;
         const temp_tracking = temp_index.tracking(cg);
         const overflow_temp_tracking = overflow_temp.unwrap(cg).temp.tracking(cg);
@@ -183140,7 +184086,7 @@ const Temp = struct {
                     assert(cg.reuseTemp(result_temp.index, temp.index, temp_tracking));
                     assert(cg.reuseTemp(result_temp.index, overflow_temp.index, overflow_temp_tracking));
                     result_temp_index.tracking(cg).* = .init(.{ .register_overflow = .{ .reg = reg, .eflags = overflow_cc } });
-                    cg.temp_type[@backingInt(result_temp_index)] = .slice_const_u8;
+                    cg.temp_type[@backingInt(result_temp_index)] = result_ty;
                     cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(result_temp_index) + 1));
                     temp.* = result_temp;
                     overflow_temp.* = result_temp;
@@ -183152,7 +184098,22 @@ const Temp = struct {
                     assert(cg.reuseTemp(result_temp.index, temp.index, temp_tracking));
                     assert(cg.reuseTemp(result_temp.index, overflow_temp.index, overflow_temp_tracking));
                     result_temp_index.tracking(cg).* = .init(.{ .register_pair = .{ reg, overflow_reg } });
-                    cg.temp_type[@backingInt(result_temp_index)] = .slice_const_u8;
+                    cg.temp_type[@backingInt(result_temp_index)] = result_ty;
+                    cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(result_temp_index) + 1));
+                    temp.* = result_temp;
+                    overflow_temp.* = result_temp;
+                    return;
+                },
+                else => {},
+            },
+            .register_pair => |pair| switch (overflow_temp_tracking.short) {
+                .eflags => |overflow_cc| {
+                    const result_temp_index = cg.next_temp_index;
+                    const result_temp: Temp = .{ .index = result_temp_index.toIndex() };
+                    assert(cg.reuseTemp(result_temp.index, temp.index, temp_tracking));
+                    assert(cg.reuseTemp(result_temp.index, overflow_temp.index, overflow_temp_tracking));
+                    result_temp_index.tracking(cg).* = .init(.{ .register_pair_overflow = .{ .pair = pair, .eflags = overflow_cc } });
+                    cg.temp_type[@backingInt(result_temp_index)] = result_ty;
                     cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(result_temp_index) + 1));
                     temp.* = result_temp;
                     overflow_temp.* = result_temp;
@@ -183192,6 +184153,7 @@ const Temp = struct {
             .register_triple,
             .register_quadruple,
             .register_overflow,
+            .register_pair_overflow,
             .register_mask,
             .indirect_load_frame,
             .indirect_mask,
@@ -183346,6 +184308,12 @@ const Temp = struct {
                     }
                 },
                 .eflags => |cc| {
+                    const temp = switch (cc) {
+                        else => null,
+                        .z_and_np, .nz_or_p => try cg.tempAllocReg(.u8, abi.RegisterClass.gp),
+                    };
+                    // the allocation can spill the pointer
+                    while (try ptr.toLea(cg)) {}
                     // hack around linker relocation bugs
                     switch (ptr.tracking(cg).short) {
                         else => {},
@@ -183358,7 +184326,9 @@ const Temp = struct {
                     try cg.asmSetccMemory(
                         cc,
                         try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        if (temp) |t| t.tracking(cg).short.register.to8() else .none,
                     );
+                    if (temp) |t| try t.die(cg);
                 },
                 .register => |val_reg| try ptr.storeRegs(val_ty, &.{
                     registerAlias(val_reg, @intCast(cg.unalignedSize(val_ty))),
@@ -183394,6 +184364,7 @@ const Temp = struct {
                     try cg.asmSetccMemory(
                         val_reg_ov.eflags,
                         try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        .none,
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
@@ -183478,13 +184449,21 @@ const Temp = struct {
                         .disp = opts.disp,
                     }), val_op);
                 },
-                .eflags => |cc| try cg.asmSetccMemory(
-                    cc,
-                    try dst.tracking(cg).short.mem(cg, .{
-                        .size = .byte,
-                        .disp = opts.disp,
-                    }),
-                ),
+                .eflags => |cc| {
+                    const temp = switch (cc) {
+                        else => null,
+                        .z_and_np, .nz_or_p => try cg.tempAllocReg(.u8, abi.RegisterClass.gp),
+                    };
+                    try cg.asmSetccMemory(
+                        cc,
+                        try dst.tracking(cg).short.mem(cg, .{
+                            .size = .byte,
+                            .disp = opts.disp,
+                        }),
+                        if (temp) |t| t.tracking(cg).short.register.to8() else .none,
+                    );
+                    if (temp) |t| try t.die(cg);
+                },
                 .register => |val_reg| try dst.writeReg(opts.disp, val_ty, registerAlias(
                     val_reg,
                     @intCast(val_ty.abiSize(zcu)),
@@ -183522,6 +184501,7 @@ const Temp = struct {
                             .size = .byte,
                             .disp = opts.disp + first_size,
                         }),
+                        .none,
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
@@ -185443,6 +186423,48 @@ const Temp = struct {
                 .{ ._, ._, .mov, .tmp0q, .ua(.src0, .add_umax), ._, ._ },
                 .{ ._, ._, .@"and", .memad(.dst0q, .add_size, -8), .tmp0q, ._, ._ },
             } },
+        }, .{
+            .src_constraints = .{ .{ .bool_vec = .dword }, .any, .any },
+            .patterns = &.{
+                .{ .src = .{ .mut_mem, .none, .none } },
+                .{ .src = .{ .to_mut_gpr, .none, .none } },
+            },
+            .dst_temps = .{ .{ .ref = .src0 }, .unused },
+            .each = .{ .once = &.{} },
+        }, .{
+            .required_features = .{ .@"64bit", null, null, null },
+            .src_constraints = .{ .{ .bool_vec = .qword }, .any, .any },
+            .patterns = &.{
+                .{ .src = .{ .mut_mem, .none, .none } },
+                .{ .src = .{ .to_mut_gpr, .none, .none } },
+            },
+            .dst_temps = .{ .{ .ref = .src0 }, .unused },
+            .each = .{ .once = &.{} },
+        }, .{
+            .required_features = .{ .sse, null, null, null },
+            .src_constraints = .{ .{ .bool_vec = .xword }, .any, .any },
+            .patterns = &.{
+                .{ .src = .{ .mut_mem, .none, .none } },
+                .{ .src = .{ .to_mut_sse, .none, .none } },
+            },
+            .dst_temps = .{ .{ .ref = .src0 }, .unused },
+            .each = .{ .once = &.{} },
+        }, .{
+            .required_features = .{ .avx, null, null, null },
+            .src_constraints = .{ .{ .bool_vec = .yword }, .any, .any },
+            .patterns = &.{
+                .{ .src = .{ .mut_mem, .none, .none } },
+                .{ .src = .{ .to_mut_sse, .none, .none } },
+            },
+            .dst_temps = .{ .{ .ref = .src0 }, .unused },
+            .each = .{ .once = &.{} },
+        }, .{
+            .src_constraints = .{ .any_bool_vec, .any, .any },
+            .patterns = &.{
+                .{ .src = .{ .to_mut_mem, .none, .none } },
+            },
+            .dst_temps = .{ .{ .ref = .src0 }, .unused },
+            .each = .{ .once = &.{} },
         }, .{
             .required_features = .{ .sse, null, null, null },
             .src_constraints = .{ .{ .scalar_exact_int = .{ .of = .xword, .is = 8 } }, .any, .any },
@@ -189643,7 +190665,7 @@ const Temp = struct {
         for (0.., op_refs, op_temps) |op_index, op_ref, op_temp| {
             if (op_temp.index == temp.index) continue;
             if (op_temp.tracking(cg).short != .dead) try op_temp.die(cg);
-            if (tomb_bits & @as(Air.Liveness.Bpi, 1) << @intCast(op_index) == 0) continue;
+            if (tomb_bits & (@as(Air.Liveness.Bpi, 1) << @intCast(op_index)) == 0) continue;
             if (cg.reused_operands.isSet(op_index)) continue;
             try cg.processDeath(op_ref.toIndexAllowNone() orelse continue, .{});
         }
@@ -189674,6 +190696,7 @@ const Temp = struct {
                         .register_quadruple,
                         .register_offset,
                         .register_overflow,
+                        .register_pair_overflow,
                         .register_mask,
                         .memory,
                         .indirect,
@@ -189705,7 +190728,7 @@ const Temp = struct {
         }
         for (0.., op_refs, op_temps) |op_index, op_ref, op_temp| {
             if (op_temp.index != temp.index) continue;
-            if (tomb_bits & @as(Air.Liveness.Bpi, 1) << @intCast(op_index) == 0) continue;
+            if (tomb_bits & (@as(Air.Liveness.Bpi, 1) << @intCast(op_index)) == 0) continue;
             if (cg.reused_operands.isSet(op_index)) continue;
             try cg.processDeath(op_ref.toIndexAllowNone() orelse continue, .{});
         }
@@ -189792,6 +190815,7 @@ fn reuseTemp(
         .register_pair,
         .register_offset,
         .register_overflow,
+        .register_pair_overflow,
         .register_mask,
         .indirect,
         => for (tracking.short.getRegs()) |tracked_reg| {
@@ -189803,7 +190827,10 @@ fn reuseTemp(
         else => {},
     }
     switch (tracking.short) {
-        .eflags, .register_overflow => cg.eflags_inst = new_inst,
+        .eflags,
+        .register_overflow,
+        .register_pair_overflow,
+        => cg.eflags_inst = new_inst,
         else => {},
     }
     tracking.reuse(cg, new_inst, old_inst);
@@ -190101,10 +191128,10 @@ const Select = struct {
         src_constraints: [@backingInt(Select.Operand.Ref.none) - @backingInt(Select.Operand.Ref.src0)]Constraint = @splat(.any),
         dst_constraints: [@backingInt(Select.Operand.Ref.src0) - @backingInt(Select.Operand.Ref.dst0)]Constraint = @splat(.any),
         patterns: []const Select.Pattern,
-        call_frame: packed struct(u16) { size: u10 = 0, alignment: InternPool.Alignment } = .{ .size = 0, .alignment = .none },
+        call_frame: bitpack struct(u16) { size: u10 = 0, alignment: InternPool.Alignment } = .{ .size = 0, .alignment = .none },
         extra_temps: [@backingInt(Select.Operand.Ref.dst0) - @backingInt(Select.Operand.Ref.tmp0)]TempSpec = @splat(.unused),
         dst_temps: [@backingInt(Select.Operand.Ref.src0) - @backingInt(Select.Operand.Ref.dst0)]TempSpec.Kind = @splat(.unused),
-        clobbers: packed struct {
+        clobbers: bitpack struct {
             eflags: bool = false,
             caller_preserved: CallConv = .none,
         } = .{},
@@ -190906,9 +191933,9 @@ const Select = struct {
                                         (@as(u64, std.math.maxInt(u64)) >> @intCast(res_scalar_info.bits - scalar_info.bits))),
                                     .@"0x1p63_mem" => switch (res_scalar_info.bits) {
                                         else => unreachable,
-                                        16 => @as(i64, @as(i16, @bitCast(@as(f16, 0x1p63)))) << 64 - 16,
-                                        32 => @as(i64, @as(i32, @bitCast(@as(f32, 0x1p63)))) << 64 - 32,
-                                        64 => @as(i64, @as(i64, @bitCast(@as(f64, 0x1p63)))) << 64 - 64,
+                                        16 => @as(i64, @as(i16, @bitCast(@as(f16, 0x1p63)))) << (64 - 16),
+                                        32 => @as(i64, @as(i32, @bitCast(@as(f32, 0x1p63)))) << (64 - 32),
+                                        64 => @as(i64, @as(i64, @bitCast(@as(f64, 0x1p63)))) << (64 - 64),
                                     },
                                 };
                                 const shift: u6 = @intCast(64 - res_scalar_info.bits);
@@ -191237,11 +192264,11 @@ const Select = struct {
     };
     const Label = enum { @"0:", @"1:", @"2:", @"3:", @"4:", @"_", pseudo };
     const Operand = struct {
-        flags: packed struct(u32) {
+        flags: bitpack struct(u32) {
             tag: Tag,
             adjust: Adjust = .none,
             base: Ref.Sized = .none,
-            index: packed struct(u7) {
+            index: bitpack struct(u7) {
                 ref: Ref,
                 scale: Memory.Scale = .@"1",
             } = .{ .ref = .none },
@@ -191258,7 +192285,7 @@ const Select = struct {
             lea,
             mem,
         };
-        const Adjust = packed struct(u12) {
+        const Adjust = bitpack struct(u12) {
             sign: enum(u1) { neg, pos },
             lhs: enum(u6) {
                 none,
@@ -191405,7 +192432,7 @@ const Select = struct {
             src2,
             none,
 
-            const Sized = packed struct(u9) {
+            const Sized = bitpack struct(u9) {
                 ref: Ref,
                 size: Memory.Size,
 
@@ -192307,8 +193334,8 @@ const Select = struct {
                     @as(SignedImm, @intCast(s.cg.nonBoolScalarBitSize(op.flags.base.ref.typeOf(s)))),
                 .log2_src0_elem_size => @intCast(std.math.log2(Select.Operand.Ref.src0.typeOf(s).indexableElem(s.cg.pt.zcu).abiSize(s.cg.pt.zcu))),
                 .elem_mask => @as(u8, std.math.maxInt(u8)) >> @intCast(
-                    8 - ((s.cg.unalignedSize(op.flags.base.ref.typeOf(s)) - 1) %
-                        @divExact(op.flags.base.size.bitSize(s.cg.target), 8) + 1 >>
+                    8 - (((s.cg.unalignedSize(op.flags.base.ref.typeOf(s)) - 1) %
+                        @divExact(op.flags.base.size.bitSize(s.cg.target), 8) + 1) >>
                         op.flags.index.scale.toLog2()),
                 ),
                 inline .smin, .smax, .umax, .smin_shr_src1, .smax_shr_src1, .umax_shr_src1 => |adjust| switch (op.flags.base.size) {
@@ -192322,10 +193349,7 @@ const Select = struct {
                         const RefImm = switch (size) {
                             else => comptime unreachable,
                             .none => Imm,
-                            .byte, .word, .dword, .qword => @Int(
-                                @typeInfo(Imm).int.signedness,
-                                size.bitSize(undefined),
-                            ),
+                            .byte, .word, .dword, .qword => @Int(@typeInfo(Imm).int.signedness, size.bitSize(undefined)),
                         };
                         break :lhs @bitCast(@as(Imm, @intCast(@as(RefImm, switch (adjust) {
                             else => comptime unreachable,
@@ -192340,7 +193364,7 @@ const Select = struct {
                 },
                 .repeat => switch (SignedImm) {
                     else => unreachable,
-                    i64 => return @as(i64, op.imm) << 32 | @as(u32, @bitCast(op.imm)),
+                    i64 => return (@as(i64, op.imm) << 32) | @as(u32, @bitCast(op.imm)),
                 },
             };
             const rhs = op.flags.adjust.rhs.toLog2();
@@ -192351,10 +193375,10 @@ const Select = struct {
                     break :op_res op_res[0];
                 },
                 .div => @shrExact(lhs, rhs),
-                .div_8_down => lhs >> 3 & @as(SignedImm, -1) << rhs,
+                .div_8_down => (lhs >> 3) & (@as(SignedImm, -1) << rhs),
                 .rem_8_mul => lhs & ((@as(SignedImm, 8) << rhs) - 1),
-                .up_2_mul => ((lhs - 1) & @as(SignedImm, -2) << rhs) + (@as(SignedImm, 2) << rhs),
-                .up_32_mul => ((lhs - 1) & @as(SignedImm, -32) << rhs) + (@as(SignedImm, 32) << rhs),
+                .up_2_mul => ((lhs - 1) & (@as(SignedImm, -2) << rhs)) + (@as(SignedImm, 2) << rhs),
+                .up_32_mul => ((lhs - 1) & (@as(SignedImm, -32) << rhs)) + (@as(SignedImm, 32) << rhs),
             };
             const disp: SignedImm = @bitCast(@as(UnsignedImm, @as(u32, @bitCast(op.imm))));
             return switch (op.flags.adjust.sign) {
@@ -192386,7 +193410,13 @@ const Select = struct {
                         } },
                         .eflags => unreachable,
                         .register => |reg| .{ .reg = s.lowerReg(reg.toSize(op.flags.base.size, s.cg.target)) },
-                        .register_pair, .register_triple, .register_quadruple, .register_offset, .register_overflow => unreachable,
+                        .register_pair,
+                        .register_triple,
+                        .register_quadruple,
+                        .register_offset,
+                        .register_overflow,
+                        .register_pair_overflow,
+                        => unreachable,
                         .register_mask => |reg_mask| .{ .reg = s.lowerReg(reg_mask.reg.toSize(op.flags.base.size, s.cg.target)) },
                         .lea_nav => |nav| .{ .imm = .{ .nav = .{ .index = nav } } },
                         .lea_uav => |uav| .{ .imm = .{ .uav = uav } },
@@ -192456,11 +193486,11 @@ fn select(
         switch (case.required_abi) {
             .any => {},
             .gnu => if (switch (cg.target.abi) {
-                .none, .msvc, .itanium => cg.target.os.tag == .windows,
+                .none, .msvc => cg.target.os.tag == .windows,
                 else => false,
             }) continue :cases,
             .msvc => if (switch (cg.target.abi) {
-                .none, .msvc, .itanium => cg.target.os.tag != .windows,
+                .none, .msvc => cg.target.os.tag != .windows,
                 else => true,
             }) continue :cases,
         }

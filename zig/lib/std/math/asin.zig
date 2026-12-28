@@ -156,7 +156,7 @@ fn asinBinary64(x: f64) f64 {
     if (ix >= 0x3ff0_0000) {
         const lx: u32 = @truncate(@as(u64, @bitCast(x)));
         // asin(1) = +-pi/2 with inexact
-        if ((ix - 0x3ff0_0000 | lx) == 0) {
+        if (((ix - 0x3ff0_0000) | lx) == 0) {
             return x * pio2_hi + 0x1.0p-120;
         }
         return 0.0 / (x - x);
@@ -438,7 +438,7 @@ test "asinBinary128.special" {
 }
 
 test "asinBinary128" {
-    if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSparc()) return error.SkipZigTest;
 
     try testing.expectApproxEqAbs(0x1.87e9c740d7837f8e8fa667988fbep-3, asinBinary128(0x1.85868ce287ca0196b01c25fec5ffp-3), math.floatEpsAt(f128, 0x1.87e9c740d7837f8e8fa667988fbep-3));
     try testing.expectApproxEqAbs(0x1.bd11a474e864213b48e0f005f1f4p-1, asinBinary128(0x1.8718d6d30b4daed08d04ef59f478p-1), math.floatEpsAt(f128, 0x1.bd11a474e864213b48e0f005f1f4p-1));
@@ -454,7 +454,8 @@ test "asinBinary128" {
 
 fn asinBinary32Vec(comptime vec_len: comptime_int, x: @Vector(vec_len, f32)) @TypeOf(x) {
     const pi_over_2: @Vector(vec_len, f32) = @splat(math.pi / 2.0);
-    const zero: @Vector(vec_len, f32) = @splat(0.0);
+    const sign_mask: @Vector(vec_len, u32) = @splat(0x8000_0000);
+    const zero: @Vector(vec_len, u32) = @splat(0);
     const half: @Vector(vec_len, f32) = @splat(0.5);
     const neg_two: @Vector(vec_len, f32) = @splat(-2.0);
     const c0: @Vector(vec_len, f32) = @splat(0x1.55555ep-3);
@@ -474,12 +475,14 @@ fn asinBinary32Vec(comptime vec_len: comptime_int, x: @Vector(vec_len, f32)) @Ty
     const p0_4 = @mulAdd(@Vector(vec_len, f32), z2, p1_4, c0);
     const p = @mulAdd(@Vector(vec_len, f32), z3, p0_4, z);
     const y = @select(f32, ax_lt_half, p, @mulAdd(@Vector(vec_len, f32), p, neg_two, pi_over_2));
-    return @select(f32, x < zero, -y, y);
+    const ix: @Vector(vec_len, u32) = @bitCast(x);
+    return @select(f32, (ix & sign_mask) != zero, -y, y);
 }
 
 fn asinBinary64Vec(comptime vec_len: comptime_int, x: @Vector(vec_len, f64)) @TypeOf(x) {
     const pi_over_2: @Vector(vec_len, f64) = @splat(math.pi / 2.0);
-    const zero: @Vector(vec_len, f64) = @splat(0.0);
+    const sign_mask: @Vector(vec_len, u64) = @splat(0x8000_0000_0000_0000);
+    const zero: @Vector(vec_len, u64) = @splat(0);
     const half: @Vector(vec_len, f64) = @splat(0.5);
     const neg_two: @Vector(vec_len, f64) = @splat(-2.0);
     const c0: @Vector(vec_len, f64) = @splat(0x1.555555555554ep-3);
@@ -515,7 +518,8 @@ fn asinBinary64Vec(comptime vec_len: comptime_int, x: @Vector(vec_len, f64)) @Ty
     const p0_11 = @mulAdd(@Vector(vec_len, f64), z8, p4_11, p0_3);
     const p = @mulAdd(@Vector(vec_len, f64), z3, p0_11, z);
     const y = @select(f64, ax_lt_half, p, @mulAdd(@Vector(vec_len, f64), p, neg_two, pi_over_2));
-    return @select(f64, x < zero, -y, y);
+    const ix: @Vector(vec_len, u64) = @bitCast(x);
+    return @select(f64, (ix & sign_mask) != zero, -y, y);
 }
 
 test "asinBinary32Vec.special" {
@@ -533,8 +537,8 @@ test "asinBinary32Vec.special" {
     const output = asinBinary32Vec(9, input);
     try testing.expectApproxEqAbs(0x1.921fb6p+0, output[0], math.floatEpsAt(f32, 0x1.921fb6p+0));
     try testing.expectApproxEqAbs(-0x1.921fb6p+0, output[1], math.floatEpsAt(f32, -0x1.921fb6p+0));
-    try testing.expectEqual(0x0p+0, output[2]);
-    try testing.expectEqual(0x0p+0, output[3]);
+    try testing.expectEqual(0x0000_0000, @as(u32, @bitCast(output[2])));
+    try testing.expectEqual(0x8000_0000, @as(u32, @bitCast(output[3])));
     try testing.expect(math.isNan(output[4]));
     try testing.expect(math.isNan(output[5]));
     try testing.expect(math.isNan(output[6]));
@@ -583,8 +587,8 @@ test "asinBinary64Vec.special" {
     const output = asinBinary64Vec(9, input);
     try testing.expectApproxEqAbs(0x1.921fb54442d18p+0, output[0], math.floatEpsAt(f64, 0x1.921fb54442d18p+0));
     try testing.expectApproxEqAbs(-0x1.921fb54442d18p+0, output[1], math.floatEpsAt(f64, -0x1.921fb54442d18p+0));
-    try testing.expectEqual(0x0p+0, output[2]);
-    try testing.expectEqual(0x0p+0, output[3]);
+    try testing.expectEqual(0x0000_0000_0000_0000, @as(u64, @bitCast(output[2])));
+    try testing.expectEqual(0x8000_0000_0000_0000, @as(u64, @bitCast(output[3])));
     try testing.expect(math.isNan(output[4]));
     try testing.expect(math.isNan(output[5]));
     try testing.expect(math.isNan(output[6]));

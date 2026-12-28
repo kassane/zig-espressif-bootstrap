@@ -12,7 +12,7 @@ pub const CType = union(enum) {
 
     @"fn": Type,
     @"enum": Type,
-    bitpack: Type,
+    @"bitpack": Type,
     @"struct": Type,
     union_auto: Type,
     union_extern: Type,
@@ -63,6 +63,7 @@ pub const CType = union(enum) {
         regcall,
 
         preserve_none,
+        preserve_most,
 
         aarch64_vector_pcs,
         aarch64_sve_pcs,
@@ -142,7 +143,17 @@ pub const CType = union(enum) {
 
                 .x86_64_preserve_none,
                 .aarch64_preserve_none,
+                .loongarch32_preserve_none,
+                .loongarch64_preserve_none,
                 => .preserve_none,
+
+                .x86_64_preserve_most,
+                .aarch64_preserve_most,
+                .riscv32_preserve_most,
+                .riscv64_preserve_most,
+                .loongarch32_preserve_most,
+                .loongarch64_preserve_most,
+                => .preserve_most,
 
                 .aarch64_vfabi => .aarch64_vector_pcs,
                 .aarch64_vfabi_sve => .aarch64_sve_pcs,
@@ -212,7 +223,9 @@ pub const CType = union(enum) {
                 .x86_64_interrupt,
                 => .interrupt,
 
-                .ez80_tiflags => .tiflags,
+                .z80_tiflags,
+                .ez80_tiflags,
+                => .tiflags,
 
                 .xtensa_call0, .xtensa_windowed => .c,
 
@@ -245,7 +258,7 @@ pub const CType = union(enum) {
             .float,
             .@"fn",
             .@"enum",
-            .bitpack,
+            .@"bitpack",
             .@"struct",
             .union_auto,
             .union_extern,
@@ -562,7 +575,7 @@ pub const CType = union(enum) {
                     try deps.addType(gpa, cur_ty, allow_incomplete);
                     switch (cur_ty.containerLayout(zcu)) {
                         .auto, .@"extern" => return .{ .@"struct" = cur_ty },
-                        .@"packed" => return .{ .bitpack = cur_ty },
+                        .@"bitpack" => return .{ .@"bitpack" = cur_ty },
                     }
                 },
                 .@"union" => {
@@ -570,7 +583,7 @@ pub const CType = union(enum) {
                     switch (cur_ty.containerLayout(zcu)) {
                         .auto => return .{ .union_auto = cur_ty },
                         .@"extern" => return .{ .union_extern = cur_ty },
-                        .@"packed" => return .{ .bitpack = cur_ty },
+                        .@"bitpack" => return .{ .@"bitpack" = cur_ty },
                     }
                 },
                 .@"enum" => {
@@ -666,21 +679,21 @@ pub const CType = union(enum) {
         };
         switch (int_ty.toIntern()) {
             // zig fmt: off
-        .usize_type => return .{ .small = .uintptr_t },
-        .isize_type => return .{ .small = .intptr_t },
+            .usize_type => return .{ .small = .uintptr_t },
+            .isize_type => return .{ .small = .intptr_t },
 
-        .c_char_type => return .{ .small = .char },
+            .c_char_type => return .{ .small = .char },
 
-        .c_short_type    => return .{ .small = .@"signed short" },
-        .c_int_type      => return .{ .small = .@"signed int" },
-        .c_long_type     => return .{ .small = .@"signed long" },
-        .c_longlong_type => return .{ .small = .@"signed long long" },
+            .c_short_type    => return .{ .small = .@"signed short" },
+            .c_int_type      => return .{ .small = .@"signed int" },
+            .c_long_type     => return .{ .small = .@"signed long" },
+            .c_longlong_type => return .{ .small = .@"signed long long" },
 
-        .c_ushort_type    => return .{ .small = .@"unsigned short" },
-        .c_uint_type      => return .{ .small = .@"unsigned int" },
-        .c_ulong_type     => return .{ .small = .@"unsigned long" },
-        .c_ulonglong_type => return .{ .small = .@"unsigned long long" },
-        // zig fmt: on
+            .c_ushort_type    => return .{ .small = .@"unsigned short" },
+            .c_uint_type      => return .{ .small = .@"unsigned int" },
+            .c_ulong_type     => return .{ .small = .@"unsigned long" },
+            .c_ulonglong_type => return .{ .small = .@"unsigned long long" },
+            // zig fmt: on
 
             else => {
                 const int = ty.intInfo(zcu);
@@ -898,7 +911,7 @@ pub const CType = union(enum) {
             .float => |float| try w.writeAll(@tagName(float)),
             .@"fn" => |ty| try w.print("{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
             .@"enum" => |ty| try w.print("enum__{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .bitpack => |ty| try w.print("bitpack__{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
+            .@"bitpack" => |ty| try w.print("bitpack__{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
             .@"struct" => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
             .union_auto => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
             .union_extern => |ty| try w.print("union {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
@@ -981,7 +994,7 @@ pub const CType = union(enum) {
             .float,
             .@"fn",
             .@"enum",
-            .bitpack,
+            .@"bitpack",
             .@"struct",
             .union_auto,
             .union_extern,
@@ -1207,7 +1220,7 @@ pub const CType = union(enum) {
             .opt,
             .aggregate,
             .un,
-            .bitpack,
+            .@"bitpack",
             // memoization, not types
             .memoized_call,
             => unreachable,
@@ -1221,6 +1234,6 @@ const Value = @import("../../Value.zig");
 const InternPool = @import("../../InternPool.zig");
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;

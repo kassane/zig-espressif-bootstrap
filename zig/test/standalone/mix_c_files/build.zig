@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     if (@import("builtin").os.tag == .windows) {
         // https://github.com/ziglang/zig/issues/14800
@@ -26,6 +26,7 @@ fn add(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.Optimize
         }),
         // extern threadlocals are not implemented in the self-hosted linker
         .use_llvm = true,
+        .zig_lib_dir = b.path("../../../lib"),
     });
     exe.root_module.addCSourceFile(.{ .file = b.path("test.c"), .flags = &[_][]const u8{"-std=c11"} });
 

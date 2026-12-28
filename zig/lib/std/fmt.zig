@@ -4,14 +4,14 @@ const builtin = @import("builtin");
 
 const std = @import("std.zig");
 const math = std.math;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 const expectFmt = std.testing.expectFmt;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-pub const float = @import("fmt/float.zig");
+pub const float = @import("fmt/fp.zig");
 
 pub const default_max_depth = 3;
 
@@ -156,8 +156,7 @@ pub const Specifier = union(enum) {
 
 /// A stream based parser for format strings.
 ///
-/// Allows to implement formatters compatible with std.fmt without replicating
-/// the standard library behavior.
+/// Facilitates implementation of formatters compatible with the Zig Standard Module behavior.
 pub const Parser = struct {
     bytes: []const u8,
     i: usize,
@@ -216,7 +215,7 @@ pub const Parser = struct {
     }
 };
 
-pub const ArgSetType = u32;
+pub const ArgSetType = u64;
 
 pub const ArgState = struct {
     next_arg: usize = 0,
@@ -239,7 +238,7 @@ pub const ArgState = struct {
         }
 
         // Mark this argument as used
-        self.used_args |= @as(ArgSetType, 1) << @as(u5, @intCast(next_index));
+        self.used_args |= @as(ArgSetType, 1) << @intCast(next_index);
         return next_index;
     }
 };
@@ -285,7 +284,13 @@ pub fn Alt(
 pub fn alt(
     context: anytype,
     comptime func_name: @EnumLiteral(),
-) Alt(@TypeOf(context), @field(@TypeOf(context), @tagName(func_name))) {
+) Alt(@TypeOf(context), @field(switch (@typeInfo(@TypeOf(context))) {
+    else => @TypeOf(context),
+    .pointer => |pointer| switch (pointer.size) {
+        else => @TypeOf(context),
+        .one => pointer.child,
+    },
+}, @tagName(func_name))) {
     return .{ .data = context };
 }
 
@@ -565,8 +570,8 @@ test parseIntSizeSuffix {
     try testing.expectError(error.InvalidCharacter, parseIntSizeSuffix("2iB", 10));
 }
 
-pub const parseFloat = @import("fmt/parse_float.zig").parseFloat;
-pub const ParseFloatError = @import("fmt/parse_float.zig").ParseFloatError;
+pub const parseFloat = float.parse;
+pub const ParseFloatError = float.ParseError;
 
 test {
     _ = &parseFloat;
@@ -969,9 +974,7 @@ test "float.scientific.precision" {
     try expectFmt("f64: 1.40971e-42", "f64: {e:.5}", .{@as(f64, 1.409706e-42)});
     try expectFmt("f64: 1.00000e-9", "f64: {e:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 814313563))))});
     try expectFmt("f64: 7.81250e-3", "f64: {e:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1006632960))))});
-    // libc rounds 1.000005e5 to 1.00000e5 but zig does 1.00001e5.
-    // In fact, libc doesn't round a lot of 5 cases up when one past the precision point.
-    try expectFmt("f64: 1.00001e5", "f64: {e:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1203982400))))});
+    try expectFmt("f64: 1.00000e5", "f64: {e:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1203982400))))});
 }
 
 test "float.special" {
@@ -995,8 +998,8 @@ test "float.hexadecimal.special" {
     try expectFmt("f64: inf", "f64: {x}", .{math.inf(f64)});
     try expectFmt("f64: -inf", "f64: {x}", .{-math.inf(f64)});
 
-    try expectFmt("f64: 0x0.0p0", "f64: {x}", .{@as(f64, 0)});
-    try expectFmt("f64: -0x0.0p0", "f64: {x}", .{-@as(f64, 0)});
+    try expectFmt("f64: 0x0p0", "f64: {x}", .{@as(f64, 0)});
+    try expectFmt("f64: -0x0p0", "f64: {x}", .{-@as(f64, 0)});
 }
 
 test "float.hexadecimal" {
@@ -1012,11 +1015,11 @@ test "float.hexadecimal" {
     try expectFmt("f80: 0x1p-16382", "f80: {x}", .{math.floatMin(f80)});
     try expectFmt("f128: 0x1p-16382", "f128: {x}", .{math.floatMin(f128)});
 
-    try expectFmt("f16: 0x0.004p-14", "f16: {x}", .{math.floatTrueMin(f16)});
-    try expectFmt("f32: 0x0.000002p-126", "f32: {x}", .{math.floatTrueMin(f32)});
-    try expectFmt("f64: 0x0.0000000000001p-1022", "f64: {x}", .{math.floatTrueMin(f64)});
-    try expectFmt("f80: 0x0.0000000000000002p-16382", "f80: {x}", .{math.floatTrueMin(f80)});
-    try expectFmt("f128: 0x0.0000000000000000000000000001p-16382", "f128: {x}", .{math.floatTrueMin(f128)});
+    try expectFmt("f16: 0x1p-24", "f16: {x}", .{math.floatTrueMin(f16)});
+    try expectFmt("f32: 0x1p-149", "f32: {x}", .{math.floatTrueMin(f32)});
+    try expectFmt("f64: 0x1p-1074", "f64: {x}", .{math.floatTrueMin(f64)});
+    try expectFmt("f80: 0x1p-16445", "f80: {x}", .{math.floatTrueMin(f80)});
+    try expectFmt("f128: 0x1p-16494", "f128: {x}", .{math.floatTrueMin(f128)});
 
     try expectFmt("f16: 0x1.ffcp15", "f16: {x}", .{math.floatMax(f16)});
     try expectFmt("f32: 0x1.fffffep127", "f32: {x}", .{math.floatMax(f32)});
@@ -1068,17 +1071,8 @@ test "float.libc.sanity" {
     try expectFmt("f64: 0.10000", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1036831278))))});
     try expectFmt("f64: 1.00000", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1065353133))))});
     try expectFmt("f64: 10.00000", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1092616192))))});
-
-    // libc differences
-    //
-    // This is 0.015625 exactly according to gdb. We thus round down,
-    // however glibc rounds up for some reason. This occurs for all
-    // floats of the form x.yyyy25 on a precision point.
-    try expectFmt("f64: 0.01563", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1015021568))))});
-    // errol3 rounds to ... 630 but libc rounds to ...632. Grisu3
-    // also rounds to 630 so I'm inclined to believe libc is not
-    // optimal here.
-    try expectFmt("f64: 18014400656965630.00000", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1518338049))))});
+    try expectFmt("f64: 0.01562", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1015021568))))});
+    try expectFmt("f64: 18014400656965632.00000", "f64: {d:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1518338049))))});
 }
 
 test "union" {
@@ -1254,17 +1248,17 @@ test "padding" {
 }
 
 test "decimal float padding" {
-    const number: f32 = 3.1415;
-    try expectFmt("left-pad:   **3.142\n", "left-pad:   {d:*>7.3}\n", .{number});
-    try expectFmt("center-pad: *3.142*\n", "center-pad: {d:*^7.3}\n", .{number});
-    try expectFmt("right-pad:  3.142**\n", "right-pad:  {d:*<7.3}\n", .{number});
+    const number: f32 = 3.1415; // 3.141499996
+    try expectFmt("left-pad:   **3.141\n", "left-pad:   {d:*>7.3}\n", .{number});
+    try expectFmt("center-pad: *3.141*\n", "center-pad: {d:*^7.3}\n", .{number});
+    try expectFmt("right-pad:  3.141**\n", "right-pad:  {d:*<7.3}\n", .{number});
 }
 
 test "sci float padding" {
-    const number: f32 = 3.1415;
-    try expectFmt("left-pad:   ****3.142e0\n", "left-pad:   {e:*>11.3}\n", .{number});
-    try expectFmt("center-pad: **3.142e0**\n", "center-pad: {e:*^11.3}\n", .{number});
-    try expectFmt("right-pad:  3.142e0****\n", "right-pad:  {e:*<11.3}\n", .{number});
+    const number: f32 = 3.1415; // 3.141499996
+    try expectFmt("left-pad:   ****3.141e0\n", "left-pad:   {e:*>11.3}\n", .{number});
+    try expectFmt("center-pad: **3.141e0**\n", "center-pad: {e:*^11.3}\n", .{number});
+    try expectFmt("right-pad:  3.141e0****\n", "right-pad:  {e:*<11.3}\n", .{number});
 }
 
 test "padding.zero" {

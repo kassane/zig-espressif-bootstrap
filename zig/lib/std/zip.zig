@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const is_le = builtin.target.cpu.arch.endian() == .little;
 
 const std = @import("std");
+const assert = std.safety.assert;
 const Io = std.Io;
 const File = std.Io.File;
 const Writer = std.Io.Writer;
@@ -29,7 +30,7 @@ pub const ExtraHeader = enum(u16) {
     _,
 };
 
-const GeneralPurposeFlags = packed struct(u16) {
+const GeneralPurposeFlags = bitpack struct(u16) {
     encrypted: bool,
     _: u15,
 };
@@ -113,7 +114,7 @@ pub const EndRecord = extern struct {
         if (pos + @sizeOf(EndRecord) > buffer.len) return error.EndOfStream;
         const record_ptr: *EndRecord = @ptrCast(buffer[pos..][0..@sizeOf(EndRecord)]);
         var record = record_ptr.*;
-        if (!is_le) std.mem.byteSwapAllFields(EndRecord, &record);
+        if (!is_le) std.mem.byteSwap(EndRecord, &record);
         return record;
     }
 
@@ -153,7 +154,7 @@ pub const EndRecord = extern struct {
                 std.mem.readInt(u16, record_bytes[20..22], .little) == comment_len)
             {
                 const record: *align(1) EndRecord = @ptrCast(record_bytes.ptr);
-                if (!is_le) std.mem.byteSwapAllFields(EndRecord, record);
+                if (!is_le) std.mem.byteSwap(EndRecord, record);
                 return record.*;
             }
 
@@ -171,6 +172,8 @@ fn isBadFilename(filename: []const u8) bool {
     var it = std.mem.splitScalar(u8, filename, '/');
     while (it.next()) |part| {
         if (std.mem.eql(u8, part, ".."))
+            return true;
+        if (builtin.os.tag == .windows and Io.Dir.path.getWin32PathType(u8, part) != .relative)
             return true;
     }
 
@@ -603,9 +606,9 @@ pub const Diagnostics = struct {
     pub fn nextFilename(self: *Diagnostics, name: []const u8) error{OutOfMemory}!void {
         if (!self.saw_first_file) {
             self.saw_first_file = true;
-            std.debug.assert(self.root_dir.len == 0);
+            assert(self.root_dir.len == 0);
             const root_len = std.mem.findScalar(u8, name, '/') orelse return;
-            std.debug.assert(root_len > 0);
+            assert(root_len > 0);
             self.root_dir = try self.allocator.dupe(u8, name[0..root_len]);
         } else if (self.root_dir.len > 0) {
             if (!filenameInRoot(name, self.root_dir)) {
@@ -719,4 +722,8 @@ test "output buffers too small" {
         num_entries += 1;
     }
     try std.testing.expect(num_entries > 0);
+}
+
+test isBadFilename {
+    try testing.expectEqual(builtin.os.tag == .windows, isBadFilename("a/C:b"));
 }

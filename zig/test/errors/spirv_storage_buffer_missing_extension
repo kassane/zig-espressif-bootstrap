@@ -1,0 +1,19 @@
+#write test.zig {
+comptime {
+    _ = *addrspace(.storage_buffer) u32;
+}
+comptime {
+    _ = @Pointer(.one, .{ .@"addrspace" = .storage_buffer }, u32, null);
+}
+#}
+
+#zig build-obj {
+--name test -fno-emit-bin
+-target spirv32-vulkan -mcpu vulkan_v1_0 -fno-llvm
+-Mroot=test.zig
+#}
+#update
+#check errors {
+test.zig:2:21: error: address space "storage_buffer" is not supported on "spirv"
+test.zig:5:25: error: address space "storage_buffer" is not supported on "spirv"
+#}

@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const native_endian = builtin.target.cpu.arch.endian();
 
 const std = @import("../std.zig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Limit = std.Io.Limit;
 const File = std.Io.File;
 const testing = std.testing;
@@ -21,9 +21,9 @@ pub const VTable = struct {
     /// Sends bytes to the logical sink. A write will only be sent here if it
     /// could not fit into `buffer`, or during a `flush` operation.
     ///
-    /// `buffer[0..end]` is consumed first, followed by each slice of `data` in
-    /// order. Elements of `data` may alias each other but may not alias
-    /// `buffer`.
+    /// This function consumes `buffer[0..end]` first, followed by each slice
+    /// of `data` in order. Elements of `data` may alias each other but may not
+    /// alias `buffer`.
     ///
     /// This function modifies `Writer.end` and `Writer.buffer` in an
     /// implementation-defined manner.
@@ -37,8 +37,8 @@ pub const VTable = struct {
     /// been stored in `buffer` instead, including when the amount of data to
     /// be written is zero and the buffer capacity is zero.
     ///
-    /// Number of bytes consumed from `data` is returned, excluding bytes from
-    /// `buffer`.
+    /// Number of bytes consumed from `data` is returned. The number of bytes
+    /// consumed from `buffer` is not reflected in the return value.
     ///
     /// Number of bytes returned may be zero, which does not indicate stream
     /// end. A subsequent call may return nonzero, or signal end of stream via
@@ -705,7 +705,7 @@ pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) Error!void {
     const field_names = args_type_info.@"struct".field_names;
     const max_format_args = @typeInfo(std.fmt.ArgSetType).int.bits;
     if (field_names.len > max_format_args) {
-        @compileError("32 arguments max are supported per format call");
+        @compileError("64 arguments max are supported per format call");
     }
 
     @setEvalBranchQuota(@as(comptime_int, fmt.len) * 1000); // NOTE: We're upcasting as 16-bit usize overflows.
@@ -969,11 +969,11 @@ pub inline fn writeStruct(w: *Writer, value: anytype, endian: std.lang.Endian) E
                     return w.writeAll(@ptrCast((&value)[0..1]));
                 } else {
                     var copy = value;
-                    std.mem.byteSwapAllFields(@TypeOf(value), &copy);
+                    std.mem.byteSwap(@TypeOf(value), &copy);
                     return w.writeAll(@ptrCast((&copy)[0..1]));
                 }
             },
-            .@"packed" => {
+            .@"bitpack" => {
                 return writeInt(w, info.backing_integer.?, @bitCast(value), endian);
             },
         },
@@ -1002,7 +1002,7 @@ pub inline fn writeSliceEndian(
 pub fn writeSliceSwap(w: *Writer, Elem: type, slice: []const Elem) Error!void {
     for (slice) |elem| {
         var tmp = elem;
-        std.mem.byteSwapAllFields(Elem, &tmp);
+        std.mem.byteSwap(Elem, &tmp);
         try w.writeAll(@ptrCast(&tmp));
     }
 }
@@ -1116,7 +1116,7 @@ pub fn alignBuffer(
     alignment: std.fmt.Alignment,
     fill: u8,
 ) Error!void {
-    const padding = if (buffer.len < width) width - buffer.len else 0;
+    const padding = width -| buffer.len;
     if (padding == 0) {
         @branchHint(.likely);
         return w.writeAll(buffer);
@@ -1177,8 +1177,14 @@ pub fn printValue(
 
     switch (fmt.len) {
         1 => switch (fmt[0]) {
-            '*' => return w.printAddress(value),
-            'f' => return value.format(w),
+            '*' => {
+                optionsForbidden(options);
+                return w.printAddress(value);
+            },
+            'f' => {
+                optionsForbidden(options);
+                return value.format(w);
+            },
             'd' => switch (@typeInfo(T)) {
                 .float, .comptime_float => return printFloat(w, value, options.toNumber(.decimal, .lower)),
                 .int, .comptime_int => return printInt(w, value, 10, .lower, options),
@@ -1188,7 +1194,10 @@ pub fn printValue(
                 else => invalidFmtError(fmt, value),
             },
             'c' => return w.printAsciiChar(value, options),
-            'u' => return w.printUnicodeCodepoint(value),
+            'u' => {
+                optionsForbidden(options);
+                return w.printUnicodeCodepoint(value);
+            },
             'b' => switch (@typeInfo(T)) {
                 .int, .comptime_int => return printInt(w, value, 2, .lower, options),
                 .@"enum" => return printInt(w, @backingInt(value), 2, .lower, options),
@@ -1204,50 +1213,50 @@ pub fn printValue(
                 else => invalidFmtError(fmt, value),
             },
             'x' => switch (@typeInfo(T)) {
-                .float, .comptime_float => return printFloatHexOptions(w, value, options.toNumber(.hex, .lower)),
+                .float, .comptime_float => return printFloat(w, value, options.toNumber(.hex, .lower)),
                 .int, .comptime_int => return printInt(w, value, 16, .lower, options),
                 .@"enum" => return printInt(w, @backingInt(value), 16, .lower, options),
                 .@"struct" => return value.formatNumber(w, options.toNumber(.hex, .lower)),
                 .pointer => |info| switch (info.size) {
                     .one, .slice => {
-                        const slice: []const u8 = value;
                         optionsForbidden(options);
+                        const slice: []const u8 = value;
                         return printHex(w, slice, .lower);
                     },
                     .many, .c => {
-                        const slice: [:0]const u8 = std.mem.span(value);
                         optionsForbidden(options);
+                        const slice: [:0]const u8 = std.mem.span(value);
                         return printHex(w, slice, .lower);
                     },
                 },
                 .array => {
-                    const slice: []const u8 = &value;
                     optionsForbidden(options);
+                    const slice: []const u8 = &value;
                     return printHex(w, slice, .lower);
                 },
                 .vector => return printVector(w, fmt, options, value, max_depth),
                 else => invalidFmtError(fmt, value),
             },
             'X' => switch (@typeInfo(T)) {
-                .float, .comptime_float => return printFloatHexOptions(w, value, options.toNumber(.hex, .upper)),
+                .float, .comptime_float => return printFloat(w, value, options.toNumber(.hex, .upper)),
                 .int, .comptime_int => return printInt(w, value, 16, .upper, options),
                 .@"enum" => return printInt(w, @backingInt(value), 16, .upper, options),
                 .@"struct" => return value.formatNumber(w, options.toNumber(.hex, .upper)),
                 .pointer => |info| switch (info.size) {
                     .one, .slice => {
-                        const slice: []const u8 = value;
                         optionsForbidden(options);
+                        const slice: []const u8 = value;
                         return printHex(w, slice, .upper);
                     },
                     .many, .c => {
-                        const slice: [:0]const u8 = std.mem.span(value);
                         optionsForbidden(options);
+                        const slice: [:0]const u8 = std.mem.span(value);
                         return printHex(w, slice, .upper);
                     },
                 },
                 .array => {
-                    const slice: []const u8 = &value;
                     optionsForbidden(options);
+                    const slice: []const u8 = &value;
                     return printHex(w, slice, .upper);
                 },
                 .vector => return printVector(w, fmt, options, value, max_depth),
@@ -1280,7 +1289,10 @@ pub fn printValue(
             },
             'B' => switch (@typeInfo(T)) {
                 .int, .comptime_int => return w.printByteSize(value, .decimal, options),
-                .@"struct" => return value.formatByteSize(w, .decimal),
+                .@"struct" => {
+                    optionsForbidden(options);
+                    return value.formatByteSize(w, .decimal);
+                },
                 else => invalidFmtError(fmt, value),
             },
             'e' => switch (@typeInfo(T)) {
@@ -1304,13 +1316,17 @@ pub fn printValue(
             'B' => switch (fmt[1]) {
                 'i' => switch (@typeInfo(T)) {
                     .int, .comptime_int => return w.printByteSize(value, .binary, options),
-                    .@"struct" => return value.formatByteSize(w, .binary),
+                    .@"struct" => {
+                        optionsForbidden(options);
+                        return value.formatByteSize(w, .binary);
+                    },
                     else => invalidFmtError(fmt, value),
                 },
                 else => {},
             },
             'q' => switch (fmt[1]) {
                 'f' => {
+                    optionsForbidden(options);
                     try w.writeByte('"');
                     var buffer: [64]u8 = undefined;
                     var escaping_writer: std.zig.StringEscapeWriter = .init(w, &buffer);
@@ -1326,19 +1342,19 @@ pub fn printValue(
         3 => if (fmt[0] == 'b' and fmt[1] == '6' and fmt[2] == '4') switch (@typeInfo(T)) {
             .pointer => |info| switch (info.size) {
                 .one, .slice => {
-                    const slice: []const u8 = value;
                     optionsForbidden(options);
+                    const slice: []const u8 = value;
                     return w.printBase64(slice);
                 },
                 .many, .c => {
-                    const slice: [:0]const u8 = std.mem.span(value);
                     optionsForbidden(options);
+                    const slice: [:0]const u8 = std.mem.span(value);
                     return w.printBase64(slice);
                 },
             },
             .array => {
-                const slice: []const u8 = &value;
                 optionsForbidden(options);
+                const slice: []const u8 = &value;
                 return w.printBase64(slice);
             },
             else => invalidFmtError(fmt, value),
@@ -1429,7 +1445,7 @@ pub fn printValue(
                 .auto => {
                     return w.writeAll(".{ ... }");
                 },
-                .@"extern", .@"packed" => {
+                .@"extern", .@"bitpack" => {
                     if (info.field_names.len == 0) return w.writeAll(".{}");
                     try w.writeAll(".{ ");
                     inline for (info.field_names, 1..) |field_name, i| {
@@ -1718,144 +1734,18 @@ pub fn printFloat(w: *Writer, value: anytype, options: std.fmt.Number) Error!voi
     const mode: std.fmt.float.Mode = switch (options.mode) {
         .decimal => .decimal,
         .scientific => .scientific,
-        .binary, .octal, .hex => unreachable,
+        .hex => .hex,
+        .binary, .octal => unreachable,
     };
     var buf: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
     const s = std.fmt.float.render(&buf, value, .{
         .mode = mode,
         .precision = options.precision,
+        .case = options.case,
     }) catch |err| switch (err) {
         error.BufferTooSmall => "(float)",
     };
     return w.alignBuffer(s, options.width orelse s.len, options.alignment, options.fill);
-}
-
-/// Uses a smaller stack buffer; asserts mode is not decimal or scientific.
-pub fn printFloatHexOptions(w: *Writer, value: anytype, options: std.fmt.Number) Error!void {
-    var buf: [50]u8 = undefined; // for aligning
-    var sub_writer: Writer = .fixed(&buf);
-    switch (options.mode) {
-        .decimal => unreachable,
-        .scientific => unreachable,
-        .binary => @panic("TODO"),
-        .octal => @panic("TODO"),
-        .hex => {},
-    }
-    printFloatHex(&sub_writer, value, options.case, options.precision) catch unreachable; // buf is large enough
-
-    const printed = sub_writer.buffered();
-    return w.alignBuffer(printed, options.width orelse printed.len, options.alignment, options.fill);
-}
-
-pub fn printFloatHex(w: *Writer, value: anytype, case: std.fmt.Case, opt_precision: ?usize) Error!void {
-    const v = switch (@TypeOf(value)) {
-        // comptime_float internally is a f128; this preserves precision.
-        comptime_float => @as(f128, value),
-        else => value,
-    };
-
-    if (std.math.signbit(v)) try w.writeByte('-');
-    if (std.math.isNan(v)) return w.writeAll(switch (case) {
-        .lower => "nan",
-        .upper => "NAN",
-    });
-    if (std.math.isInf(v)) return w.writeAll(switch (case) {
-        .lower => "inf",
-        .upper => "INF",
-    });
-
-    const T = @TypeOf(v);
-    const TU = @Int(.unsigned, @bitSizeOf(T));
-
-    const mantissa_bits = std.math.floatMantissaBits(T);
-    const fractional_bits = std.math.floatFractionalBits(T);
-    const exponent_bits = std.math.floatExponentBits(T);
-    const mantissa_mask = (1 << mantissa_bits) - 1;
-    const exponent_mask = (1 << exponent_bits) - 1;
-    const exponent_bias = (1 << (exponent_bits - 1)) - 1;
-
-    const as_bits: TU = @bitCast(v);
-    var mantissa = as_bits & mantissa_mask;
-    var exponent: i32 = @as(u16, @truncate((as_bits >> mantissa_bits) & exponent_mask));
-
-    const is_denormal = exponent == 0 and mantissa != 0;
-    const is_zero = exponent == 0 and mantissa == 0;
-
-    if (is_zero) {
-        // Handle this case here to simplify the logic below.
-        try w.writeAll("0x0");
-        if (opt_precision) |precision| {
-            if (precision > 0) {
-                try w.writeAll(".");
-                try w.splatByteAll('0', precision);
-            }
-        } else {
-            try w.writeAll(".0");
-        }
-        try w.writeAll("p0");
-        return;
-    }
-
-    if (is_denormal) {
-        // Adjust the exponent for printing.
-        exponent += 1;
-    } else {
-        if (fractional_bits == mantissa_bits)
-            mantissa |= 1 << fractional_bits; // Add the implicit integer bit.
-    }
-
-    const mantissa_digits = (fractional_bits + 3) / 4;
-    // Fill in zeroes to round the fraction width to a multiple of 4.
-    mantissa <<= mantissa_digits * 4 - fractional_bits;
-
-    if (opt_precision) |precision| {
-        // Round if needed.
-        if (precision < mantissa_digits) {
-            // We always have at least 4 extra bits.
-            var extra_bits = (mantissa_digits - precision) * 4;
-            // The result LSB is the Guard bit, we need two more (Round and
-            // Sticky) to round the value.
-            while (extra_bits > 2) {
-                mantissa = (mantissa >> 1) | (mantissa & 1);
-                extra_bits -= 1;
-            }
-            // Round to nearest, tie to even.
-            mantissa |= @intFromBool(mantissa & 0b100 != 0);
-            mantissa += 1;
-            // Drop the excess bits.
-            mantissa >>= 2;
-            // Restore the alignment.
-            mantissa <<= @as(std.math.Log2Int(TU), @intCast((mantissa_digits - precision) * 4));
-
-            const overflow = mantissa & (1 << 1 + mantissa_digits * 4) != 0;
-            // Prefer a normalized result in case of overflow.
-            if (overflow) {
-                mantissa >>= 1;
-                exponent += 1;
-            }
-        }
-    }
-
-    // +1 for the decimal part.
-    var buf: [1 + mantissa_digits]u8 = undefined;
-    assert(std.fmt.printInt(&buf, mantissa, 16, case, .{ .fill = '0', .width = 1 + mantissa_digits }) == buf.len);
-
-    try w.writeAll("0x");
-    try w.writeByte(buf[0]);
-    const trimmed = std.mem.trimEnd(u8, buf[1..], "0");
-    if (opt_precision) |precision| {
-        if (precision > 0) try w.writeAll(".");
-    } else if (trimmed.len > 0) {
-        try w.writeAll(".");
-    }
-    try w.writeAll(trimmed);
-    // Add trailing zeros if explicitly requested.
-    if (opt_precision) |precision| if (precision > 0) {
-        if (precision > trimmed.len)
-            try w.splatByteAll('0', precision - trimmed.len);
-    };
-    try w.writeAll("p");
-    try w.printInt(exponent - exponent_bias, 10, case, .{});
 }
 
 pub const ByteSizeUnits = enum {
@@ -1997,7 +1887,7 @@ pub fn writeLeb128(w: *Writer, value: anytype) Error!void {
         return;
     }
 
-    const Byte = packed struct { bits: u7, more: bool };
+    const Byte = bitpack struct { bits: u7, more: bool };
     const Int = std.math.ByteAlignedInt(T);
 
     const max_bytes = @divFloor(info.bits - 1, 7) + 1;

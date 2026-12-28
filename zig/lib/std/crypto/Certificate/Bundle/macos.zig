@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const fs = std.fs;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
@@ -59,7 +59,7 @@ fn scanReader(cb: *Bundle, gpa: Allocator, reader: *Io.Reader, now_sec: i64) !vo
             continue;
         }
 
-        var record_list = try gpa.alloc(u32, table_header.record_count);
+        var record_list = try gpa.alloc(u32, table_header.record_numbers_count);
         defer gpa.free(record_list);
 
         var record_idx: u32 = 0;
