@@ -38,6 +38,8 @@ public:
                               const MCSubtargetInfo &STI, raw_ostream &O);
   void printFenceArg(const MCInst *MI, unsigned OpNo,
                      const MCSubtargetInfo &STI, raw_ostream &O);
+  void printSMTVType(const MCInst *MI, unsigned OpNo,
+                     const MCSubtargetInfo &STI, raw_ostream &O);
   void printFRMArg(const MCInst *MI, unsigned OpNo, const MCSubtargetInfo &STI,
                    raw_ostream &O);
   void printFRMArgLegacy(const MCInst *MI, unsigned OpNo,
@@ -52,6 +54,10 @@ public:
                        const MCSubtargetInfo &STI, raw_ostream &O);
   void printVMaskReg(const MCInst *MI, unsigned OpNo,
                      const MCSubtargetInfo &STI, raw_ostream &O);
+  void printVScaleReg(const MCInst *MI, unsigned OpNo,
+                      const MCSubtargetInfo &STI, raw_ostream &O);
+  void printTileLambda(const MCInst *MI, unsigned OpNo,
+                       const MCSubtargetInfo &STI, raw_ostream &O);
   void printImm(const MCInst *MI, unsigned OpNo, const MCSubtargetInfo &STI,
                 raw_ostream &O);
   void printRegList(const MCInst *MI, unsigned OpNo, const MCSubtargetInfo &STI,
@@ -88,6 +94,8 @@ public:
                                 const MCSubtargetInfo &STI, raw_ostream &O);
   void printSelect_16_AsmOperand(const MCInst *MI, int OpNum,
                                  const MCSubtargetInfo &STI, raw_ostream &O);
+  void printSelect_32_AsmOperand(const MCInst *MI, int OpNum,
+                                 const MCSubtargetInfo &STI, raw_ostream &O);
   void printOffset_16_16_AsmOperand(const MCInst *MI, int OpNum,
                                     const MCSubtargetInfo &STI, raw_ostream &O);
   void printOffset_256_8_AsmOperand(const MCInst *MI, int OpNum,
@@ -99,6 +107,9 @@ public:
                                     const MCSubtargetInfo &STI, raw_ostream &O);
   void printOffset_256_4_AsmOperand(const MCInst *MI, int OpNum,
                                     const MCSubtargetInfo &STI, raw_ostream &O);
+  void printOffset_256_32_AsmOperand(const MCInst *MI, int OpNum,
+                                     const MCSubtargetInfo &STI,
+                                     raw_ostream &O);
   void printSATOperand(const MCInst *MI, int OpNum, const MCSubtargetInfo &STI,
                        raw_ostream &O);
   void printRMOperand(const MCInst *MI, int OpNum, const MCSubtargetInfo &STI,

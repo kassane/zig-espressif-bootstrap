@@ -6,9 +6,9 @@
 define dso_local void @test_vcmp_eq_s8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmp_eq_s8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vcmp.eq.s8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vcmp.eq.s8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:
@@ -26,9 +26,9 @@ declare <16 x i8> @llvm.riscv.esp.vcmp.eq.s8(<16 x i8>, <16 x i8>) #1
 define dso_local void @test_vcmp_gt_s8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmp_gt_s8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vcmp.gt.s8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vcmp.gt.s8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:
@@ -46,9 +46,9 @@ declare <16 x i8> @llvm.riscv.esp.vcmp.gt.s8(<16 x i8>, <16 x i8>) #1
 define dso_local void @test_vcmp_lt_s8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmp_lt_s8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vcmp.lt.s8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vcmp.lt.s8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:
@@ -66,9 +66,9 @@ declare <16 x i8> @llvm.riscv.esp.vcmp.lt.s8(<16 x i8>, <16 x i8>) #1
 define dso_local void @test_vcmp_eq_u8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmp_eq_u8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vcmp.eq.u8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vcmp.eq.u8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:
@@ -86,9 +86,9 @@ declare <16 x i8> @llvm.riscv.esp.vcmp.eq.u8.m(<16 x i8>, <16 x i8>) #1
 define dso_local void @test_vcmp_gt_u8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmp_gt_u8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vcmp.gt.u8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vcmp.gt.u8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:
@@ -106,9 +106,9 @@ declare <16 x i8> @llvm.riscv.esp.vcmp.gt.u8.m(<16 x i8>, <16 x i8>) #1
 define dso_local void @test_vcmp_lt_u8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmp_lt_u8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vcmp.lt.u8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vcmp.lt.u8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:

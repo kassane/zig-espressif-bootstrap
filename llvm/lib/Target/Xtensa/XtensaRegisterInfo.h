@@ -20,7 +20,8 @@
 #include "XtensaGenRegisterInfo.inc"
 
 namespace llvm {
-class TargetRegisterClass;
+class MCRegisterClass;
+using TargetRegisterClass = MCRegisterClass;
 class XtensaInstrInfo;
 class XtensaSubtarget;
 
@@ -53,8 +54,6 @@ public:
                            RegScavenger *RS = nullptr) const override;
 
   Register getFrameRegister(const MachineFunction &MF) const override;
-
-  bool requiresFrameIndexReplacementScavenging(const MachineFunction &MF) const override;
 };
 
 } // end namespace llvm

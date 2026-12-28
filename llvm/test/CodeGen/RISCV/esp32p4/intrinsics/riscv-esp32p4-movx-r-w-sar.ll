@@ -219,11 +219,11 @@ declare { <8 x i16>, <16 x i8>, ptr } @llvm.riscv.esp.vmul.s16.ld.incp(<8 x i16>
 define dso_local void @test_vmul_s16_st_incp_with_sar(ptr noundef %src1, ptr noundef %src2, ptr noundef %Qu, ptr noundef %dst_ptr, ptr noundef %qv_src, i32 noundef %sar_val) local_unnamed_addr #2 {
 ; ASM-LABEL: test_vmul_s16_st_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    esp.movx.w.sar a5
-; ASM-NEXT:    esp.vmul.s16.st.incp q2, a3, q0, q0, q1
+; ASM-NEXT:    esp.vmul.s16.st.incp q2, a3, q0, q1, q0
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -300,11 +300,11 @@ declare { <8 x i16>, <16 x i8>, ptr } @llvm.riscv.esp.cmul.s16.ld.incp(<8 x i16>
 define dso_local void @test_cmul_s16_st_incp_with_sar(ptr noundef %src1, ptr noundef %src2, ptr noundef %Qu, ptr noundef %dst_ptr, ptr noundef readnone captures(none) %qz_out, i32 noundef %sar_val) local_unnamed_addr #2 {
 ; ASM-LABEL: test_cmul_s16_st_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    esp.movx.w.sar a5
-; ASM-NEXT:    esp.cmul.s16.st.incp q2, a3, q0, q0, q1, 0
+; ASM-NEXT:    esp.cmul.s16.st.incp q2, a3, q0, q1, q0, 0
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -373,11 +373,11 @@ declare { <16 x i8>, <16 x i8>, ptr } @llvm.riscv.esp.cmul.s8.ld.incp(<16 x i8>,
 define dso_local void @test_cmul_s8_st_incp_with_sar(ptr noundef %src1, ptr noundef %src2, ptr noundef %Qu, ptr noundef %dst_ptr, ptr noundef readnone captures(none) %qz_out, i32 noundef %sar_val) local_unnamed_addr #2 {
 ; ASM-LABEL: test_cmul_s8_st_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    esp.movx.w.sar a5
-; ASM-NEXT:    esp.cmul.s8.st.incp q2, a3, q0, q0, q1, 0
+; ASM-NEXT:    esp.cmul.s8.st.incp q2, a3, q0, q1, q0, 0
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -449,11 +449,11 @@ declare { <8 x i16>, <16 x i8>, ptr } @llvm.riscv.esp.cmul.u16.ld.incp.m(<8 x i1
 define dso_local void @test_cmul_u16_st_incp_with_sar(ptr noundef %src1, ptr noundef %src2, ptr noundef %Qu, ptr noundef %dst_ptr, ptr noundef readnone captures(none) %qz_out, i32 noundef %sar_val) local_unnamed_addr #2 {
 ; ASM-LABEL: test_cmul_u16_st_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    esp.movx.w.sar a5
-; ASM-NEXT:    esp.cmul.u16.st.incp q2, a3, q0, q0, q1, 0
+; ASM-NEXT:    esp.cmul.u16.st.incp q2, a3, q0, q1, q0, 0
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -522,11 +522,11 @@ declare { <16 x i8>, <16 x i8>, ptr } @llvm.riscv.esp.cmul.u8.ld.incp.m(<16 x i8
 define dso_local void @test_cmul_u8_st_incp_with_sar(ptr noundef %src1, ptr noundef %src2, ptr noundef %Qu, ptr noundef %dst_ptr, ptr noundef readnone captures(none) %qz_out, i32 noundef %sar_val) local_unnamed_addr #2 {
 ; ASM-LABEL: test_cmul_u8_st_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    esp.movx.w.sar a5
-; ASM-NEXT:    esp.cmul.u8.st.incp q2, a3, q0, q0, q1, 0
+; ASM-NEXT:    esp.cmul.u8.st.incp q2, a3, q0, q1, q0, 0
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -546,10 +546,10 @@ define dso_local void @test_fft_ams_s16_ld_incp_with_sar(ptr noundef %src, ptr n
 ; ASM-LABEL: test_fft_ams_s16_ld_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    mv a5, a0
+; ASM-NEXT:    addi t3, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q0, a5, 16
-; ASM-NEXT:    addi a5, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a5, 16
 ; ASM-NEXT:    addi a5, a0, 32
+; ASM-NEXT:    esp.vld.128.ip q1, t3, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a5, 16
 ; ASM-NEXT:    esp.movx.w.sar a4
 ; ASM-NEXT:    esp.fft.ams.s16.ld.incp q0, a0, q1, q2, q0, q2, q1, 0
@@ -586,14 +586,14 @@ define dso_local void @test_fft_ams_s16_st_incp_with_sar(ptr noundef readonly ca
 ; ASM-LABEL: test_fft_ams_s16_st_incp_with_sar:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    mv t3, a7
+; ASM-NEXT:    mv t4, a6
 ; ASM-NEXT:    esp.vld.128.ip q0, a0, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q3, a3, 0
 ; ASM-NEXT:    esp.movx.w.sar t3
 ; ASM-NEXT:    esp.fft.ams.s16.st.incp q3, q0, a5, a4, q0, q2, q1, 0
-; ASM-NEXT:    mv a0, a6
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 0
+; ASM-NEXT:    esp.vst.128.ip q0, t4, 0
 ; ASM-NEXT:    ret
 entry:
   %Qx = load <8 x i16>, ptr %0, align 16, !tbaa !156
@@ -613,9 +613,9 @@ define dso_local void @test_fft_cmul_s16_ld_xp_with_sar(ptr noundef %src, ptr no
 ; ASM-LABEL: test_fft_cmul_s16_ld_xp_with_sar:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    mv a5, a0
+; ASM-NEXT:    addi t3, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q0, a5, 16
-; ASM-NEXT:    addi a5, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a5, 16
+; ASM-NEXT:    esp.vld.128.ip q1, t3, 16
 ; ASM-NEXT:    esp.movx.w.sar a4
 ; ASM-NEXT:    esp.fft.cmul.s16.ld.xp q1, a0, a1, q0, q1, q0, 0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 0

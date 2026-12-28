@@ -27,7 +27,7 @@ def : Proc<"esp8266", [FeatureDensity, FeatureNSA, FeatureMul16, FeatureMul32, F
 					   FeatureRegionProtection, FeaturePRID]>;
 
 def : Proc<"esp32s2", [FeatureDensity, FeatureWindowed, FeatureSEXT, FeatureNSA,  FeatureMul16, FeatureMul32, FeatureMul32High, FeatureTHREADPTR,
-                       FeatureDiv32, FeatureDataCache, FeatureDebug, FeatureException, FeatureHighPriInterrupts, FeatureHighPriInterruptsLevel7, 
+                       FeatureDiv32, FeatureDataCache, FeatureDebug, FeatureException, FeatureHighPriInterrupts, FeatureHighPriInterruptsLevel7,
                        FeatureCoprocessor, FeatureInterrupt, FeatureRelocatableVector,	FeatureTimers3, FeaturePRID, FeatureRegionProtection,
                        FeatureMiscSR, FeatureMINMAX, FeatureCLAMPS, FeatureESP32S2Ops, FeatureTextSectionLiterals]>;
 
@@ -35,11 +35,4 @@ def : Proc<"esp32s3", [FeatureDensity, FeatureSingleFloat, FeatureLoop, FeatureM
                        FeatureNSA, FeatureMul16, FeatureMul32, FeatureMul32High, FeatureS32C1I, FeatureTHREADPTR, FeatureDiv32,
                        FeatureDataCache, FeatureDebug, FeatureException, FeatureHighPriInterrupts, FeatureHighPriInterruptsLevel7, FeatureCoprocessor,
                        FeatureInterrupt, FeatureRelocatableVector, FeatureTimers3, FeaturePRID, FeatureRegionProtection, FeatureMiscSR,
-                       FeatureMINMAX, FeatureCLAMPS, FeatureESP32S3Ops, FeatureTextSectionLiterals]>;
-
-def : Proc<"cnl", [FeatureDensity, FeatureSingleFloat, FeatureLoop,  FeatureWindowed, FeatureBoolean, 
-                    FeatureSEXT, FeatureNSA, FeatureMul32, FeatureMul32High,  FeatureS32C1I,
-                    FeatureTHREADPTR, FeatureDiv32, FeatureDataCache, FeatureDebug, 
-                    FeatureException, FeatureHighPriInterrupts, FeatureCoprocessor,
-                    FeatureInterrupt, FeatureRelocatableVector, FeatureTimers1, FeaturePRID,
-                    FeatureRegionProtection, FeatureMiscSR, FeatureHIFI3]>; 
+                       FeatureMINMAX, FeatureCLAMPS, FeatureESP32S3Ops]>;

@@ -2,6 +2,8 @@
 // Test IR generation (Builtin -> Intrinsic)
 // RUN: %clang_cc1 -internal-isystem %S/../../../../lib/Headers -triple riscv32 -target-feature +xespv2p1 -emit-llvm -O1 -o - %s \
 // RUN: | FileCheck %s
+// RUN: %clang_cc1 -internal-isystem %S/../../../../lib/Headers -triple riscv32 -target-feature +xespv -emit-llvm -O1 -o - %s \
+// RUN: | FileCheck %s
 
 
 #include <riscv_esp32p4.h>
@@ -130,7 +132,7 @@ void test_zero_qacc(void *dst) {
 
 // Zero QACC and use QACC_L with PIE instruction
 // CHECK-LABEL: define dso_local void @test_zero_qacc_use_l(
-// CHECK-SAME: ptr noundef [[DST:%.*]], ptr noundef readonly captures(none) [[QX:%.*]], ptr noundef readonly captures(none) [[QY:%.*]]) local_unnamed_addr #[[ATTR0]] {
+// CHECK-SAME: ptr noundef [[DST:%.*]], ptr nofree noundef readonly captures(none) [[QX:%.*]], ptr nofree noundef readonly captures(none) [[QY:%.*]]) local_unnamed_addr #[[ATTR0]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } @llvm.riscv.esp.zero.qacc()
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } [[TMP0]], 0
@@ -154,7 +156,7 @@ void test_zero_qacc_use_l(void *dst, esp_vec128_16_t *Qx, esp_vec128_16_t *Qy) {
 
 // Zero QACC and use QACC_H with PIE instruction
 // CHECK-LABEL: define dso_local void @test_zero_qacc_use_h(
-// CHECK-SAME: ptr noundef [[DST:%.*]], ptr noundef readonly captures(none) [[QX:%.*]], ptr noundef readonly captures(none) [[QY:%.*]]) local_unnamed_addr #[[ATTR0]] {
+// CHECK-SAME: ptr noundef [[DST:%.*]], ptr nofree noundef readonly captures(none) [[QX:%.*]], ptr nofree noundef readonly captures(none) [[QY:%.*]]) local_unnamed_addr #[[ATTR0]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } @llvm.riscv.esp.zero.qacc()
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } [[TMP0]], 2

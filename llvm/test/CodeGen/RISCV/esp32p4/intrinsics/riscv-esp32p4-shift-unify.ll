@@ -5,17 +5,17 @@
 define dso_local void @test_vsld_8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vsld_8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vsld.8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vsld.8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_vsld_8:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM2P2-NEXT:    esp.vsld.8 q0, q0, q1
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM2P2-NEXT:    esp.vsld.8 q0, q1, q0
 ; ASM2P2-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM2P2-NEXT:    ret
 entry:
@@ -31,17 +31,17 @@ entry:
 define dso_local void @test_vsrd_8(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vsrd_8:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vsrd.8 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vsrd.8 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_vsrd_8:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM2P2-NEXT:    esp.vsrd.8 q0, q0, q1
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM2P2-NEXT:    esp.vsrd.8 q0, q1, q0
 ; ASM2P2-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM2P2-NEXT:    ret
 entry:
@@ -57,17 +57,17 @@ entry:
 define dso_local void @test_vsld_16(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vsld_16:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vsld.16 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vsld.16 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_vsld_16:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM2P2-NEXT:    esp.vsld.16 q0, q0, q1
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM2P2-NEXT:    esp.vsld.16 q0, q1, q0
 ; ASM2P2-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM2P2-NEXT:    ret
 entry:
@@ -86,17 +86,17 @@ entry:
 define dso_local void @test_vsrd_16(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vsrd_16:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vsrd.16 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vsrd.16 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_vsrd_16:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM2P2-NEXT:    esp.vsrd.16 q0, q0, q1
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM2P2-NEXT:    esp.vsrd.16 q0, q1, q0
 ; ASM2P2-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM2P2-NEXT:    ret
 entry:
@@ -115,17 +115,17 @@ entry:
 define dso_local void @test_vsld_32(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vsld_32:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vsld.32 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vsld.32 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_vsld_32:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM2P2-NEXT:    esp.vsld.32 q0, q0, q1
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM2P2-NEXT:    esp.vsld.32 q0, q1, q0
 ; ASM2P2-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM2P2-NEXT:    ret
 entry:
@@ -144,17 +144,17 @@ entry:
 define dso_local void @test_vsrd_32(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vsrd_32:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.vsrd.32 q0, q0, q1
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.vsrd.32 q0, q1, q0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_vsrd_32:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM2P2-NEXT:    esp.vsrd.32 q0, q0, q1
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM2P2-NEXT:    esp.vsrd.32 q0, q1, q0
 ; ASM2P2-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM2P2-NEXT:    ret
 entry:

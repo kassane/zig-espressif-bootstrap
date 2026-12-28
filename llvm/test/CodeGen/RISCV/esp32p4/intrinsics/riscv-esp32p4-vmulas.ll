@@ -6,10 +6,10 @@
 define dso_local ptr @test_vmulas_s8_qacc(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vmulas_s8_qacc:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
-; ASM-NEXT:    esp.vmulas.s8.qacc q0, q1
+; ASM-NEXT:    esp.vmulas.s8.qacc q1, q0
 ; ASM-NEXT:    esp.st.qacc.l.l.128.ip a2, 16
 ; ASM-NEXT:    mv a0, a2
 ; ASM-NEXT:    ret
@@ -34,10 +34,10 @@ declare ptr @llvm.riscv.esp.st.qacc.l.l.128.ip(<16 x i8>, ptr, i32) #1
 define dso_local ptr @test_vmulas_s16_qacc(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vmulas_s16_qacc:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
-; ASM-NEXT:    esp.vmulas.s16.qacc q0, q1
+; ASM-NEXT:    esp.vmulas.s16.qacc q1, q0
 ; ASM-NEXT:    esp.st.qacc.l.l.128.ip a2, 16
 ; ASM-NEXT:    mv a0, a2
 ; ASM-NEXT:    ret
@@ -62,10 +62,10 @@ entry:
 define dso_local ptr @test_vmulas_s8_qacc_ld_ip(ptr noundef %src1, ptr noundef %src2, ptr noundef %src3) local_unnamed_addr #2 {
 ; ASM-LABEL: test_vmulas_s8_qacc_ld_ip:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
-; ASM-NEXT:    esp.vmulas.s8.qacc.ld.ip q0, a2, 16, q0, q1
+; ASM-NEXT:    esp.vmulas.s8.qacc.ld.ip q0, a2, 16, q1, q0
 ; ASM-NEXT:    mv a0, a2
 ; ASM-NEXT:    ret
 entry:
@@ -86,10 +86,10 @@ entry:
 define dso_local ptr @test_vmulas_s8_qacc_st_ip(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vmulas_s8_qacc_st_ip:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
-; ASM-NEXT:    esp.vmulas.s8.qacc.st.ip q1, a2, 16, q0, q1
+; ASM-NEXT:    esp.vmulas.s8.qacc.st.ip q0, a2, 16, q1, q0
 ; ASM-NEXT:    mv a0, a2
 ; ASM-NEXT:    ret
 entry:
@@ -138,10 +138,10 @@ declare i32 @llvm.riscv.esp.movx.r.xacc.l(i32) #5
 define dso_local ptr @test_vmulas_s8_qacc_ldbc_incp(ptr noundef %src1, ptr noundef %src2, ptr noundef %src3) local_unnamed_addr #2 {
 ; ASM-LABEL: test_vmulas_s8_qacc_ldbc_incp:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
-; ASM-NEXT:    esp.vmulas.s8.qacc.ldbc.incp q0, a2, q0, q1
+; ASM-NEXT:    esp.vmulas.s8.qacc.ldbc.incp q0, a2, q1, q0
 ; ASM-NEXT:    mv a0, a2
 ; ASM-NEXT:    ret
 entry:

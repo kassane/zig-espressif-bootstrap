@@ -34,6 +34,8 @@ public:
   eliminateCallFramePseudoInstr(MachineFunction &MF, MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator I) const override;
 
+  bool hasReservedCallFrame(const MachineFunction &MF) const override;
+
   bool spillCalleeSavedRegisters(MachineBasicBlock &MBB,
                                  MachineBasicBlock::iterator MI,
                                  ArrayRef<CalleeSavedInfo> CSI,
@@ -49,6 +51,14 @@ public:
 
   void processFunctionBeforeFrameFinalized(MachineFunction &MF,
                                            RegScavenger *RS) const override;
+
+  // The default assumes that the frame pointer is at the opposite end of the
+  // frame from SP, and allocates the slot near the incoming SP. Here the frame
+  // pointer equals SP after the prologue, so that slot could be out of reach.
+  bool allocateScavengingFrameIndexesNearIncomingSP(
+      const MachineFunction &MF) const override {
+    return false;
+  }
 
 protected:
   bool hasFPImpl(const MachineFunction &MF) const override;

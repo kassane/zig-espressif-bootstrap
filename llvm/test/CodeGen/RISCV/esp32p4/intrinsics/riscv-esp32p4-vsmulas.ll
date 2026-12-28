@@ -12,8 +12,8 @@ define dso_local ptr @test_vsmulas_s8_qacc(ptr noundef %src, ptr noundef %dst) l
 ; ASM-NEXT:    li a0, 1
 ; ASM-NEXT:    esp.vsmulas.s8.qacc q0, q0, a0
 ; ASM-NEXT:    esp.srcmb.s8.qacc q0, a2, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a1, 16
 ; ASM-NEXT:    mv a0, a1
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src, i32 16)
@@ -44,8 +44,8 @@ define dso_local ptr @test_vsmulas_s16_qacc(ptr noundef %src, ptr noundef %dst) 
 ; ASM-NEXT:    li a0, 2
 ; ASM-NEXT:    esp.vsmulas.s16.qacc q0, q0, a0
 ; ASM-NEXT:    esp.srcmb.s16.qacc q0, a2, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a1, 16
 ; ASM-NEXT:    mv a0, a1
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src, i32 16)
@@ -78,8 +78,8 @@ define dso_local ptr @test_vsmulas_u8_qacc(ptr noundef %src, ptr noundef %dst) l
 ; ASM-NEXT:    li a0, 3
 ; ASM-NEXT:    esp.vsmulas.u8.qacc q0, q0, a0
 ; ASM-NEXT:    esp.srcmb.s8.qacc q0, a2, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a1, 16
 ; ASM-NEXT:    mv a0, a1
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src, i32 16)
@@ -108,8 +108,8 @@ define dso_local ptr @test_vsmulas_u16_qacc(ptr noundef %src, ptr noundef %dst) 
 ; ASM-NEXT:    li a0, 4
 ; ASM-NEXT:    esp.vsmulas.u16.qacc q0, q0, a0
 ; ASM-NEXT:    esp.srcmb.s16.qacc q0, a2, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a1, 16
 ; ASM-NEXT:    mv a0, a1
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src, i32 16)
@@ -140,8 +140,8 @@ define dso_local ptr @test_vsmulas_s8_qacc_old(ptr noundef %src1, ptr noundef %s
 ; ASM-NEXT:    li a0, 5
 ; ASM-NEXT:    esp.vsmulas.s8.qacc q0, q1, a0
 ; ASM-NEXT:    esp.srcmb.s8.qacc q0, a3, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    mv a0, a2
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -172,8 +172,8 @@ define dso_local ptr @test_vsmulas_s16_qacc_old(ptr noundef %src1, ptr noundef %
 ; ASM-NEXT:    li a0, 7
 ; ASM-NEXT:    esp.vsmulas.s16.qacc q0, q1, a0
 ; ASM-NEXT:    esp.srcmb.s16.qacc q0, a3, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    mv a0, a2
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -206,8 +206,8 @@ define dso_local ptr @test_vsmulas_s8_qacc_ld_incp(ptr noundef %src1, ptr nounde
 ; ASM-NEXT:    esp.mov.s8.qacc q0
 ; ASM-NEXT:    esp.vsmulas.s8.qacc.ld.incp q0, a0, q0, q1, 3
 ; ASM-NEXT:    esp.srcmb.s8.qacc q0, a4, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a3, 16
 ; ASM-NEXT:    mv a0, a3
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -240,8 +240,8 @@ define dso_local ptr @test_vsmulas_u8_qacc_old(ptr noundef %src1, ptr noundef %s
 ; ASM-NEXT:    li a0, 9
 ; ASM-NEXT:    esp.vsmulas.u8.qacc q0, q1, a0
 ; ASM-NEXT:    esp.srcmb.s8.qacc q0, a3, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    mv a0, a2
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -272,8 +272,8 @@ define dso_local ptr @test_vsmulas_u16_qacc_old(ptr noundef %src1, ptr noundef %
 ; ASM-NEXT:    li a0, 15
 ; ASM-NEXT:    esp.vsmulas.u16.qacc q0, q1, a0
 ; ASM-NEXT:    esp.srcmb.u16.qacc q0, a3, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    mv a0, a2
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -308,8 +308,8 @@ define dso_local ptr @test_vsmulas_s16_qacc_ld_incp(ptr noundef %src1, ptr nound
 ; ASM-NEXT:    esp.mov.s16.qacc q0
 ; ASM-NEXT:    esp.vsmulas.s16.qacc.ld.incp q0, a0, q0, q1, 2
 ; ASM-NEXT:    esp.srcmb.s16.qacc q0, a4, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a3, 16
 ; ASM-NEXT:    mv a0, a3
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -344,8 +344,8 @@ define dso_local ptr @test_vsmulas_u16_qacc_ld_incp(ptr noundef %src1, ptr nound
 ; ASM-NEXT:    esp.mov.u16.qacc q0
 ; ASM-NEXT:    esp.vsmulas.u16.qacc.ld.incp q0, a0, q0, q1, 4
 ; ASM-NEXT:    esp.srcmb.u16.qacc q0, a4, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a3, 16
 ; ASM-NEXT:    mv a0, a3
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -380,8 +380,8 @@ define dso_local ptr @test_vsmulas_u8_qacc_ld_incp(ptr noundef %src1, ptr nounde
 ; ASM-NEXT:    esp.mov.u8.qacc q0
 ; ASM-NEXT:    esp.vsmulas.u8.qacc.ld.incp q0, a0, q0, q1, 5
 ; ASM-NEXT:    esp.srcmb.s8.qacc q0, a4, 1
+; ASM-NEXT:    esp.vst.128.ip q0, a3, 16
 ; ASM-NEXT:    mv a0, a3
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)

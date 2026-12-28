@@ -17,6 +17,7 @@
 #include "RISCVDotprodSplitter.h"
 #include "RISCVESP32P4ConditionSplit.h"
 #include "RISCVESP32P4FunctionSpecialization.h"
+#include "RISCVESP32P4LICM.h"
 #include "RISCVESP32P4LoopPatternToIntrinsic.h"
 #include "RISCVESP32P4LoopVectorizeExtractor.h"
 #include "RISCVESP32P4LoopVersioning.h"
@@ -24,6 +25,7 @@
 #include "RISCVEsp32P4MemIntrin.h"
 #include "RISCVIntLoopUnrollAndRemainder.h"
 #include "RISCVLoopUnrollAndRemainder.h"
+#include "RISCVLoopVectorizeSimd.h"
 #include "RISCVMachineFunctionInfo.h"
 #include "RISCVMachineScheduler.h"
 #include "RISCVSplitLoopByLength.h"
@@ -129,6 +131,11 @@ static cl::opt<bool> EnableCFIInstrInserter(
     cl::desc("Enable CFI Instruction Inserter for RISC-V"), cl::init(false),
     cl::Hidden);
 
+static cl::opt<bool>
+    EnableSelectOpt("riscv-select-opt", cl::Hidden,
+                    cl::desc("Enable select to branch optimizations"),
+                    cl::init(true));
+
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   RegisterTargetMachine<RISCVTargetMachine> X(getTheRISCV32Target());
   RegisterTargetMachine<RISCVTargetMachine> Y(getTheRISCV64Target());
@@ -139,15 +146,18 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVO0PreLegalizerCombinerPass(*PR);
   initializeRISCVPreLegalizerCombinerPass(*PR);
   initializeRISCVPostLegalizerCombinerPass(*PR);
-  initializeKCFIPass(*PR);
+  initializeMachineKCFILegacyPass(*PR);
   initializeRISCVDeadRegisterDefinitionsPass(*PR);
   initializeRISCVLateBranchOptPass(*PR);
   initializeRISCVMakeCompressibleOptPass(*PR);
+  initializeRISCVQCRelaxMarkingPass(*PR);
   initializeRISCVGatherScatterLoweringPass(*PR);
   initializeRISCVCodeGenPrepareLegacyPassPass(*PR);
   initializeRISCVPostRAExpandPseudoPass(*PR);
   initializeRISCVMergeBaseOffsetOptPass(*PR);
   initializeRISCVOptWInstrsPass(*PR);
+  initializeRISCVESP32P4PIEMergePassPass(*PR);
+  initializeRISCVESP32P4IPToXPPass(*PR);
   initializeRISCVFoldMemOffsetPass(*PR);
   initializeRISCVPreRAExpandPseudoPass(*PR);
   initializeRISCVExpandPseudoPass(*PR);
@@ -169,7 +179,11 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVPromoteConstantPass(*PR);
 }
 
-static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
+static Reloc::Model getEffectiveRelocModel(const Triple &TT,
+                                           std::optional<Reloc::Model> RM) {
+  if (TT.isOSBinFormatMachO())
+    return RM.value_or(Reloc::PIC_);
+
   return RM.value_or(Reloc::Static);
 }
 
@@ -187,7 +201,7 @@ RISCVTargetMachine::RISCVTargetMachine(const Target &T, const Triple &TT,
                                        CodeGenOptLevel OL, bool JIT)
     : CodeGenTargetMachineImpl(
           T, TT.computeDataLayout(Options.MCOptions.getABIName()), TT, CPU, FS,
-          Options, getEffectiveRelocModel(RM),
+          Options, getEffectiveRelocModel(TT, RM),
           getEffectiveCodeModel(CM, CodeModel::Small), OL),
       TLOF(createTLOF(TT)) {
   initAsmInfo();
@@ -262,10 +276,6 @@ RISCVTargetMachine::getSubtargetImpl(const Function &F) const {
                            << CPU << TuneCPU << FS;
   auto &I = SubtargetMap[Key];
   if (!I) {
-    // This needs to be done before we create a new subtarget since any
-    // creation will depend on the TM and the code generation flags on the
-    // function that reside in TargetOptions.
-    resetTargetOptions(F);
     auto ABIName = Options.MCOptions.getABIName();
     if (const MDString *ModuleTargetABI = dyn_cast_or_null<MDString>(
             F.getParent()->getModuleFlag("target-abi"))) {
@@ -308,6 +318,11 @@ RISCVTargetMachine::createMachineScheduler(MachineSchedContext *C) const {
   const RISCVSubtarget &ST = C->MF->getSubtarget<RISCVSubtarget>();
   ScheduleDAGMILive *DAG = createSchedLive<RISCVPreRAMachineSchedStrategy>(C);
 
+  // Add MacroFusion mutation first with a higher priority than later clustering
+  const auto &MacroFusions = ST.getMacroFusions();
+  if (!MacroFusions.empty())
+    DAG->addMutation(createMacroFusionDAGMutation(MacroFusions));
+
   if (ST.enableMISchedLoadClustering())
     DAG->addMutation(createLoadClusterDAGMutation(
         DAG->TII, DAG->TRI, /*ReorderWhileClustering=*/true));
@@ -326,6 +341,11 @@ ScheduleDAGInstrs *
 RISCVTargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
   const RISCVSubtarget &ST = C->MF->getSubtarget<RISCVSubtarget>();
   ScheduleDAGMI *DAG = createSchedPostRA(C);
+
+  // Add MacroFusion mutation first with a higher priority than later clustering
+  const auto &MacroFusions = ST.getMacroFusions();
+  if (!MacroFusions.empty())
+    DAG->addMutation(createMacroFusionDAGMutation(MacroFusions));
 
   if (ST.enablePostMISchedLoadClustering())
     DAG->addMutation(createLoadClusterDAGMutation(
@@ -493,6 +513,9 @@ void RISCVPassConfig::addIRPasses() {
   }
 
   TargetPassConfig::addIRPasses();
+
+  if (getOptLevel() == CodeGenOptLevel::Aggressive && EnableSelectOpt)
+    addPass(createSelectOptimizePass());
 }
 
 bool RISCVPassConfig::addPreISel() {
@@ -506,8 +529,8 @@ bool RISCVPassConfig::addPreISel() {
   }
 
   if ((TM->getOptLevel() != CodeGenOptLevel::None &&
-       EnableGlobalMerge == cl::BOU_UNSET) ||
-      EnableGlobalMerge == cl::BOU_TRUE) {
+       EnableGlobalMerge == cl::boolOrDefault::BOU_UNSET) ||
+      EnableGlobalMerge == cl::boolOrDefault::BOU_TRUE) {
     // FIXME: Like AArch64, we disable extern global merging by default due to
     // concerns it might regress some workloads. Unlike AArch64, we don't
     // currently support enabling the pass in an "OnlyOptimizeForSize" mode.
@@ -589,6 +612,19 @@ void RISCVPassConfig::addPreEmitPass() {
   // basic block alignment. It must be done before Branch Relaxation to
   // prevent the adjusted offset exceeding the branch range.
   addPass(createRISCVIndirectBranchTrackingPass());
+  // H4 pipeline hazard: insert NOPs so MAC/MUL rd and XACC have at least 2
+  // instructions before use (Def 3 per H4 ISA). This runs after the PostRA
+  // scheduler and block placement so no later reordering pass can move the
+  // inserted NOPs away from the def/use pair, and before branch relaxation
+  // so relaxation sees the inserted NOP size growth. Later passes (branch
+  // relaxation, compression, pseudo expansion, outlining) cannot remove
+  // instructions between a def and its use. Register unconditionally:
+  // CreateTargetPostRAHazardRecognizer already returns nullptr unless the
+  // function's subtarget hasVendorXespdsp(), which correctly handles both
+  // -xespdsp (a feature-string contains() check would match it) and
+  // per-function target-features attributes (which a CPU/string check on
+  // the TargetMachine would miss).
+  addPass(&PostRAHazardRecognizerID);
   addPass(&BranchRelaxationPassID);
   addPass(createRISCVMakeCompressibleOptPass());
 }
@@ -602,13 +638,18 @@ void RISCVPassConfig::addPreEmitPass2() {
   }
   addPass(createRISCVExpandPseudoPass());
 
+  // Add QC Relaxation Markers as late as possible, and only for RV32
+  if (TM->getOptLevel() != CodeGenOptLevel::None &&
+      TM->getTargetTriple().isRISCV32())
+    addPass(createRISCVQCRelaxMarkingPass());
+
   // Schedule the expansion of AMOs at the last possible moment, avoiding the
   // possibility for other passes to break the requirements for forward
   // progress in the LR/SC block.
   addPass(createRISCVExpandAtomicPseudoPass());
 
   // KCFI indirect call checks are lowered to a bundle.
-  addPass(createUnpackMachineBundles([&](const MachineFunction &MF) {
+  addPass(createUnpackMachineBundlesLegacy([&](const MachineFunction &MF) {
     return MF.getFunction().getParent()->getModuleFlag("kcfi");
   }));
 
@@ -617,6 +658,11 @@ void RISCVPassConfig::addPreEmitPass2() {
 }
 
 void RISCVPassConfig::addMachineSSAOptimization() {
+  // It's beneficial to reduce the VL to enable more
+  // Machine SSA optimizations.
+  if (TM->getOptLevel() != CodeGenOptLevel::None)
+    addPass(createRISCVVLOptimizerPass());
+
   addPass(createRISCVVectorPeepholePass());
   addPass(createRISCVFoldMemOffsetPass());
 
@@ -629,9 +675,10 @@ void RISCVPassConfig::addMachineSSAOptimization() {
 
 void RISCVPassConfig::addPreRegAlloc() {
   addPass(createRISCVPreRAExpandPseudoPass());
+  addPass(createRISCVESP32P4PIEMergePass());
   if (TM->getOptLevel() != CodeGenOptLevel::None) {
+    addPass(createRISCVESP32P4IPToXPPass());
     addPass(createRISCVMergeBaseOffsetOptPass());
-    addPass(createRISCVVLOptimizerPass());
     // Add Zilsd pre-allocation load/store optimization
     addPass(createRISCVPreAllocZilsdOptPass());
   }
@@ -675,8 +722,8 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   });
 
   PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
+      [this](StringRef Name, FunctionPassManager &FPM,
+             ArrayRef<PassBuilder::PipelineElement>) {
         if (Name == "riscv-split-loop-by-length") {
           FPM.addPass(RISCVSplitLoopByLengthPass());
           return true;
@@ -689,16 +736,24 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
           FPM.addPass(RISCVLoopUnrollAndRemainderPass());
           return true;
         }
+        if (Name == "riscv-esp32p4-licm") {
+          FPM.addPass(RISCVESP32P4LICMPass());
+          return true;
+        }
         if (Name == "riscv-esp32p4-function-specialization") {
           FPM.addPass(RISCVESP32P4FunctionSpecializationPass());
           return true;
         }
         if (Name == "riscv-esp32-p4-memmove") {
-          FPM.addPass(RISCVESP32P4MemmovePass());
+          FPM.addPass(RISCVESP32P4MemmovePass(this));
+          return true;
+        }
+        if (Name == "riscv-loop-vectorize-simd") {
+          FPM.addPass(RISCVLoopVectorizeSimdPass());
           return true;
         }
         if (Name == "riscv-esp32-p4-mem-intrin") {
-          FPM.addPass(RISCVEsp32P4MemIntrinPass());
+          FPM.addPass(RISCVEsp32P4MemIntrinPass(this));
           return true;
         }
         if (Name == "riscv-int-loop-unroll-and-remainder") {
@@ -736,30 +791,30 @@ void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         }
         return false;
       });
-  PB.registerOptimizerLastEPCallback([](ModulePassManager &PM,
-                                        OptimizationLevel Level,
-                                        ThinOrFullLTOPhase Phase) {
+  PB.registerOptimizerLastEPCallback([this](ModulePassManager &PM,
+                                            OptimizationLevel Level,
+                                            ThinOrFullLTOPhase Phase) {
     if (EnableEsp32P4Optimize &&
         (Level == OptimizationLevel::O3 || Level == OptimizationLevel::O2)) {
-      EnableRISCVSplitLoopByLength = true;
-      EnableRISCVCustomLICM = true;
-      EnableRISCVLoopUnrollAndRemainder = true;
       FunctionPassManager FPM;
-      FPM.addPass(RISCVSplitLoopByLengthPass());
-      FPM.addPass(RISCVCustomLICMPass());
-      FPM.addPass(RISCVLoopUnrollAndRemainderPass());
+      FPM.addPass(RISCVSplitLoopByLengthPass(/*ForceEnable=*/true));
+      FPM.addPass(RISCVCustomLICMPass(/*ForceEnable=*/true));
+      FPM.addPass(RISCVLoopUnrollAndRemainderPass(/*ForceEnable=*/true));
       PM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
     }
+    // Defer memopt expansion past ThinLTO pre-link so memcpy/memmove intrinsics
+    // remain visible to cross-module LTO and are lowered once in post-link.
     if ((EnableRISCVESP32P4Memmove || EnableRISCVEsp32P4MemIntrin ||
          EnableEsp32P4MemOpt) &&
+        Phase != ThinOrFullLTOPhase::ThinLTOPreLink &&
         (Level == OptimizationLevel::O3 || Level == OptimizationLevel::O2)) {
       FunctionPassManager FPM;
       // Bundle enables both; memmove runs first (same order as with the
       // individual flags).
       if (EnableRISCVESP32P4Memmove || EnableEsp32P4MemOpt)
-        FPM.addPass(RISCVESP32P4MemmovePass());
+        FPM.addPass(RISCVESP32P4MemmovePass(this));
       if (EnableRISCVEsp32P4MemIntrin || EnableEsp32P4MemOpt)
-        FPM.addPass(RISCVEsp32P4MemIntrinPass());
+        FPM.addPass(RISCVEsp32P4MemIntrinPass(this));
       PM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
     }
   });

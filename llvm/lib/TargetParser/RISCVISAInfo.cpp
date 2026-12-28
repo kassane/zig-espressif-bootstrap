@@ -31,6 +31,11 @@ struct RISCVSupportedExtension {
   /// record). Distinct per version, so multi-version extensions can be
   /// listed with the correct per-version text.
   const char *Desc;
+  /// True for the version an unversioned request selects (the one enabled by
+  /// the bare extension name). Always true for a single-version extension; a
+  /// multi-version extension has exactly one default, not necessarily the
+  /// latest.
+  bool IsDefault;
 
   bool operator<(const RISCVSupportedExtension &RHS) const {
     return StringRef(Name) < StringRef(RHS.Name);
@@ -90,13 +95,14 @@ using MultiVersionExtensionMap =
                   std::pair<RISCVISAUtils::ExtensionVersion, const char *>,
                   RISCVISAUtils::ExtensionComparator>;
 
-static RISCVISAUtils::ExtensionVersion getLatestSupportedVersion(StringRef Ext);
+static RISCVISAUtils::ExtensionVersion
+getDefaultSupportedVersion(StringRef Ext);
 static std::string getExtensionVersionFeature(StringRef Ext, unsigned Major,
                                               unsigned Minor);
 
 // Returns the description to show for one (Name, Version) row of the extension
 // listing. The caller's DescMap supplies the text for an extension's
-// latest/primary entry (looked up under KeyBase, e.g. the bare name). Other
+// default entry (looked up under KeyBase, e.g. the bare name). Other
 // versions of a multi-version extension instead use the per-version catalog
 // description (CatalogDesc), but only when the caller actually included that
 // version (its version feature is a DescMap key), so a sparse DescMap still
@@ -106,8 +112,8 @@ static StringRef extensionRowDescription(
     RISCVISAUtils::ExtensionVersion Version, const char *CatalogDesc) {
   if (DescMap.empty())
     return StringRef();
-  RISCVISAUtils::ExtensionVersion Latest = getLatestSupportedVersion(Name);
-  if (Version.Major == Latest.Major && Version.Minor == Latest.Minor)
+  RISCVISAUtils::ExtensionVersion Default = getDefaultSupportedVersion(Name);
+  if (Version.Major == Default.Major && Version.Minor == Default.Minor)
     return DescMap.lookup(KeyBase);
   if (DescMap.count(
           getExtensionVersionFeature(Name, Version.Major, Version.Minor)))
@@ -168,15 +174,12 @@ void RISCVISAInfo::printEnabledExtensions(
   MultiVersionExtensionMap ExtMap;
   for (const auto &E : SupportedExtensions) {
     // For a multi-version extension only the enabled version is present in
-    // EnabledFeatureNames: the latest version under the bare extension name,
+    // EnabledFeatureNames: the default version under the bare extension name,
     // any other version under its version feature (e.g. "xespv2p1").
-    RISCVISAUtils::ExtensionVersion Latest = getLatestSupportedVersion(E.Name);
-    bool IsLatest =
-        E.Version.Major == Latest.Major && E.Version.Minor == Latest.Minor;
     std::string EnabledName =
-        IsLatest ? std::string(E.Name)
-                 : getExtensionVersionFeature(E.Name, E.Version.Major,
-                                              E.Version.Minor);
+        E.IsDefault ? std::string(E.Name)
+                    : getExtensionVersionFeature(E.Name, E.Version.Major,
+                                                 E.Version.Minor);
     if (EnabledFeatureNames.count(EnabledName) != 0) {
       FullExtMap[E.Name] = {E.Version.Major, E.Version.Minor};
       ExtMap.emplace(E.Name, std::make_pair(E.Version, E.Desc));
@@ -256,15 +259,13 @@ findDefaultVersion(StringRef ExtName) {
   for (auto &ExtInfo : {ArrayRef(SupportedExtensions),
                         ArrayRef(SupportedExperimentalExtensions)}) {
     // An extension may be registered at several versions (e.g. a multi-version
-    // vendor extension like xespv). The table is sorted by name and ascending
-    // by version within a name, so default an unversioned request to the
-    // latest supported version (the last entry of the equal-name range).
+    // vendor extension like xespv); an unversioned request selects the one
+    // marked as the default.
     auto [First, Last] = std::equal_range(ExtInfo.begin(), ExtInfo.end(),
                                           ExtName, LessExtName());
-    if (First == Last)
-      continue;
-
-    return std::prev(Last)->Version;
+    for (auto I = First; I != Last; ++I)
+      if (I->IsDefault)
+        return I->Version;
   }
   return std::nullopt;
 }
@@ -358,19 +359,11 @@ static bool isMultiVersionExtension(StringRef Ext) {
 }
 
 static RISCVISAUtils::ExtensionVersion
-getLatestSupportedVersion(StringRef Ext) {
-  RISCVISAUtils::ExtensionVersion Latest{0, 0};
-  for (auto ExtInfo : {ArrayRef(SupportedExtensions),
-                       ArrayRef(SupportedExperimentalExtensions)}) {
-    auto Range =
-        std::equal_range(ExtInfo.begin(), ExtInfo.end(), Ext, LessExtName());
-    for (auto I = Range.first, E = Range.second; I != E; ++I) {
-      if (I->Version.Major > Latest.Major ||
-          (I->Version.Major == Latest.Major && I->Version.Minor > Latest.Minor))
-        Latest = I->Version;
-    }
-  }
-  return Latest;
+getDefaultSupportedVersion(StringRef Ext) {
+  std::optional<RISCVISAUtils::ExtensionVersion> Default =
+      findDefaultVersion(Ext);
+  assert(Default && "extension has no default version");
+  return *Default;
 }
 
 static std::string getExtensionVersionFeature(StringRef Ext, unsigned Major,
@@ -389,9 +382,9 @@ std::vector<std::string> RISCVISAInfo::toFeatures(bool AddAllExtensions,
     if (isExperimentalExtension(ExtName)) {
       Features.push_back((llvm::Twine("+experimental-") + ExtName).str());
     } else if (isMultiVersionExtension(ExtName)) {
-      RISCVISAUtils::ExtensionVersion Latest =
-          getLatestSupportedVersion(ExtName);
-      if (Version.Major == Latest.Major && Version.Minor == Latest.Minor)
+      RISCVISAUtils::ExtensionVersion Default =
+          getDefaultSupportedVersion(ExtName);
+      if (Version.Major == Default.Major && Version.Minor == Default.Minor)
         Features.push_back((llvm::Twine("+") + ExtName).str());
       else
         Features.push_back("+" + getExtensionVersionFeature(
@@ -567,7 +560,7 @@ RISCVISAInfo::parseFeatures(unsigned XLen,
 
     if (Add) {
       if (isMultiVersionExtension(ExtName))
-        ISAInfo->Exts[ExtName.str()] = getLatestSupportedVersion(ExtName);
+        ISAInfo->Exts[ExtName.str()] = getDefaultSupportedVersion(ExtName);
       else
         ISAInfo->Exts[ExtName.str()] = ExtensionInfoIterator->Version;
     } else
@@ -701,7 +694,7 @@ RISCVISAInfo::parseArchString(StringRef Arch, bool EnableExperimentalExtension,
 
   if (XLen == 0 || Arch.empty())
     return getError(
-        "string must begin with rv32{i,e,g}, rv64{i,e,g}, or a supported "
+        "string must begin with rv32{i,e,g,y}, rv64{i,e,g,y}, or a supported "
         "profile name");
 
   std::unique_ptr<RISCVISAInfo> ISAInfo(new RISCVISAInfo(XLen));
@@ -714,11 +707,11 @@ RISCVISAInfo::parseArchString(StringRef Arch, bool EnableExperimentalExtension,
 
   unsigned Major, Minor, ConsumeLength;
 
-  // First letter should be 'e', 'i' or 'g'.
+  // First letter should be 'e', 'i', 'g' or 'y'.
   switch (Baseline) {
   default:
     return getError("first letter after \'rv" + Twine(XLen) +
-                    "\' should be 'e', 'i' or 'g'");
+                    "\' should be 'e', 'i', 'g' or 'y'");
   case 'e':
   case 'i':
     // Baseline is `i` or `e`
@@ -729,6 +722,22 @@ RISCVISAInfo::parseArchString(StringRef Arch, bool EnableExperimentalExtension,
 
     ISAInfo->Exts[std::string(1, Baseline)] = {Major, Minor};
     break;
+  case 'y': {
+    // If the first character is 'y', this is equivalent to "iy".
+    // TODO: arch string syntax for RVE+RVY (and y in non-first position) will
+    // be included following conclusion of "long base name" syntax
+    // https://lists.riscv.org/g/tech-unprivileged/message/1134
+    if (auto E = getExtensionVersion("y", Arch, Major, Minor, ConsumeLength,
+                                     EnableExperimentalExtension,
+                                     ExperimentalExtensionVersionCheck))
+      return std::move(E);
+
+    ISAInfo->Exts["y"] = {Major, Minor};
+    auto IVersion = findDefaultVersion("i");
+    assert(IVersion && "Default 'i' extension version not found?");
+    ISAInfo->Exts["i"] = {IVersion->Major, IVersion->Minor};
+    break;
+  }
   case 'g':
     // g expands to extensions in RISCVGImplications.
     if (!Arch.empty() && isDigit(Arch.front()))
@@ -838,6 +847,10 @@ static Error getIncompatibleError(StringRef Ext1, StringRef Ext2) {
                   "' extensions are incompatible");
 }
 
+static Error getBaseIncompatibleError(StringRef Ext, StringRef Base) {
+  return getError("'" + Ext + "' is incompatible with " + Base + " base");
+}
+
 static Error getExtensionRequiresError(StringRef Ext, StringRef ReqExt) {
   return getError("'" + Ext + "' requires '" + ReqExt +
                   "' extension to also be specified");
@@ -846,7 +859,6 @@ static Error getExtensionRequiresError(StringRef Ext, StringRef ReqExt) {
 Error RISCVISAInfo::checkDependency() {
   bool HasE = Exts.count("e") != 0;
   bool HasI = Exts.count("i") != 0;
-  bool HasC = Exts.count("c") != 0;
   bool HasF = Exts.count("f") != 0;
   bool HasD = Exts.count("d") != 0;
   bool HasZfinx = Exts.count("zfinx") != 0;
@@ -854,14 +866,19 @@ Error RISCVISAInfo::checkDependency() {
   bool HasZvl = MinVLen != 0;
   bool HasZcmp = Exts.count("zcmp") != 0;
   bool HasXqccmp = Exts.count("xqccmp") != 0;
+  bool HasZcmt = Exts.count("zcmt") != 0;
+  bool HasXqccmt = Exts.count("xqccmt") != 0;
 
-  static constexpr StringLiteral XqciExts[] = {
-      {"xqci"},    {"xqcia"},   {"xqciac"},  {"xqcibi"},  {"xqcibm"},
-      {"xqcicli"}, {"xqcicm"},  {"xqcics"},  {"xqcicsr"}, {"xqciint"},
-      {"xqciio"},  {"xqcilb"},  {"xqcili"},  {"xqcilia"}, {"xqcilo"},
-      {"xqcilsm"}, {"xqcisim"}, {"xqcisls"}, {"xqcisync"}};
   static constexpr StringLiteral ZcdOverlaps[] = {
-      {"zcmt"}, {"zcmp"}, {"xqccmp"}, {"xqciac"}, {"xqcicm"}};
+      {"zcmt"}, {"zcmp"}, {"xqccmp"}, {"xqccmt"}, {"xqciac"}, {"xqcicm"},
+  };
+  static constexpr StringLiteral RV32Only[] = {
+      {"zcf"},     {"zclsd"},   {"zilsd"},    {"xwchc"},   {"xqci"},
+      {"xqcia"},   {"xqciac"},  {"xqcibi"},   {"xqcibm"},  {"xqcicli"},
+      {"xqcicm"},  {"xqcics"},  {"xqcicsr"},  {"xqciint"}, {"xqciio"},
+      {"xqcilb"},  {"xqcili"},  {"xqcilia"},  {"xqcilo"},  {"xqcilsm"},
+      {"xqcisim"}, {"xqcisls"}, {"xqcisync"},
+  };
 
   if (HasI && HasE)
     return getIncompatibleError("i", "e");
@@ -878,20 +895,17 @@ Error RISCVISAInfo::checkDependency() {
                              "'xsfvfbfexp16e' requires 'zvfbfmin' or "
                              "'zvfbfa' extension to also be specified");
 
-  if (HasD && (HasC || Exts.count("zcd")))
+  if (Exts.count("zcd"))
     for (auto Ext : ZcdOverlaps)
       if (Exts.count(Ext.str()))
-        return getError(
-            Twine("'") + Ext + "' extension is incompatible with '" +
-            (HasC ? "c" : "zcd") + "' extension when 'd' extension is enabled");
+        return getIncompatibleError(Ext, "zcd");
 
-  if (XLen != 32 && Exts.count("zcf"))
-    return getError("'zcf' is only supported for 'rv32'");
+  if (XLen != 32)
+    for (auto Ext : RV32Only)
+      if (Exts.count(Ext.str()))
+        return getError(Twine("'") + Ext + "' is only supported for 'rv32'");
 
   if (Exts.count("xwchc") != 0) {
-    if (XLen != 32)
-      return getError("'xwchc' is only supported for 'rv32'");
-
     if (HasD)
       return getIncompatibleError("d", "xwchc");
 
@@ -899,23 +913,31 @@ Error RISCVISAInfo::checkDependency() {
       return getIncompatibleError("xwchc", "zcb");
   }
 
-  if (Exts.count("zclsd") != 0) {
-    if (XLen != 32)
-      return getError("'zclsd' is only supported for 'rv32'");
+  if (Exts.count("zclsd") != 0 && Exts.count("zcf") != 0)
+    return getIncompatibleError("zclsd", "zcf");
 
-    if (Exts.count("zcf") != 0)
-      return getIncompatibleError("zclsd", "zcf");
+  if (Exts.count("y") != 0) {
+    if (XLen == 32) {
+      // On RV32Y systems the zclsd/zcf encodings are used for y load/stores.
+      if (Exts.count("zclsd") != 0)
+        return getBaseIncompatibleError("zclsd", "rv32y");
+      if (Exts.count("zcf") != 0)
+        return getBaseIncompatibleError("zcf", "rv32y");
+    } else {
+      // On RV64Y systems the zcd encodings are used for y load/stores.
+      if (Exts.count("zcd") != 0)
+        return getBaseIncompatibleError("zcd", "rv64y");
+      for (auto Ext : ZcdOverlaps)
+        if (Exts.count(Ext.str()))
+          return getBaseIncompatibleError(Ext, "rv64y");
+    }
   }
-
-  if (XLen != 32 && Exts.count("zilsd") != 0)
-    return getError("'zilsd' is only supported for 'rv32'");
-
-  for (auto Ext : XqciExts)
-    if (Exts.count(Ext.str()) && (XLen != 32))
-      return getError("'" + Twine(Ext) + "'" + " is only supported for 'rv32'");
 
   if (HasZcmp && HasXqccmp)
     return getIncompatibleError("zcmp", "xqccmp");
+
+  if (HasZcmt && HasXqccmt)
+    return getIncompatibleError("zcmt", "xqccmt");
 
   return Error::success();
 }
@@ -964,21 +986,23 @@ void RISCVISAInfo::updateImplication() {
     }
   }
 
-  // Add Zcd if C and D are enabled.
-  if (Exts.count("c") && Exts.count("d") && !Exts.count("zcd")) {
+  // Add Zcd if C and D are enabled and we aren't targeting 64-bit RVY.
+  if (Exts.count("c") && Exts.count("d") && !Exts.count("zcd") &&
+      (XLen == 32 || !Exts.count("y"))) {
     auto Version = findDefaultVersion("zcd");
     Exts["zcd"] = *Version;
   }
 
-  // Add Zcf if C and F are enabled on RV32.
-  if (XLen == 32 && Exts.count("c") && Exts.count("f") && !Exts.count("zcf")) {
+  // Add Zcf if C and F are enabled on RV32 and Y is not enabled.
+  if (XLen == 32 && Exts.count("c") && Exts.count("f") && !Exts.count("zcf") &&
+      !Exts.count("y")) {
     auto Version = findDefaultVersion("zcf");
     Exts["zcf"] = *Version;
   }
 
-  // Add Zcf if Zce and F are enabled on RV32.
+  // Add Zcf if Zce and F are enabled on RV32 and Y is not enabled.
   if (XLen == 32 && Exts.count("zce") && Exts.count("f") &&
-      !Exts.count("zcf")) {
+      !Exts.count("zcf") && !Exts.count("y")) {
     auto Version = findDefaultVersion("zcf");
     Exts["zcf"] = *Version;
   }
@@ -993,18 +1017,24 @@ void RISCVISAInfo::updateImplication() {
   // For RV64:
   //   - No D: Zca alone implies C
   //   - D: Zca + Zcd implies C
+  // For RV32Y (Zcf incompatible):
+  //   - No D (but maybe F): Zca alone implies C
+  //   - F and D: Zca + Zcd implies C
+  // For RV64Y (Zcf and Zcd incompatible):
+  //   - Zca alone implies C
   if (Exts.count("zca") && !Exts.count("c")) {
     bool ShouldAddC = false;
     if (XLen == 32) {
       if (Exts.count("d"))
-        ShouldAddC = Exts.count("zcf") && Exts.count("zcd");
+        ShouldAddC =
+            Exts.count("zcd") && (Exts.count("y") || Exts.count("zcf"));
       else if (Exts.count("f"))
-        ShouldAddC = Exts.count("zcf");
+        ShouldAddC = Exts.count("y") || Exts.count("zcf");
       else
         ShouldAddC = true;
     } else if (XLen == 64) {
       if (Exts.count("d"))
-        ShouldAddC = Exts.count("zcd");
+        ShouldAddC = Exts.count("y") || Exts.count("zcd");
       else
         ShouldAddC = true;
     }
@@ -1018,9 +1048,10 @@ void RISCVISAInfo::updateImplication() {
       Exts.count("zcmp") && Exts.count("zcmt")) {
     bool ShouldAddZce = false;
     if (XLen == 32) {
-      ShouldAddZce = !Exts.count("f") || Exts.count("zcf");
+      ShouldAddZce = !Exts.count("f") || Exts.count("zcf") || Exts.count("y");
     } else if (XLen == 64) {
-      ShouldAddZce = true;
+      // Zce is incompatible with RV64Y, only add it if Y is not enabled.
+      ShouldAddZce = !Exts.count("y");
     }
     if (ShouldAddZce)
       Exts["zce"] = *findDefaultVersion("zce");
@@ -1043,8 +1074,9 @@ void RISCVISAInfo::updateImplication() {
 }
 
 static constexpr StringLiteral CombineIntoExts[] = {
-    {"a"},     {"b"},     {"zk"},   {"zkn"},   {"zks"},   {"zvkn"},
-    {"zvknc"}, {"zvkng"}, {"zvks"}, {"zvksc"}, {"zvksg"},
+    {"a"},     {"b"},     {"zk"},       {"zkn"},  {"zks"},
+    {"zvkn"},  {"zvknc"}, {"zvkng"},    {"zvks"}, {"zvksc"},
+    {"zvksg"}, {"xqci"},  {"xsfmm32a"},
 };
 
 void RISCVISAInfo::updateCombination() {
@@ -1207,12 +1239,6 @@ std::string RISCVISAInfo::getTargetFeatureForExtension(StringRef Ext) {
   return isExperimentalExtension(Name) ? "experimental-" + Name.str()
                                        : Name.str();
 }
-
-struct RISCVExtBit {
-  const StringLiteral ext;
-  uint8_t groupid;
-  uint8_t bitpos;
-};
 
 struct RISCVExtensionBitmask {
   const char *Name;

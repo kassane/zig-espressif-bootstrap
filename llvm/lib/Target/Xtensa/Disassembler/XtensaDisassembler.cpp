@@ -79,72 +79,6 @@ static DecodeStatus DecodeARRegisterClass(MCInst &Inst, uint64_t RegNo,
   return MCDisassembler::Success;
 }
 
-static const unsigned AE_DRDecoderTable[] = {
-    Xtensa::AED0,  Xtensa::AED1,  Xtensa::AED2,  Xtensa::AED3,
-    Xtensa::AED4,  Xtensa::AED5,  Xtensa::AED6,  Xtensa::AED7,
-    Xtensa::AED8,  Xtensa::AED9,  Xtensa::AED10, Xtensa::AED11,
-    Xtensa::AED12, Xtensa::AED13, Xtensa::AED14, Xtensa::AED15};
-
-static const unsigned AE_VALIGNDecoderTable[] = {Xtensa::U0, Xtensa::U1,
-                                                 Xtensa::U2, Xtensa::U3};
-
-
-static DecodeStatus DecodeAE_DRRegisterClass(MCInst &Inst, uint64_t RegNo,
-                                             uint64_t Address,
-                                             const void *Decoder) {
-  if (RegNo >= std::size(AE_DRDecoderTable))
-    return MCDisassembler::Fail;
-
-  unsigned Reg = AE_DRDecoderTable[RegNo];
-  Inst.addOperand(MCOperand::createReg(Reg));
-  return MCDisassembler::Success;
-}
-
-static DecodeStatus DecodeAE_VALIGNRegisterClass(MCInst &Inst, uint64_t RegNo,
-                                                 uint64_t Address,
-                                                 const void *Decoder) {
-  if (RegNo >= std::size(AE_VALIGNDecoderTable))
-    return MCDisassembler::Fail;
-
-  unsigned Reg = AE_VALIGNDecoderTable[RegNo];
-  Inst.addOperand(MCOperand::createReg(Reg));
-  return MCDisassembler::Success;
-}
-
-static const unsigned BR2DecoderTable[] = {
-    Xtensa::B0_B1,  Xtensa::B2_B3,  Xtensa::B4_B5, Xtensa::B6_B7,
-    Xtensa::B8_B9, Xtensa::B10_B11, Xtensa::B12_B13, Xtensa::B14_B15};
-
-
-static const unsigned BR4DecoderTable[] = {
-    Xtensa::B0_B1_B2_B3, Xtensa::B4_B5_B6_B7, 
-    Xtensa::B8_B9_B10_B11, Xtensa::B12_B13_B14_B15};
-
-
-static DecodeStatus DecodeXtensaRegisterClass(MCInst &Inst, uint64_t RegNo,
-                                          uint64_t Address,
-                                          const void *Decoder,
-                                          ArrayRef<unsigned> DecoderTable) {
-  if (RegNo >= DecoderTable.size())
-    return MCDisassembler::Fail;
-
-  unsigned Reg = DecoderTable[RegNo];
-  Inst.addOperand(MCOperand::createReg(Reg));
-  return MCDisassembler::Success;
-}
-
-static DecodeStatus DecodeBR2RegisterClass(MCInst &Inst, uint64_t RegNo,
-                                          uint64_t Address,
-                                          const void *Decoder) {
-  return DecodeXtensaRegisterClass(Inst,RegNo,Address,Decoder,ArrayRef(BR2DecoderTable));
-}
-
-static DecodeStatus DecodeBR4RegisterClass(MCInst &Inst, uint64_t RegNo,
-                                          uint64_t Address,
-                                          const void *Decoder) {
-  return DecodeXtensaRegisterClass(Inst,RegNo,Address,Decoder,ArrayRef(BR4DecoderTable));
-}
-
 static DecodeStatus DecodeMRRegisterClass(MCInst &Inst, uint64_t RegNo,
                                           uint64_t Address,
                                           const void *Decoder) {
@@ -520,7 +454,7 @@ static DecodeStatus decodeImm7_22Operand(MCInst &Inst, uint64_t Imm,
 static DecodeStatus decodeSelect_2Operand(MCInst &Inst, uint64_t Imm,
                                           int64_t Address,
                                           const void *Decoder) {
-  assert(isUInt<8>(Imm) && "Invalid immediate");
+  assert(isUInt<1>(Imm) && "Invalid immediate");
   Inst.addOperand(MCOperand::createImm(Imm));
   return MCDisassembler::Success;
 }
@@ -528,7 +462,7 @@ static DecodeStatus decodeSelect_2Operand(MCInst &Inst, uint64_t Imm,
 static DecodeStatus decodeSelect_4Operand(MCInst &Inst, uint64_t Imm,
                                           int64_t Address,
                                           const void *Decoder) {
-  assert(isUInt<8>(Imm) && "Invalid immediate");
+  assert(isUInt<2>(Imm) && "Invalid immediate");
   Inst.addOperand(MCOperand::createImm(Imm));
   return MCDisassembler::Success;
 }
@@ -536,7 +470,7 @@ static DecodeStatus decodeSelect_4Operand(MCInst &Inst, uint64_t Imm,
 static DecodeStatus decodeSelect_8Operand(MCInst &Inst, uint64_t Imm,
                                           int64_t Address,
                                           const void *Decoder) {
-  assert(isUInt<8>(Imm) && "Invalid immediate");
+  assert(isUInt<3>(Imm) && "Invalid immediate");
   Inst.addOperand(MCOperand::createImm(Imm));
   return MCDisassembler::Success;
 }
@@ -544,7 +478,7 @@ static DecodeStatus decodeSelect_8Operand(MCInst &Inst, uint64_t Imm,
 static DecodeStatus decodeSelect_16Operand(MCInst &Inst, uint64_t Imm,
                                            int64_t Address,
                                            const void *Decoder) {
-  assert(isUInt<8>(Imm) && "Invalid immediate");
+  assert(isUInt<4>(Imm) && "Invalid immediate");
   Inst.addOperand(MCOperand::createImm(Imm));
   return MCDisassembler::Success;
 }
@@ -560,55 +494,40 @@ static DecodeStatus decodeSelect_256Operand(MCInst &Inst, uint64_t Imm,
 static DecodeStatus decodeOffset_16_16Operand(MCInst &Inst, uint64_t Imm,
                                               int64_t Address,
                                               const void *Decoder) {
-  assert(isInt<8>(Imm) && "Invalid immediate");
-  if ((Imm & 0xf) != 0)
-    Inst.addOperand(MCOperand::createImm(Imm << 4));
-  else
-    Inst.addOperand(MCOperand::createImm(Imm));
+  assert(isUInt<4>(Imm) && "Invalid immediate");
+  Inst.addOperand(MCOperand::createImm(SignExtend64<8>(Imm << 4)));
   return MCDisassembler::Success;
 }
 
 static DecodeStatus decodeOffset_256_8Operand(MCInst &Inst, uint64_t Imm,
                                               int64_t Address,
                                               const void *Decoder) {
-  assert(isInt<16>(Imm) && "Invalid immediate");
-  if ((Imm & 0x7) != 0)
-    Inst.addOperand(MCOperand::createImm(Imm << 3));
-  else
-    Inst.addOperand(MCOperand::createImm(Imm));
+  assert(isUInt<8>(Imm) && "Invalid immediate");
+  Inst.addOperand(MCOperand::createImm(SignExtend64<11>(Imm << 3)));
   return MCDisassembler::Success;
 }
 
 static DecodeStatus decodeOffset_256_16Operand(MCInst &Inst, uint64_t Imm,
                                                int64_t Address,
                                                const void *Decoder) {
-  assert(isInt<16>(Imm) && "Invalid immediate");
-  if ((Imm & 0xf) != 0)
-    Inst.addOperand(MCOperand::createImm(Imm << 4));
-  else
-    Inst.addOperand(MCOperand::createImm(Imm));
+  assert(isUInt<8>(Imm) && "Invalid immediate");
+  Inst.addOperand(MCOperand::createImm(SignExtend64<12>(Imm << 4)));
   return MCDisassembler::Success;
 }
 
 static DecodeStatus decodeOffset_256_4Operand(MCInst &Inst, uint64_t Imm,
                                               int64_t Address,
                                               const void *Decoder) {
-  assert(isInt<16>(Imm) && "Invalid immediate");
-  if ((Imm & 0x2) != 0)
-    Inst.addOperand(MCOperand::createImm(Imm << 2));
-  else
-    Inst.addOperand(MCOperand::createImm(Imm));
+  assert(isUInt<8>(Imm) && "Invalid immediate");
+  Inst.addOperand(MCOperand::createImm(SignExtend64<10>(Imm << 2)));
   return MCDisassembler::Success;
 }
 
 static DecodeStatus decodeOffset_128_2Operand(MCInst &Inst, uint64_t Imm,
                                               int64_t Address,
                                               const void *Decoder) {
-  assert(isUInt<8>(Imm) && "Invalid immediate");
-  if ((Imm & 0x1) != 0)
-    Inst.addOperand(MCOperand::createImm(Imm << 1));
-  else
-    Inst.addOperand(MCOperand::createImm(Imm));
+  assert(isUInt<7>(Imm) && "Invalid immediate");
+  Inst.addOperand(MCOperand::createImm(Imm << 1));
   return MCDisassembler::Success;
 }
 
@@ -623,11 +542,8 @@ static DecodeStatus decodeOffset_128_1Operand(MCInst &Inst, uint64_t Imm,
 static DecodeStatus decodeOffset_64_16Operand(MCInst &Inst, uint64_t Imm,
                                               int64_t Address,
                                               const void *Decoder) {
-  assert(isInt<16>(Imm) && "Invalid immediate");
-  if ((Imm & 0xf) != 0)
-    Inst.addOperand(MCOperand::createImm(Imm << 4));
-  else
-    Inst.addOperand(MCOperand::createImm(Imm));
+  assert(isUInt<6>(Imm) && "Invalid immediate");
+  Inst.addOperand(MCOperand::createImm(SignExtend64<10>(Imm << 4)));
   return MCDisassembler::Success;
 }
 

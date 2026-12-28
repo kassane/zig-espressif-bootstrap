@@ -49,8 +49,10 @@ add_llvm_target(RISCVCodeGen
   RISCVESP32P4FunctionSpecialization.cpp
   RISCVESP32P4LoopPatternToIntrinsic.cpp
   RISCVESP32P4Memmove.cpp
+  RISCVLoopVectorizeSimd.cpp
   RISCVEsp32P4MemIntrin.cpp
   RISCVESP32P4LoopVectorizeExtractor.cpp
+  RISCVESP32P4LICM.cpp
   RISCVIndirectBranchTracking.cpp
   RISCVIntLoopUnrollAndRemainder.cpp
   RISCVDotprodSplitter.cpp
@@ -59,11 +61,15 @@ add_llvm_target(RISCVCodeGen
   RISCVInsertVSETVLI.cpp
   RISCVInsertWriteVXRM.cpp
   RISCVInstrInfo.cpp
+  RISCVESPInstrInfo.cpp
   RISCVInterleavedAccess.cpp
   RISCVISelDAGToDAG.cpp
+  RISCVESPISelDAGToDAG.cpp
   RISCVISelLowering.cpp
   RISCVESPISelLowering.cpp
   RISCVESPVISelLowering.cpp
+  RISCVESP32P4IPToXPPass.cpp
+  RISCVESP32P4PIEMergePass.cpp
   RISCVLandingPadSetup.cpp
   RISCVLateBranchOpt.cpp
   RISCVLoadStoreOptimizer.cpp
@@ -76,6 +82,7 @@ add_llvm_target(RISCVCodeGen
   RISCVPostRAExpandPseudoInsts.cpp
   RISCVPromoteConstant.cpp
   RISCVPushPopOptimizer.cpp
+  RISCVQCRelaxMarking.cpp
   RISCVRedundantCopyElimination.cpp
   RISCVRegisterInfo.cpp
   RISCVSelectionDAGInfo.cpp
@@ -84,6 +91,7 @@ add_llvm_target(RISCVCodeGen
   RISCVTargetObjectFile.cpp
   RISCVTargetTransformInfo.cpp
   RISCVVectorMaskDAGMutation.cpp
+  RISCVESPDSPHazardRecognizer.cpp
   RISCVVectorPeephole.cpp
   RISCVVLOptimizer.cpp
   RISCVVMV0Elimination.cpp
@@ -91,6 +99,7 @@ add_llvm_target(RISCVCodeGen
   RISCVZacasABIFix.cpp
   RISCVZilsdOptimizer.cpp
   GISel/RISCVCallLowering.cpp
+  GISel/RISCVInlineAsmLowering.cpp
   GISel/RISCVInstructionSelector.cpp
   GISel/RISCVLegalizerInfo.cpp
   GISel/RISCVPostLegalizerCombiner.cpp

@@ -1778,11 +1778,11 @@ static void updatePredecessorsToPreheader(BasicBlock *ForBody,
 
   // Do not call getTerminator() on an empty block: it asserts instead of
   // returning null. Use hasTerminator() / getTerminatorOrNull() instead.
-  if (!ForBodyPreheader->getTerminator())
+  if (!ForBodyPreheader->hasTerminator())
     BranchInst::Create(ForBody, ForBodyPreheader);
 
   for (BasicBlock *Pred : PredecessorsBb) {
-    assert(Pred->getTerminator() &&
+    assert(Pred->hasTerminator() &&
            "predecessor of loop header must have a terminator");
     Instruction *TI = Pred->getTerminator();
     for (unsigned I = 0; I < TI->getNumSuccessors(); ++I) {
@@ -2244,7 +2244,8 @@ bool DspsF32DotprodLoopUnroller::transformOneLoopDepth(Function &F) {
       Instruction *Icmp = I.getNextNode();
       Instruction *Br = Icmp->getNextNode();
       assert(Icmp->getOpcode() == Instruction::ICmp &&
-             Br->getOpcode() == Instruction::Br &&
+             (Br->getOpcode() == Instruction::UncondBr ||
+              Br->getOpcode() == Instruction::CondBr) &&
              "Unexpected instruction sequence");
       I.moveAfter(&ForBodyBB->back());
       LoopMD = Br->getMetadata(LLVMContext::MD_loop);
@@ -6896,7 +6897,7 @@ void DspsF32Fft2rLargeUnroller::postUnrollDspsFft2rFc32(
 
 PreservedAnalyses
 RISCVLoopUnrollAndRemainderPass::run(Function &F, FunctionAnalysisManager &AM) {
-  if (!EnableRISCVLoopUnrollAndRemainder || F.arg_empty())
+  if ((!ForceEnable && !EnableRISCVLoopUnrollAndRemainder) || F.arg_empty())
     return PreservedAnalyses::all();
 
   addnoalias(F);

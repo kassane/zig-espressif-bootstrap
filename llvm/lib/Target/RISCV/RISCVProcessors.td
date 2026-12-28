@@ -45,6 +45,8 @@ class RISCVTuneInfo {
 
   // The direction of PostRA scheduling.
   code PostRASchedDirection = TopDown;
+
+  bit IsJumpExpensive = false;
 }
 
 def RISCVTuneInfoTable : GenericTable {
@@ -58,7 +60,7 @@ def RISCVTuneInfoTable : GenericTable {
                 "MaxStoresPerMemcpyOptSize", "MaxStoresPerMemcpy",
                 "MaxStoresPerMemmoveOptSize", "MaxStoresPerMemmove",
                 "MaxLoadsPerMemcmpOptSize", "MaxLoadsPerMemcmp",
-                "PostRASchedDirection"];
+                "PostRASchedDirection", "IsJumpExpensive"];
 }
 
 def getRISCVTuneInfo : SearchIndex {
@@ -78,24 +80,30 @@ class RISCVProcessorModel<string n,
   int MVendorID = 0;
   int MArchID = 0;
   int MImpID = 0;
+
+  list<RISCVTuneFeature> ConfigurableTuneFeatures = [];
 }
 
-class RISCVTuneProcessorModel<string n,
-                              SchedMachineModel m,
+class RISCVTuneProcessorModel<string n, SchedMachineModel m,
                               list<SubtargetFeature> tunef = [],
                               list<SubtargetFeature> f = []>
-    : ProcessorModel<n, m, f,tunef>;
+    : ProcessorModel<n, m, f, tunef> {
+  list<RISCVTuneFeature> ConfigurableTuneFeatures = [];
+}
 
-defvar GenericTuneFeatures = [TuneOptimizedNF2SegmentLoadStore];
+defvar GenericTuneFeatures = [TuneOptimizedNF2SegmentLoadStore,
+                              TuneEnableSelectOptimize];
 
+// `generic-rv32`, and `generic-rv64` are expected to target
+// in-order application processors designed for general-purpose computing.
 def GENERIC_RV32 : RISCVProcessorModel<"generic-rv32",
-                                       NoSchedModel,
+                                       SpacemitX60Model,
                                        [Feature32Bit,
                                         FeatureStdExtI],
                                        GenericTuneFeatures>,
                    GenericTuneInfo;
 def GENERIC_RV64 : RISCVProcessorModel<"generic-rv64",
-                                       NoSchedModel,
+                                       SpacemitX60Model,
                                        [Feature64Bit,
                                         FeatureStdExtI],
                                        GenericTuneFeatures>,
@@ -103,9 +111,12 @@ def GENERIC_RV64 : RISCVProcessorModel<"generic-rv64",
 // Support generic for compatibility with other targets. The triple will be used
 // to change to the appropriate rv32/rv64 version.
 def GENERIC : RISCVTuneProcessorModel<"generic", NoSchedModel>, GenericTuneInfo;
+// `generic-ooo` is expected to target out-of-order application processors designed
+// for general-purpose computing.
 def GENERIC_OOO : RISCVTuneProcessorModel<"generic-ooo", GenericOOOModel>,
                   GenericTuneInfo;
 
+// clang-format off
 def MIPS_P8700 : RISCVProcessorModel<"mips-p8700",
                                      MIPSP8700Model,
                                      [Feature64Bit,
@@ -293,7 +304,9 @@ def SIFIVE_X280 : RISCVProcessorModel<"sifive-x280", SiFive7Model,
                                        FeatureStdExtZvfh,
                                        FeatureStdExtZba,
                                        FeatureStdExtZbb],
-                                      SiFiveIntelligenceTuneFeatures>;
+                                      SiFiveIntelligenceTuneFeatures> {
+  let ConfigurableTuneFeatures = [TuneHasSingleElementVecFP64];
+}
 
 def SIFIVE_X390 : RISCVProcessorModel<"sifive-x390",
                                       SiFiveX390Model,
@@ -339,7 +352,105 @@ def SIFIVE_X390 : RISCVProcessorModel<"sifive-x390",
                                        FeatureVendorXSiFivecdiscarddlone,
                                        FeatureVendorXSiFivecflushdlone],
                                       !listconcat(SiFiveIntelligenceTuneFeatures,
-                                                  [TuneHasSingleElementVecFP64])>;
+                                                  [TuneHasSingleElementVecFP64])> {
+  let ConfigurableTuneFeatures = [TuneHasSingleElementVecFP64];
+}
+
+def SIFIVE_X160 : RISCVProcessorModel<"sifive-x160",
+                                      SiFiveX100Model,
+                                      [Feature32Bit,
+                                       FeatureStdExtI,
+                                       FeatureStdExtM,
+                                       FeatureStdExtA,
+                                       FeatureStdExtF,
+                                       FeatureStdExtC,
+                                       FeatureStdExtB,
+                                       FeatureStdExtZicbom,
+                                       FeatureStdExtZicbop,
+                                       FeatureStdExtZicboz,
+                                       FeatureStdExtZicond,
+                                       FeatureStdExtZifencei,
+                                       FeatureStdExtZihintntl,
+                                       FeatureStdExtZihintpause,
+                                       FeatureStdExtZihpm,
+                                       FeatureStdExtZimop,
+                                       FeatureStdExtZawrs,
+                                       FeatureStdExtZfa,
+                                       FeatureStdExtZfbfmin,
+                                       FeatureStdExtZfh,
+                                       FeatureStdExtZcb,
+                                       FeatureStdExtZce,
+                                       FeatureStdExtZcf,
+                                       FeatureStdExtZcmop,
+                                       FeatureStdExtZcmp,
+                                       FeatureStdExtZcmt,
+                                       FeatureStdExtZkt,
+                                       FeatureStdExtZvbb,
+                                       FeatureStdExtZve32f,
+                                       FeatureStdExtZve32x,
+                                       FeatureStdExtZvfbfmin,
+                                       FeatureStdExtZvfbfwma,
+                                       FeatureStdExtZvfh,
+                                       FeatureStdExtZvkt,
+                                       FeatureStdExtZvl128b,
+                                       FeatureVendorXSfcease,
+                                       FeatureStdExtZicfilp,
+                                       FeatureStdExtZvdot4a8i,
+                                       FeatureStdExtZvfbfa],
+                                       SiFiveIntelligenceTuneFeatures>;
+
+def SIFIVE_X180 : RISCVProcessorModel<"sifive-x180",
+                                      SiFiveX100Model,
+                                      [Feature64Bit,
+                                       FeatureStdExtI,
+                                       FeatureStdExtM,
+                                       FeatureStdExtA,
+                                       FeatureStdExtF,
+                                       FeatureStdExtD,
+                                       FeatureStdExtC,
+                                       FeatureStdExtB,
+                                       FeatureStdExtV,
+                                       FeatureStdExtZic64b,
+                                       FeatureStdExtZicbom,
+                                       FeatureStdExtZicbop,
+                                       FeatureStdExtZicboz,
+                                       FeatureStdExtZiccamoa,
+                                       FeatureStdExtZiccif,
+                                       FeatureStdExtZiccrse,
+                                       FeatureStdExtZicond,
+                                       FeatureStdExtZifencei,
+                                       FeatureStdExtZihintntl,
+                                       FeatureStdExtZihintpause,
+                                       FeatureStdExtZihpm,
+                                       FeatureStdExtZimop,
+                                       FeatureStdExtZa64rs,
+                                       FeatureStdExtZawrs,
+                                       FeatureStdExtZfa,
+                                       FeatureStdExtZfbfmin,
+                                       FeatureStdExtZfh,
+                                       FeatureStdExtZcb,
+                                       FeatureStdExtZcd,
+                                       FeatureStdExtZcmop,
+                                       FeatureStdExtZkt,
+                                       FeatureStdExtZvbb,
+                                       FeatureStdExtZvfbfmin,
+                                       FeatureStdExtZvfbfwma,
+                                       FeatureStdExtZvfh,
+                                       FeatureStdExtZvkb,
+                                       FeatureStdExtZvkt,
+                                       FeatureStdExtZvl128b,
+                                       FeatureVendorXSfcease,
+                                       FeatureVendorXSfvfbfexp16e,
+                                       FeatureVendorXSfvfexp16e,
+                                       FeatureVendorXSfvfexp32e,
+                                       FeatureVendorXSfvfexpa,
+                                       FeatureVendorXSiFivecflushdlone,
+                                       FeatureStdExtZicfilp,
+                                       FeatureStdExtZvdot4a8i,
+                                       FeatureStdExtZvfbfa],
+                                       SiFiveIntelligenceTuneFeatures> {
+  let ConfigurableTuneFeatures = [TuneHasSingleElementVecFP64];
+}
 
 defvar SiFiveP400TuneFeatures = [TuneNoDefaultUnroll,
                                  TuneConditionalCompressedMoveFusion,
@@ -417,6 +528,7 @@ def SIFIVE_P470 : RISCVProcessorModel<"sifive-p470", SiFiveP400Model,
                                                    TuneVXRMPipelineFlush])>;
 
 defvar SiFiveP500TuneFeatures = [TuneNoDefaultUnroll,
+                                 TuneEnableSelectOptimize,
                                  TuneConditionalCompressedMoveFusion,
                                  TuneLUIADDIFusion,
                                  TuneAUIPCADDIFusion,
@@ -481,29 +593,29 @@ def SIFIVE_P670 : RISCVProcessorModel<"sifive-p670", SiFiveP600Model,
                                        TuneVXRMPipelineFlush,
                                        TunePostRAScheduler]>;
 
-def SIFIVE_P870 : RISCVProcessorModel<"sifive-p870", SiFiveP800Model,
-                                      !listconcat(RVA23U64Features,
-                                      [FeatureStdExtZama16b,
-                                       FeatureStdExtZfh,
-                                       FeatureStdExtZifencei,
-                                       FeatureStdExtZkr,
-                                       FeatureStdExtZvfbfmin,
-                                       FeatureStdExtZvfbfwma,
-                                       FeatureStdExtZvfh,
-                                       FeatureStdExtZvknc,
-                                       FeatureStdExtZvkng,
-                                       FeatureStdExtZvksc,
-                                       FeatureStdExtZvksg,
-                                       FeatureStdExtZvl128b,
-                                       FeatureUnalignedScalarMem,
-                                       FeatureUnalignedVectorMem]),
-                                      [TuneNoDefaultUnroll,
-                                       TuneConditionalCompressedMoveFusion,
-                                       TuneLUIADDIFusion,
-                                       TuneAUIPCADDIFusion,
-                                       TuneNoSinkSplatOperands,
-                                       TuneVXRMPipelineFlush,
-                                       TunePostRAScheduler]>;
+def SIFIVE_P870_D : RISCVProcessorModel<"sifive-p870-d", SiFiveP800Model,
+                                       !listconcat(RVA23U64Features,
+                                       [FeatureStdExtZama16b,
+                                        FeatureStdExtZfh,
+                                        FeatureStdExtZifencei,
+                                        FeatureStdExtZkr,
+                                        FeatureStdExtZvfbfmin,
+                                        FeatureStdExtZvfbfwma,
+                                        FeatureStdExtZvfh,
+                                        FeatureStdExtZvknc,
+                                        FeatureStdExtZvkng,
+                                        FeatureStdExtZvksc,
+                                        FeatureStdExtZvksg,
+                                        FeatureStdExtZvl128b,
+                                        FeatureUnalignedScalarMem,
+                                        FeatureUnalignedVectorMem]),
+                                       [TuneNoDefaultUnroll,
+                                        TuneConditionalCompressedMoveFusion,
+                                        TuneLUIADDIFusion,
+                                        TuneAUIPCADDIFusion,
+                                        TuneNoSinkSplatOperands,
+                                        TuneVXRMPipelineFlush,
+                                        TunePostRAScheduler]>;
 
 def SYNTACORE_SCR1_BASE : RISCVProcessorModel<"syntacore-scr1-base",
                                               SyntacoreSCR1Model,
@@ -615,33 +727,38 @@ def SYNTACORE_SCR7 : RISCVProcessorModel<"syntacore-scr7",
                                                FeatureStdExtZkn],
                                               [TuneNoDefaultUnroll, TunePostRAScheduler]>;
 
-def TENSTORRENT_ASCALON_D8 : RISCVProcessorModel<"tt-ascalon-d8",
-                                                 TTAscalonD8Model,
-                                                 !listconcat(RVA23S64Features,
-                                                 [FeatureStdExtSmaia,
-                                                  FeatureStdExtSsaia,
-                                                  FeatureStdExtSsstrict,
-                                                  FeatureStdExtZfbfmin,
-                                                  FeatureStdExtZfh,
-                                                  FeatureStdExtZvbc,
-                                                  FeatureStdExtZvfbfmin,
-                                                  FeatureStdExtZvfbfwma,
-                                                  FeatureStdExtZvfh,
-                                                  FeatureStdExtZvkng,
-                                                  FeatureStdExtZvl256b,
-                                                  FeatureUnalignedScalarMem,
-                                                  FeatureUnalignedVectorMem]),
-                                                 [TuneNoDefaultUnroll,
-                                                  TuneNLogNVRGather,
-                                                  TuneOptimizedNF2SegmentLoadStore,
-                                                  TuneOptimizedNF3SegmentLoadStore,
-                                                  TuneOptimizedNF4SegmentLoadStore,
-                                                  TuneOptimizedNF5SegmentLoadStore,
-                                                  TuneOptimizedNF6SegmentLoadStore,
-                                                  TuneOptimizedNF7SegmentLoadStore,
-                                                  TuneOptimizedNF8SegmentLoadStore,
-                                                  TuneOptimizedZeroStrideLoad,
-                                                  TunePostRAScheduler]>;
+def TENSTORRENT_ASCALON_X : RISCVProcessorModel<"tt-ascalon-x",
+                                                TTAscalonXModel,
+                                                !listconcat(RVA23S64Features,
+                                                [FeatureStdExtSmaia,
+                                                 FeatureStdExtSmmpm,
+                                                 FeatureStdExtSmnpm,
+                                                 FeatureStdExtSmrnmi,
+                                                 FeatureStdExtSmstateen,
+                                                 FeatureStdExtSsaia,
+                                                 FeatureStdExtSsstrict,
+                                                 FeatureStdExtZfbfmin,
+                                                 FeatureStdExtZfh,
+                                                 FeatureStdExtZkr,
+                                                 FeatureStdExtZvbc,
+                                                 FeatureStdExtZvfbfmin,
+                                                 FeatureStdExtZvfbfwma,
+                                                 FeatureStdExtZvfh,
+                                                 FeatureStdExtZvkng,
+                                                 FeatureStdExtZvl256b,
+                                                 FeatureUnalignedScalarMem,
+                                                 FeatureUnalignedVectorMem]),
+                                                [TuneNoDefaultUnroll,
+                                                 TuneNLogNVRGather,
+                                                 TuneOptimizedNF2SegmentLoadStore,
+                                                 TuneOptimizedNF3SegmentLoadStore,
+                                                 TuneOptimizedNF4SegmentLoadStore,
+                                                 TuneOptimizedNF5SegmentLoadStore,
+                                                 TuneOptimizedNF6SegmentLoadStore,
+                                                 TuneOptimizedNF7SegmentLoadStore,
+                                                 TuneOptimizedNF8SegmentLoadStore,
+                                                 TuneOptimizedZeroStrideLoad,
+                                                 TunePostRAScheduler]>;
 
 def VENTANA_VEYRON_V1 : RISCVProcessorModel<"veyron-v1",
                                             NoSchedModel,
@@ -735,6 +852,39 @@ def XIANGSHAN_KUNMINGHU : RISCVProcessorModel<"xiangshan-kunminghu",
                                                TuneZExtWFusion,
                                                TuneShiftedZExtWFusion]>;
 
+def SPACEMIT_A100 : RISCVProcessorModel<"spacemit-a100",
+                                        SpacemitX60Model,
+                                        !listconcat(
+                                        !listremove(RVA23S64Features,
+                                        [FeatureStdExtSha]),
+                                        [FeatureStdExtSmepmp,
+                                         FeatureStdExtSmnpm,
+                                         FeatureStdExtSmstateen,
+                                         FeatureStdExtSspm,
+                                         FeatureStdExtZbc,
+                                         FeatureStdExtZbkc,
+                                         FeatureStdExtZfbfmin,
+                                         FeatureStdExtZfh,
+                                         FeatureStdExtZvbc,
+                                         FeatureStdExtZvfbfwma,
+                                         FeatureStdExtZvfh,
+                                         FeatureStdExtZvkng,
+                                         FeatureStdExtZvknha,
+                                         FeatureStdExtZvksc,
+                                         FeatureStdExtZvksg,
+                                         FeatureStdExtZvl1024b,
+                                         FeatureUnalignedScalarMem,
+                                         FeatureVendorXSMTVDotII]),
+                                        [TuneDLenFactor2,
+                                         TuneOptimizedNF2SegmentLoadStore,
+                                         TuneOptimizedNF3SegmentLoadStore,
+                                         TuneOptimizedNF4SegmentLoadStore,
+                                         TuneVXRMPipelineFlush]> {
+  let MVendorID = 0x710;
+  let MArchID = 0x8000000041000002;
+  let MImpID =  0x10000000d5686200;
+}
+
 def SPACEMIT_X60 : RISCVProcessorModel<"spacemit-x60",
                                        SpacemitX60Model,
                                        !listconcat(RVA22S64Features,
@@ -755,10 +905,50 @@ def SPACEMIT_X60 : RISCVProcessorModel<"spacemit-x60",
                                         TuneOptimizedNF2SegmentLoadStore,
                                         TuneOptimizedNF3SegmentLoadStore,
                                         TuneOptimizedNF4SegmentLoadStore,
-                                        TuneVXRMPipelineFlush]> {
+                                        TuneEnableSelectOptimize,
+                                        TuneVXRMPipelineFlush,
+                                        TunePreferAscendingLoadStore]> {
   let MVendorID = 0x710;
   let MArchID = 0x8000000058000001;
   let MImpID = 0x1000000049772200;
+}
+
+def SPACEMIT_X100 : RISCVProcessorModel<"spacemit-x100",
+                                        SpacemitX100Model,
+                                        !listconcat(RVA23S64Features,
+                                        [FeatureStdExtSmepmp,
+                                         FeatureStdExtSmnpm,
+                                         FeatureStdExtSmstateen,
+                                         FeatureStdExtSspm,
+                                         FeatureStdExtZbc,
+                                         FeatureStdExtZbkc,
+                                         FeatureStdExtZfbfmin,
+                                         FeatureStdExtZfh,
+                                         FeatureStdExtZvbc,
+                                         FeatureStdExtZvfbfwma,
+                                         FeatureStdExtZvfh,
+                                         FeatureStdExtZvkng,
+                                         FeatureStdExtZvknha,
+                                         FeatureStdExtZvksc,
+                                         FeatureStdExtZvksg,
+                                         FeatureStdExtZvl256b,
+                                         FeatureVendorXSMTVDot,
+                                         FeatureUnalignedScalarMem]),
+                                        [TuneDLenFactor2,
+                                         TuneOptimizedNF2SegmentLoadStore,
+                                         TuneOptimizedNF3SegmentLoadStore,
+                                         TuneOptimizedNF4SegmentLoadStore,
+                                         TuneVXRMPipelineFlush,
+                                         TuneNoDefaultUnroll,
+                                         TuneFusionLogicRegReg,
+                                         TuneFusionLogicRegImm,
+                                         TuneFusionLogicImmReg,
+                                         TuneFusionMulAdd,
+                                         TuneFusionAddMem,
+                                         TuneFusionShiftBitExtract]> {
+  let MVendorID = 0x710;
+  let MArchID = 0x8000000058000002;
+  let MImpID = 0x33d8a600;
 }
 
 def RP2350_HAZARD3 : RISCVProcessorModel<"rp2350-hazard3",
@@ -882,6 +1072,72 @@ def ANDES_AX45MPV : RISCVProcessorModel<"andes-ax45mpv",
                                          FeatureVendorXAndesPerf],
                                         Andes45TuneFeatures>;
 
+def ESPERANTO_SOC1 : RISCVProcessorModel<"et-soc1",
+                                         NoSchedModel,
+                                         [Feature64Bit,
+                                          FeatureStdExtM,
+                                          FeatureStdExtF,
+                                          FeatureStdExtC,
+                                          FeatureVendorXAIFET]>;
+
+def AINEKKO_ERBIUM : RISCVProcessorModel<"an-erbium",
+                                         NoSchedModel,
+                                         [Feature64Bit,
+                                          FeatureStdExtM,
+                                          FeatureStdExtF,
+                                          FeatureStdExtC,
+                                          FeatureVendorXAIFET]>;
+
+def XUANTIE_C910V2 : RISCVProcessorModel<"xt-c910v2",
+                                         GenericOOOModel,
+                                         !listconcat(RVB23S64Features,
+                                         [FeatureStdExtZfbfmin,
+                                          FeatureStdExtZfh,
+                                          FeatureStdExtZca,
+                                          FeatureStdExtZcd,
+                                          FeatureStdExtZbc,
+                                          FeatureVendorXTHeadBa,
+                                          FeatureVendorXTHeadBb,
+                                          FeatureVendorXTHeadBs,
+                                          FeatureVendorXTHeadCmo,
+                                          FeatureVendorXTHeadCondMov,
+                                          FeatureVendorXTHeadFMemIdx,
+                                          FeatureVendorXTHeadMac,
+                                          FeatureVendorXTHeadMemIdx,
+                                          FeatureVendorXTHeadMemPair,
+                                          FeatureVendorXTHeadSync,
+                                          FeatureUnalignedScalarMem]),
+                                         [TuneVXRMPipelineFlush,
+                                          TunePostRAScheduler]>;
+
+def XUANTIE_C920V2 : RISCVProcessorModel<"xt-c920v2",
+                                         GenericOOOModel,
+                                         !listconcat(
+                                           !listremove(RVB23S64Features, [FeatureStdExtZicclsm]),
+                                           [FeatureStdExtV,
+                                            FeatureStdExtZfbfmin,
+                                            FeatureStdExtZfh,
+                                            FeatureStdExtZca,
+                                            FeatureStdExtZcd,
+                                            FeatureStdExtZbc,
+                                            FeatureStdExtZvfbfmin,
+                                            FeatureStdExtZvfbfwma,
+                                            FeatureStdExtZvfh,
+                                            FeatureVendorXTHeadBa,
+                                            FeatureVendorXTHeadBb,
+                                            FeatureVendorXTHeadBs,
+                                            FeatureVendorXTHeadCmo,
+                                            FeatureVendorXTHeadCondMov,
+                                            FeatureVendorXTHeadFMemIdx,
+                                            FeatureVendorXTHeadMac,
+                                            FeatureVendorXTHeadMemIdx,
+                                            FeatureVendorXTHeadMemPair,
+                                            FeatureVendorXTHeadSync,
+                                            FeatureVendorXTHeadVdot,
+                                            FeatureUnalignedScalarMem]),
+                                         [TuneVXRMPipelineFlush,
+                                          TunePostRAScheduler]>;
+
 class FeatureSet<list<SubtargetFeature> Features_> {
   list<SubtargetFeature> Features = Features_;
 }
@@ -953,7 +1209,7 @@ def ESPRESSIF_ESP32H21 : RISCVProcessorModel<"esp32h21",
                                         [])>;
 
 def ESPRESSIF_ESP32P4ECO4 : RISCVProcessorModel<"esp32p4eco4",
-                                       NoSchedModel,
+                                       ESP32P4Model,
                                        !listconcat(FeatureEspL3.Features,
                                         [FeatureStdExtF,
                                          FeatureVendorXespv2p1,
@@ -963,19 +1219,20 @@ def ESPRESSIF_ESP32P4ECO4 : RISCVProcessorModel<"esp32p4eco4",
 // CPU w/o "ecoX" suffixes stands for the latest version of the chip.
 // Currently it corresponds to any chip version after ECO4
 def ESPRESSIF_ESP32P4 : RISCVProcessorModel<"esp32p4",
-                                        NoSchedModel,
+                                       ESP32P4Model,
                                        !listconcat(FeatureEspL5.Features,
                                         [FeatureVendorXespv,
                                          FeatureVendorXesploop])>;
 
 def ESPRESSIF_ESP32H4 : RISCVProcessorModel<"esp32h4",
-                                        NoSchedModel,
-                                        !listconcat(FeatureEspL5.Features,
-                                         [FeatureVendorXespdsp,
-                                          FeatureVendorXesploop])>;
+                                       NoSchedModel,
+                                       !listconcat(FeatureEspL5.Features,
+                                        [FeatureVendorXespdsp,
+                                         FeatureVendorXesploop])>;
 
 def ESPRESSIF_ESP32S31 : RISCVProcessorModel<"esp32s31",
                                        NoSchedModel,
                                        !listconcat(FeatureEspL5.Features,
                                         [FeatureVendorXespv,
                                          FeatureVendorXesploop])>;
+// clang-format on

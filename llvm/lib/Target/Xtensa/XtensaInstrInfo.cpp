@@ -76,14 +76,20 @@ Register XtensaInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
   return Register();
 }
 
-/// Adjust SP by Amount bytes.
+/// Adjust SP by Amount bytes. Flag is set on every instruction built.
 void XtensaInstrInfo::adjustStackPtr(MCRegister SP, int64_t Amount,
                                      MachineBasicBlock &MBB,
-                                     MachineBasicBlock::iterator I) const {
+                                     MachineBasicBlock::iterator I,
+                                     MachineInstr::MIFlag Flag) const {
   DebugLoc DL = I != MBB.end() ? I->getDebugLoc() : DebugLoc();
 
   if (Amount == 0)
     return;
+
+  // Remember where the new instructions start, so that the flag also reaches
+  // the ones built by loadImmediate.
+  bool AtBegin = I == MBB.begin();
+  MachineBasicBlock::iterator Prev = AtBegin ? I : std::prev(I);
 
   MachineRegisterInfo &RegInfo = MBB.getParent()->getRegInfo();
   const TargetRegisterClass *RC = &Xtensa::ARRegClass;
@@ -108,6 +114,12 @@ void XtensaInstrInfo::adjustStackPtr(MCRegister SP, int64_t Amount,
         .addReg(Reg, RegState::Kill)
         .addReg(Reg, RegState::Kill);
   }
+
+  if (Flag != MachineInstr::NoFlags)
+    for (MachineBasicBlock::iterator It = AtBegin ? MBB.begin()
+                                                  : std::next(Prev);
+         It != I; ++It)
+      It->setFlag(Flag);
 }
 
 void XtensaInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
@@ -126,6 +138,12 @@ void XtensaInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     return;
   }
 
+  if (STI.hasESP32S3Ops() && Xtensa::QRRegClass.contains(DestReg, SrcReg)) {
+    BuildMI(MBB, MBBI, DL, get(Xtensa::mv_QR), DestReg)
+        .addReg(SrcReg, getKillRegState(KillSrc));
+    return;
+  }
+
   if (STI.hasSingleFloat() && Xtensa::FPRRegClass.contains(SrcReg) &&
       Xtensa::FPRRegClass.contains(DestReg))
     Opcode = Xtensa::MOV_S;
@@ -135,23 +153,6 @@ void XtensaInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   else if (STI.hasSingleFloat() && Xtensa::ARRegClass.contains(SrcReg) &&
            Xtensa::FPRRegClass.contains(DestReg))
     Opcode = Xtensa::WFR;
-  else if (STI.hasBoolean() && Xtensa::BRRegClass.contains(SrcReg) &&
-           Xtensa::BRRegClass.contains(DestReg)) {
-    BuildMI(MBB, MBBI, DL, get(Xtensa::ORB), DestReg)
-        .addReg(SrcReg, getKillRegState(KillSrc))
-        .addReg(SrcReg, getKillRegState(KillSrc));
-    return;
-  } else if (STI.hasHIFI3() && Xtensa::AE_DRRegClass.contains(DestReg, SrcReg))
-    Opcode = Xtensa::AE_MOV;
-  else if (STI.hasHIFI3() && Xtensa::AE_DRRegClass.contains(DestReg) &&
-           Xtensa::ARRegClass.contains(SrcReg))
-    Opcode = Xtensa::AE_MOVDA32;
-  else if (STI.hasHIFI3() && Xtensa::AE_DRRegClass.contains(SrcReg) &&
-           Xtensa::ARRegClass.contains(DestReg))
-    Opcode = Xtensa::AE_MOVAD32_L;
-  else if (STI.hasHIFI3() &&
-           Xtensa::AE_VALIGNRegClass.contains(DestReg, SrcReg))
-    Opcode = Xtensa::AE_MOVALIGN;
   else
     report_fatal_error("Impossible reg-to-reg copy");
 
@@ -194,15 +195,9 @@ void XtensaInstrInfo::getLoadStoreOpcodes(const TargetRegisterClass *RC,
   } else if (RC == &Xtensa::FPRRegClass) {
     LoadOpcode = Xtensa::LSI;
     StoreOpcode = Xtensa::SSI;
-  } else if (RC == &Xtensa::BRRegClass) {
-    LoadOpcode = Xtensa::RESTORE_BOOL;
-    StoreOpcode = Xtensa::SPILL_BOOL;
-  } else if (RC == &Xtensa::AE_DRRegClass) {
-    LoadOpcode = Xtensa::AE_L64_I;
-    StoreOpcode = Xtensa::AE_S64_I;
-  } else if (RC == &Xtensa::AE_VALIGNRegClass) {
-    LoadOpcode = Xtensa::AE_LALIGN64_I;
-    StoreOpcode = Xtensa::AE_SALIGN64_I;
+  } else if (STI.hasESP32S3Ops() && RC == &Xtensa::QRRegClass) {
+    LoadOpcode = Xtensa::LD_QR;
+    StoreOpcode = Xtensa::ST_QR;
   } else {
     llvm_unreachable("Unsupported regclass to load or store");
   }
@@ -258,8 +253,10 @@ unsigned XtensaInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case TargetOpcode::INLINEASM: { // Inline Asm: Variable size.
     const MachineFunction *MF = MI.getParent()->getParent();
     const char *AsmStr = MI.getOperand(0).getSymbolName();
-    return getInlineAsmLength(AsmStr, *MF->getTarget().getMCAsmInfo());
+    return getInlineAsmLength(AsmStr, MF->getTarget().getMCAsmInfo());
   }
+  case TargetOpcode::BUNDLE:
+    return getInstBundleSize(MI);
   default:
     return MI.getDesc().getSize();
   }

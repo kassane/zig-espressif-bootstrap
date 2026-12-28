@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "XtensaFrameLowering.h"
+#include "MCTargetDesc/XtensaMCTargetDesc.h"
 #include "XtensaInstrInfo.h"
 #include "XtensaMachineFunctionInfo.h"
 #include "XtensaSubtarget.h"
@@ -21,8 +22,6 @@
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/IR/Function.h"
 
-#define STACK_SIZE_THRESHOLD 100
-
 using namespace llvm;
 
 // Minimum frame = reg save area (4 words) plus static chain (1 word)
@@ -31,8 +30,10 @@ using namespace llvm;
 #define UNITS_PER_WORD 4
 #define MIN_FRAME_SIZE (8 * UNITS_PER_WORD)
 
+// Both the windowed and the call0 ABI keep SP 16-byte aligned at calls, so
+// outgoing argument areas have to be a multiple of 16 bytes.
 XtensaFrameLowering::XtensaFrameLowering(const XtensaSubtarget &STI)
-    : TargetFrameLowering(TargetFrameLowering::StackGrowsDown, Align(4), 0,
+    : TargetFrameLowering(TargetFrameLowering::StackGrowsDown, Align(16), 0,
                           Align(4)),
       STI(STI), TII(*STI.getInstrInfo()), TRI(STI.getRegisterInfo()) {}
 
@@ -40,6 +41,20 @@ bool XtensaFrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   return MF.getTarget().Options.DisableFramePointerElim(MF) ||
          MFI.hasVarSizedObjects();
+}
+
+// Return the size of the frame that emitPrologue() allocates given the stack
+// size that PEI computed. Round up to 16 bytes for both ABIs. Add 32 bytes and
+// realignment in windowed.
+static uint64_t getFrameSize(const MachineFunction &MF, uint64_t StackSize) {
+  uint64_t FrameSize = alignTo(StackSize, 16);
+  if (MF.getSubtarget<XtensaSubtarget>().isWindowedABI()) {
+    FrameSize += 32;
+    uint64_t MaxAlignment = MF.getFrameInfo().getMaxAlign().value();
+    if (MaxAlignment > 32)
+      FrameSize += MaxAlignment;
+  }
+  return FrameSize;
 }
 
 void XtensaFrameLowering::emitPrologue(MachineFunction &MF,
@@ -54,17 +69,11 @@ void XtensaFrameLowering::emitPrologue(MachineFunction &MF,
   XtensaMachineFunctionInfo *XtensaFI = MF.getInfo<XtensaMachineFunctionInfo>();
 
   // First, compute final stack size.
-  uint64_t StackSize = MFI.getStackSize();
-  uint64_t PrevStackSize = StackSize;
-
-  // Round up StackSize to 16*N
-  StackSize += (16 - StackSize) & 0xf;
+  uint64_t PrevStackSize = MFI.getStackSize();
+  uint64_t StackSize = getFrameSize(MF, PrevStackSize);
 
   if (STI.isWindowedABI()) {
-    StackSize += 32;
     uint64_t MaxAlignment = MFI.getMaxAlign().value();
-    if (MaxAlignment > 32)
-      StackSize += MaxAlignment;
 
     if (StackSize <= 32760) {
       BuildMI(MBB, MBBI, DL, TII.get(Xtensa::ENTRY))
@@ -139,8 +148,9 @@ void XtensaFrameLowering::emitPrologue(MachineFunction &MF,
     if (StackSize == 0 && !MFI.adjustsStack())
       return;
 
-    // Adjust stack.
-    TII.adjustStackPtr(SP, -StackSize, MBB, MBBI);
+    // Adjust stack. The register scavenger must not place a spill before this
+    // adjustment, so mark it as frame setup.
+    TII.adjustStackPtr(SP, -StackSize, MBB, MBBI, MachineInstr::FrameSetup);
 
     // emit ".cfi_def_cfa_offset StackSize"
     unsigned CFIIndex =
@@ -288,7 +298,7 @@ void XtensaFrameLowering::emitEpilogue(MachineFunction &MF,
     return;
 
   // Adjust stack.
-  TII.adjustStackPtr(SP, StackSize, MBB, MBBI);
+  TII.adjustStackPtr(SP, StackSize, MBB, MBBI, MachineInstr::FrameDestroy);
 }
 
 bool XtensaFrameLowering::spillCalleeSavedRegisters(
@@ -330,6 +340,24 @@ bool XtensaFrameLowering::restoreCalleeSavedRegisters(
   return TargetFrameLowering::restoreCalleeSavedRegisters(MBB, MI, CSI, TRI);
 }
 
+// Reserve the outgoing argument area in the prologue when there are no
+// variable-sized objects and the call frame is at most 1020 bytes. This limit
+// makes sure the emergency spill slot always stays within reach of L32I and
+// S32I.
+bool XtensaFrameLowering::hasReservedCallFrame(
+    const MachineFunction &MF) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  // TODO: Without a frame pointer, keep reserving any call frame size as
+  // before. But actually, a call frame larger than 1020 bytes should force a
+  // frame pointer, similar to PR #182124. After that is fixed, this check can
+  // be removed.
+  if (!hasFP(MF))
+    return true;
+
+  return !MFI.hasVarSizedObjects() && MFI.getMaxCallFrameSize() <= 1020;
+}
+
 // Eliminate ADJCALLSTACKDOWN, ADJCALLSTACKUP pseudo instructions
 MachineBasicBlock::iterator XtensaFrameLowering::eliminateCallFramePseudoInstr(
     MachineFunction &MF, MachineBasicBlock &MBB,
@@ -362,46 +390,118 @@ void XtensaFrameLowering::determineCalleeSaves(MachineFunction &MF,
     SavedRegs.set(FP);
 }
 
-void XtensaFrameLowering::processFunctionBeforeFrameFinalized(
-    MachineFunction &MF, RegScavenger *RS) const {
-  // Presence of SPILL_* pseudo-instructions requires spill slots
-  int NeedRegs = 0;
+// Return an upper bound on the stack size that PEI computes.
+//
+// MachineFrameInfo::estimateStackSize() is not an upper bound. It lays out the
+// objects in one particular order, but PEI may order them differently and
+// insert different padding. Add the worst-case padding (Align - 1) for each
+// object.
+static uint64_t getMaxStackSize(const MachineFunction &MF, uint64_t Estimate) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+  uint64_t Size = Estimate;
+  for (int I = 0, E = MFI.getObjectIndexEnd(); I != E; ++I)
+    if (!MFI.isDeadObjectIndex(I) &&
+        MFI.getStackID(I) == TargetStackID::Default)
+      Size += MFI.getObjectAlign(I).value() - 1;
+  // Round up like PEI does in calculateFrameObjectOffsets().
+  return alignTo(Size, std::max({MFI.getMaxAlign(), TFI->getStackAlign(),
+                                 TFI->getTransientStackAlign()}));
+}
+
+// Return true if this instruction can borrow its own destination register to
+// compute the frame address. This lets us optimize away the slot for far loads.
+static bool canUseDefAsScratchReg(const MachineInstr &MI,
+                                  const MachineRegisterInfo &MRI,
+                                  const TargetRegisterInfo *TRI) {
+  if (!MI.mayLoad() || MI.getNumExplicitDefs() != 1 ||
+      !MI.getOperand(0).isReg())
+    return false;
+  const MachineOperand &Def = MI.getOperand(0);
+  return !Def.isEarlyClobber() && Xtensa::ARRegClass.contains(Def.getReg()) &&
+         !MRI.isReserved(Def.getReg()) && !MI.readsRegister(Def.getReg(), TRI);
+}
+
+// Return true if this frame reference is guaranteed to have an encodable
+// offset. Since the layout isn't known yet, StackSize and FrameSize are upper
+// bounds.
+static bool canEncodeFrameOffset(const MachineInstr &MI, unsigned OpNo,
+                                 int64_t StackSize, int64_t FrameSize) {
+  const MachineFrameInfo &MFI = MI.getMF()->getFrameInfo();
+  int FI = MI.getOperand(OpNo).getIndex();
+
+  // Possible object offsets are [Min, .. Min + N * Step .., Max].
+  int64_t Min, Max, Step;
+  if (MFI.isFixedObjectIndex(FI) && MFI.getObjectOffset(FI) >= 0) {
+    // Objects above the frame (incoming args) are at a fixed offset from the
+    // top of the frame, whose size is a multiple of 16.
+    Min = MFI.getObjectOffset(FI);
+    Max = Min + FrameSize;
+    Step = 16;
+  } else {
+    // Other objects can be anywhere in [0, StackSize), at a multiple of their
+    // alignment.
+    Step = MFI.getObjectAlign(FI).value();
+    Min = 0;
+    Max = alignDown(std::max<int64_t>(StackSize - MFI.getObjectSize(FI), 0),
+                    Step);
+  }
+
+  // Like eliminateFrameIndex(), the offset immediate is the operand right
+  // after the frame index.
+  int64_t Imm = MI.getOperand(OpNo + 1).getImm();
+  auto CanEncode = [&](int64_t Start) {
+    return Xtensa::isValidAddrOffsetForOpcode(MI.getOpcode(), Start + Imm);
+  };
+  // For every possible start, Start + Imm must be in the instruction's range
+  // and a multiple of its offset scale. Two conditions are enough:
+  // 1. Min and Max are in range.
+  // 2. Two adjacent starts (i.e. Min and Min + Step) are valid, because then
+  //    every step preserves the alignment requirement.
+  return CanEncode(Min) && CanEncode(Max) && CanEncode(Min + Step);
+}
+
+// Return true if eliminateFrameIndex() may have to calculate a frame offset
+// that doesn't fit in the instruction, which needs a scratch register.
+//
+// This should be correct because eliminateFrameIndex() addresses frame indices
+// from the FP if there is one. Whenever SP moves around calls, an FP is used,
+// so frame offsets never depend on SP adjustments.
+static bool frameOffsetMayNeedScratchReg(const MachineFunction &MF,
+                                         uint64_t Estimate) {
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+  uint64_t StackSize = getMaxStackSize(MF, Estimate);
+  uint64_t FrameSize = getFrameSize(MF, StackSize);
+
   for (const MachineBasicBlock &MBB : MF) {
     for (const MachineInstr &MI : MBB) {
-      unsigned Opcode = MI.getOpcode();
-      if (Opcode == Xtensa::SPILL_BOOL)
-        NeedRegs += 1;
-
-      if (Opcode == Xtensa::RESTORE_BOOL)
-        NeedRegs += 3;
+      if (MI.isDebugInstr())
+        continue;
+      for (unsigned I = 0, E = MI.getNumOperands(); I != E; ++I) {
+        if (MI.getOperand(I).isFI() &&
+            !canEncodeFrameOffset(MI, I, StackSize, FrameSize) &&
+            !canUseDefAsScratchReg(MI, MRI, TRI))
+          return true;
+      }
     }
   }
-  NeedRegs = std::min(16, NeedRegs);
+  return false;
+}
 
-  // In WindowedABI mode add register scavenging slot
-  // FIXME: It may be posssible to add spill slot by more optimal way
-  if (STI.isWindowedABI() &&
-      ((MF.getFrameInfo().estimateStackSize(MF) > STACK_SIZE_THRESHOLD) ||
-      (NeedRegs > 0))) {
-    MachineFrameInfo &MFI = MF.getFrameInfo();
-    const TargetRegisterClass &RC = Xtensa::ARRegClass;
-    const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
-    unsigned Size = TRI.getSpillSize(RC);
-    Align Alignment = TRI.getSpillAlign(RC);
-    // If NeedsRegs == 0, we still need a spill slot
-    for (int i = 0; i <= NeedRegs; i++)
-      RS->addScavengingFrameIndex(
-          MFI.CreateStackObject(Size, Alignment, false));
-    return;
-  }
-
+void XtensaFrameLowering::processFunctionBeforeFrameFinalized(
+    MachineFunction &MF, RegScavenger *RS) const {
   // Set scavenging frame index if necessary.
   MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t MaxSPOffset = MFI.estimateStackSize(MF);
   auto *XtensaFI = MF.getInfo<XtensaMachineFunctionInfo>();
   unsigned ScavSlotsNum = 0;
 
-  if (!isInt<12>(MaxSPOffset))
+  // We need a scratch register when there is a frame offset that doesn't fit
+  // in its instruction, or if we have to adjust SP around a call without a
+  // reserved call frame.
+  if (frameOffsetMayNeedScratchReg(MF, MaxSPOffset) ||
+      (!hasReservedCallFrame(MF) && MFI.getMaxCallFrameSize() > 0))
     ScavSlotsNum = 1;
 
   // Far branches over 18-bit offset require a spill slot for scratch register.

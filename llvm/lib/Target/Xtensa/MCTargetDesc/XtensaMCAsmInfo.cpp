@@ -20,10 +20,12 @@ using namespace llvm;
 
 const MCAsmInfo::AtSpecifier atSpecifiers[] = {{Xtensa::S_TPOFF, "TPOFF"}};
 
-XtensaMCAsmInfo::XtensaMCAsmInfo(const Triple &TT) {
+XtensaMCAsmInfo::XtensaMCAsmInfo(const Triple &TT,
+                                 const MCTargetOptions &Options)
+    : MCAsmInfoELF(Options) {
   CodePointerSize = 4;
   CalleeSaveStackSlotSize = 4;
-  PrivateGlobalPrefix = ".L";
+  InternalSymbolPrefix = ".L";
   CommentString = "#";
   ZeroDirective = "\t.space\t";
   Data16bitsDirective = "\t.2byte\t";

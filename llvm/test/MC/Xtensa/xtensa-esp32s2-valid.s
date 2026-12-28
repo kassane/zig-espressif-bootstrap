@@ -19,4 +19,3 @@ set_bit_gpio_out 18
 # CHECK-INST:  wr_mask_gpio_out	a3, a2
 # CHECK: encoding: [0x20,0x23,0x06]
 wr_mask_gpio_out	a3, a2
-

@@ -190,10 +190,6 @@ entry:
 define dso_local void @test_movi_from_64bit_subregister(ptr noundef %src, ptr noundef writeonly captures(none) initializes((0, 48)) %dst) local_unnamed_addr #3 {
 ; ASM-LABEL: test_movi_from_64bit_subregister:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    addi sp, sp, -16
-; ASM-NEXT:    .cfi_def_cfa_offset 16
-; ASM-NEXT:    sw s0, 12(sp) # 4-byte Folded Spill
-; ASM-NEXT:    .cfi_offset s0, -4
 ; ASM-NEXT:    esp.vld.l.64.ip q0, a0, 8
 ; ASM-NEXT:    esp.vld.h.64.ip q0, a0, 8
 ; ASM-NEXT:    esp.movi.8.a q0, a0, 0
@@ -203,27 +199,23 @@ define dso_local void @test_movi_from_64bit_subregister(ptr noundef %src, ptr no
 ; ASM-NEXT:    esp.movi.32.a q0, a5, 0
 ; ASM-NEXT:    esp.movi.32.a q0, t3, 1
 ; ASM-NEXT:    esp.movi.8.a q0, t4, 8
-; ASM-NEXT:    esp.movi.8.a q0, t5, 15
-; ASM-NEXT:    esp.movi.16.a q0, t6, 4
-; ASM-NEXT:    esp.movi.16.a q0, s0, 7
 ; ASM-NEXT:    sw a0, 0(a1)
 ; ASM-NEXT:    sw a2, 4(a1)
 ; ASM-NEXT:    sw a3, 8(a1)
 ; ASM-NEXT:    sw a4, 12(a1)
-; ASM-NEXT:    esp.movi.32.a q0, a0, 2
+; ASM-NEXT:    esp.movi.8.a q0, a0, 15
 ; ASM-NEXT:    sw a5, 16(a1)
 ; ASM-NEXT:    sw t3, 20(a1)
 ; ASM-NEXT:    sw t4, 24(a1)
-; ASM-NEXT:    sw t5, 28(a1)
-; ASM-NEXT:    esp.movi.32.a q0, a2, 3
-; ASM-NEXT:    sw t6, 32(a1)
-; ASM-NEXT:    sw s0, 36(a1)
-; ASM-NEXT:    sw a0, 40(a1)
-; ASM-NEXT:    sw a2, 44(a1)
-; ASM-NEXT:    lw s0, 12(sp) # 4-byte Folded Reload
-; ASM-NEXT:    .cfi_restore s0
-; ASM-NEXT:    addi sp, sp, 16
-; ASM-NEXT:    .cfi_def_cfa_offset 0
+; ASM-NEXT:    sw a0, 28(a1)
+; ASM-NEXT:    esp.movi.16.a q0, a0, 4
+; ASM-NEXT:    esp.movi.16.a q0, a2, 7
+; ASM-NEXT:    esp.movi.32.a q0, a3, 2
+; ASM-NEXT:    esp.movi.32.a q0, a4, 3
+; ASM-NEXT:    sw a0, 32(a1)
+; ASM-NEXT:    sw a2, 36(a1)
+; ASM-NEXT:    sw a3, 40(a1)
+; ASM-NEXT:    sw a4, 44(a1)
 ; ASM-NEXT:    ret
 entry:
   %v1 = tail call { <8 x i8>, ptr } @llvm.riscv.esp.vld.l.64.ip(ptr %src, i32 8)

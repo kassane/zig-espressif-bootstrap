@@ -86,39 +86,30 @@ ABIArgInfo XtensaABIInfo::classifyArgumentType(QualType Ty,
   }
   ArgGPRsLeft -= NeededArgGPRs;
 
+  // Pointers and references are passed in their natural IR type, in a GPR or,
+  // once the GPRs are used up, in a stack slot, just like i32. clang attaches
+  // pointer attributes (nonnull, dereferenceable, align) to reference/pointer
+  // parameters based on the AST type. Those are only valid on pointer-typed
+  // IR arguments, so coercing to i32 would produce invalid IR, and they
+  // describe the pointee, so on a byval argument they would wrongly be
+  // applied to the stack slot that holds the pointer. (The return path
+  // already preserves pointer types via DefaultABIInfo.)
+  if (Ty->isPointerType() || Ty->isReferenceType() ||
+      Ty->isBlockPointerType() || Ty->isObjCObjectPointerType())
+    return ABIArgInfo::getDirect();
+
   if (!isAggregateTypeForABI(Ty) && !Ty->isVectorType() && !MustUseStack) {
     // Treat an enum type as its underlying type.
     if (const auto *ED = Ty->getAsEnumDecl())
       Ty = ED->getIntegerType();
+
     // All integral types are promoted to XLen width, unless passed on the
     // stack.
-    if (Size < 32 && Ty->isIntegralOrEnumerationType() && !MustUseStack) {
+    if (Size < 32 && Ty->isIntegralOrEnumerationType()) {
       return extendType(Ty);
     }
     // Assume that type has 32, 64 or 128 bits
     return ABIArgInfo::getDirect(llvm::IntegerType::get(getVMContext(), Size));
-  }
-
-  // xtbool
-  if (getTarget().hasFeature("bool") && Size <= 8 && Ty->isVectorType()) {
-    // The type size is rounded up to the power of two and at least 8 bits,
-    // so we need to get the "true" size from num of vector elements
-    const VectorType *VT = Ty->getAs<VectorType>();
-    unsigned NumBits = VT->getNumElements();
-    llvm::Type *ResType =
-        llvm::FixedVectorType::get(llvm::Type::getInt1Ty(getVMContext()), NumBits);
-    return ABIArgInfo::getDirect(ResType);
-  }
-
-  // Vector arguments
-  if (getTarget().hasFeature("hifi3") && Ty->isVectorType() && (Size <= 64)) {
-    const VectorType *VT = Ty->getAs<VectorType>();
-    QualType EltTy = VT->getElementType();
-    unsigned EltSize = getContext().getTypeSize(EltTy);
-    if (EltSize == 8) // VAlign
-      return ABIArgInfo::getDirect(
-          llvm::IntegerType::get(getVMContext(), Size));
-    return ABIArgInfo::getDirectInReg();
   }
 
   // Aggregates which are <= 6*32 will be passed in registers if possible,

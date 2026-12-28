@@ -71,6 +71,11 @@ def ADDI : RRI8_Inst<0x02, (outs AR:$t), (ins AR:$s, imm8:$imm8),
 
 def : InstAlias<"_addi\t$r, $s, $imm8", (ADDI AR:$r, AR:$s, imm8:$imm8)>;
 
+// LowerImmediate keeps an imm8_sh8 constant as an immediate when its only user
+// is an ADD, expecting ADDMI to absorb it. Prefer ADDMI over ADDX2/4/8 so that
+// (add (shl x, N), imm8_sh8) does not select ADDXN with the constant as a
+// register operand.
+let AddedComplexity = 10 in
 def ADDMI : RRI8_Inst<0x02, (outs AR:$t), (ins AR:$s, imm8_sh8:$imm_sh8),
                      "addmi\t$t, $s, $imm_sh8",
                      [(set AR:$t, (add AR:$s, imm8_sh8:$imm_sh8))]> {
@@ -93,6 +98,9 @@ def MOVI : RRI8_Inst<0x02, (outs AR:$t), (ins imm12m:$imm),
                     "movi\t$t, $imm",
                     [(set AR:$t, imm12m:$imm)]> {
   bits<12> imm;
+
+  let isReMaterializable = 1;
+  let isAsCheapAsAMove = 1;
 
   let imm8{7-0} = imm{7-0};
   let s{3-0} = imm{11-8};
@@ -313,13 +321,6 @@ def : Pat<(i32 (extloadi16 addr_ish2:$addr)), (L16UI addr_ish2:$addr)>;
 // Load from aggregate constant placed as Global Variable
 def : Pat<(i32 (load (add i32:$s, (Xtensa_pcrel_wrapper tconstpool:$in)))),
           (L32I (ADD i32:$s, (L32R tconstpool:$in)), 0)>;
-
-// In some cases load from aggregate constant pattern maybe not matched.
-// It is assumed that load 4-byte constant pattern is already
-// applied, so this is the case of load from the aggregate constant.
-// We just load an address of aggregate constant.
-let AddedComplexity = -1 in
-def : Pat<(Xtensa_pcrel_wrapper tconstpool:$in), (L32R tconstpool:$in)>;
 
 //===----------------------------------------------------------------------===//
 // Conditional branch instructions
@@ -835,7 +836,10 @@ def : InstAlias<"mov\t $t, $s", (OR AR:$t, AR:$s, AR:$s)>;
 
 def MOVI_N : RI7_Inst<0xc, 0x0, (outs AR:$s), (ins imm32n_95:$imm7),
                      "movi.n\t$s, $imm7",
-                     [(set AR:$s, imm32n_95:$imm7)]>, Requires<[HasDensity]>;
+                     [(set AR:$s, imm32n_95:$imm7)]>, Requires<[HasDensity]> {
+  let isReMaterializable = 1;
+  let isAsCheapAsAMove = 1;
+}
 
 def : InstAlias<"_movi.n\t$s, $imm7", (MOVI_N AR:$s, imm32n_95:$imm7)>;
 
@@ -1026,10 +1030,6 @@ def ROTW : RRR_Inst<0x00, 0x00, 0x04, (outs), (ins imm8n_7:$imm),
 //===----------------------------------------------------------------------===//
 // Boolean Instructions
 //===----------------------------------------------------------------------===//
-class BIN_PAT<SDPatternOperator node, Instruction inst,
-  ValueType src_vt, ValueType dst_vt = src_vt>
-  : Pat<(dst_vt (node src_vt:$f1, src_vt:$f2)),
-        (inst src_vt:$f1, src_vt:$f2)>;
 
 def ALL4 : RRR_Inst<0x00, 0x00, 0x00, (outs BR:$t), (ins BR:$s),
                    "all4\t$t, $s", []>, Requires<[HasBoolean]> {
@@ -1095,88 +1095,6 @@ let Constraints = "$dr = $r,@earlyclobber $dr" in {
 
   def MOVT : RRR_Inst<0x00, 0x03, 0x0D, (outs AR:$dr), (ins AR:$r, AR:$s, BR:$t),
                    "movt\t$r, $s, $t", []>, Requires<[HasBoolean]>;
-}
-
-let Predicates = [HasBoolean] in {
-  def OR_BR_PAT: BIN_PAT<or,ORB,v1i1>;
-  def XOR_BR_PAT: BIN_PAT<xor,XORB,v1i1>;
-  def AND_BR_PAT: BIN_PAT<and,ANDB,v1i1>;
-
-  // vselect C T F = C * T + ~C * F
-  def : Pat<(v1i1 (vselect v1i1:$c, v1i1:$t, v1i1:$f)),
-          (ORB (ANDB $t, $f), (ANDBC $f, $c))>;
-
-  def MOVBA_P2: Pseudo<(outs BR:$r, AR:$x, AR:$y), (ins AR:$s),
-                        "!movba $r, $x, $y, $s", []> {
-    let Defs = [BREG];
-  }
-
-  def MOVBA_P: Pseudo<(outs BR:$r), (ins AR:$s),
-                        "!movba $r, $s", []> {
-    let usesCustomInserter = 1;
-    let Defs = [BREG];
-  }
-
-  def MOVBA2_P2: Pseudo<(outs BR2:$r, AR:$x, AR:$y), (ins AR:$s),
-                        "!movba $r, $x, $y, $s", []> {
-    let Defs = [BREG];
-  }
-
-  def MOVBA2_P: Pseudo<(outs BR2:$r), (ins AR:$s),
-                        "!movba2 $r, $s", []> {
-    let usesCustomInserter = 1;
-    let Defs = [BREG];
-  }
-
-  def MOVBA4_P2: Pseudo<(outs BR4:$r, AR:$x, AR:$y), (ins AR:$s),
-                        "!movba4 $r, $x, $y, $s", []> {
-    let Defs = [BREG];
-  }
-
-  def MOVBA4_P: Pseudo<(outs BR4:$r), (ins AR:$s),
-                        "!movba4 $r, $s", []> {
-    let usesCustomInserter = 1;
-    let Defs = [BREG];
-  }
-
-  def EXTUI_BR_P: Pseudo<(outs AR:$r), (ins AR:$s, BR:$b),
-                        "!extui_br $r, $s, $b", []>;
-  def EXTUI_BR2_P: Pseudo<(outs AR:$r), (ins AR:$s, BR2:$b),
-                        "!extui_br2 $r, $s, $b", []>;
-  def EXTUI_BR4_P: Pseudo<(outs AR:$r), (ins AR:$s, BR4:$b),
-                        "!extui_br4 $r, $s, $b", []>;
-  def SLLI_BR_P: Pseudo<(outs AR:$r), (ins AR:$s, BR:$b),
-                        "!slli_br $r, $s, $b", []>;
-
-  def : Pat<(v1i1 (build_vector AR:$a)), (MOVBA_P AR:$a)>;
-  def : Pat<(v1i1 (scalar_to_vector AR:$a)), (MOVBA_P AR:$a)>;
-
-  def : Pat<(v2i1 (build_vector AR:$a, AR:$b)),
-             (MOVBA2_P (OR AR:$a, (SLLI AR:$b, (i32 1))))>;
-
-  def : Pat<(v2i1 (Xtensa_trunc AR:$s)), (MOVBA2_P AR:$s)>;
-  def : Pat<(v4i1 (Xtensa_trunc AR:$s)), (MOVBA4_P AR:$s)>;
-
-  def : Pat<(i32 (vector_extract (v1i1 BR:$b), (i32 0))),
-            (EXTUI_BR_P (RSR BREG), BR:$b)>;
-  def : Pat<(v1i1 (load addr_ish1:$addr)), (MOVBA_P (L8UI mem8:$addr))>;
-  def : Pat<(v2i1 (load addr_ish1:$addr)), (MOVBA2_P (L8UI mem8:$addr))>;
-  def : Pat<(v4i1 (load addr_ish1:$addr)), (MOVBA4_P (L8UI mem8:$addr))>;
-
-  def : Pat<(store BR:$b, addr_ish1:$addr), (S8I (EXTUI_BR_P (RSR BREG), BR:$b), mem32:$addr)>;
-  def : Pat<(store BR2:$b, addr_ish1:$addr), (S8I (EXTUI_BR2_P (RSR BREG), BR2:$b), mem32:$addr)>;
-  def : Pat<(store BR4:$b, addr_ish1:$addr), (S8I (EXTUI_BR4_P (RSR BREG), BR4:$b), mem32:$addr)>;
-
-  def SPILL_BOOL: Pseudo<(outs), (ins BR:$b, mem8:$mem),
-                            "!spill_bool $b, $mem",[]> {
-    let mayStore = 1;
-  }
-
-  def RESTORE_BOOL: Pseudo<(outs BR:$out), (ins mem8:$mem),
-                            "!restore_bool $out, $mem",[]> {
-    let mayLoad = 1;
-    let Defs = [BREG];
-  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -1803,6 +1721,10 @@ let AddedComplexity = 20 in {
   def : Pat<(debugtrap), (BREAK (i32 1), (i32 15))>,
       Requires<[HasDebug]>;
 }
+let AddedComplexity = 25 in {
+  def : Pat<(debugtrap), (BREAK_N (i32 1))>,
+      Requires<[HasDensity, HasDebug]>;
+}
 
 // Load instruction
 def LDDR32P : RRR_Inst<0x00, 0x00, 0x00, (outs AR:$s), (ins),
@@ -2141,9 +2063,3 @@ def WER : RRR_Inst<0x00, 0x00, 0x04, (outs), (ins AR:$t, AR:$s),
 //===----------------------------------------------------------------------===//
 include "XtensaDSPInstrInfo.td"
 
-//===----------------------------------------------------------------------===//
-// HiFi3 Instructions
-//===----------------------------------------------------------------------===//
-include "XtensaHIFIInstrFormats.td"
-include "XtensaHIFIInstrInfo.td"
-include "XtensaHIFIInstrPatterns.td"

@@ -10,14 +10,11 @@
 //
 // This file describes the RISCV ESPLOOP instructions in TableGen format.
 //
-// These definitions are generated
-// This file is generated
-//
 //===----------------------------------------------------------------------===//
 
 def ESP_LP_SETUPI: EspLoopInst<(outs), (ins uimm1:$id, uimm12:$count, uimm10_step4:$offset),
-                   "esp.lp.setupi\t $id, $count, $offset", []> 
-{
+                   "esp.lp.setupi\t $id, $count, $offset", []>,
+                   Sched<[WriteJmp]> {
   bits<1> id;
   bits<13> count;
   bits<10> offset;
@@ -27,23 +24,15 @@ def ESP_LP_SETUPI: EspLoopInst<(outs), (ins uimm1:$id, uimm12:$count, uimm10_ste
   
   let Inst{31-20} = count{11-0};
   let Inst{19-15} = offset{4-0};
-  let Inst{14} = 1;
-  let Inst{13} = 0;
-  let Inst{12} = 1;
+  let Inst{14-12} = 0b101;
   let Inst{11-8} = offset{8-5};
   let Inst{7} = id;
-  let Inst{6} = 0;
-  let Inst{5} = 1;
-  let Inst{4} = 0;
-  let Inst{3} = 1;
-  let Inst{2} = 0;
-  let Inst{1} = 1;
-  let Inst{0} = 1;
+  let Inst{6-0} = 0b0101011;
 }
 
 def ESP_LP_SETUP: EspLoopInst<(outs), (ins uimm1:$id, GPR:$rs1, uimm13_step4:$offset),
-                   "esp.lp.setup\t $id, $rs1, $offset", []> 
-{
+                   "esp.lp.setup\t $id, $rs1, $offset", []>,
+                   Sched<[WriteJmp, ReadIALU]> {
   bits<1> id;
   bits<5> rs1;
   bits<13> offset;
@@ -53,23 +42,15 @@ def ESP_LP_SETUP: EspLoopInst<(outs), (ins uimm1:$id, GPR:$rs1, uimm13_step4:$of
   
   let Inst{31-20} = offset{11-0};
   let Inst{19-15} = rs1{4-0};
-  let Inst{14} = 1;
-  let Inst{13} = 0;
-  let Inst{12} = 0;
+  let Inst{14-12} = 0b100;
   let Inst{11-8} = 0xb0000;
   let Inst{7} = id;
-  let Inst{6} = 0;
-  let Inst{5} = 1;
-  let Inst{4} = 0;
-  let Inst{3} = 1;
-  let Inst{2} = 0;
-  let Inst{1} = 1;
-  let Inst{0} = 1;
+  let Inst{6-0} = 0b0101011;
 }
 
 def ESP_LP_STARTI: EspLoopInst<(outs), (ins uimm1:$id, uimm13_step4:$offset),
-                   "esp.lp.starti\t $id, $offset", []> 
-{
+                   "esp.lp.starti\t $id, $offset", []>,
+                   Sched<[WriteJmp]> {
   bits<1> id;
   bits<5> rs1;
   bits<13> offset;
@@ -79,23 +60,15 @@ def ESP_LP_STARTI: EspLoopInst<(outs), (ins uimm1:$id, uimm13_step4:$offset),
   
   let Inst{31-20} = offset{11-0};
   let Inst{19-15} = 0xb00000;
-  let Inst{14} = 0;
-  let Inst{13} = 0;
-  let Inst{12} = 0;
+  let Inst{14-12} = 0b000;
   let Inst{11-8} = 0xb0000;
   let Inst{7} = id;
-  let Inst{6} = 0;
-  let Inst{5} = 1;
-  let Inst{4} = 0;
-  let Inst{3} = 1;
-  let Inst{2} = 0;
-  let Inst{1} = 1;
-  let Inst{0} = 1;
+  let Inst{6-0} = 0b0101011;
 }
 
 def ESP_LP_ENDI: EspLoopInst<(outs), (ins uimm1:$id, uimm13_step4:$offset),
-                   "esp.lp.endi\t $id, $offset", []> 
-{
+                   "esp.lp.endi\t $id, $offset", []>,
+                   Sched<[WriteJmp]> {
   bits<1> id;
   bits<5> rs1;
   bits<13> offset;
@@ -105,23 +78,15 @@ def ESP_LP_ENDI: EspLoopInst<(outs), (ins uimm1:$id, uimm13_step4:$offset),
   
   let Inst{31-20} = offset{11-0};
   let Inst{19-15} = 0xb00000;
-  let Inst{14} = 0;
-  let Inst{13} = 0;
-  let Inst{12} = 1;
+  let Inst{14-12} = 0b001;
   let Inst{11-8} = 0xb0000;
   let Inst{7} = id;
-  let Inst{6} = 0;
-  let Inst{5} = 1;
-  let Inst{4} = 0;
-  let Inst{3} = 1;
-  let Inst{2} = 0;
-  let Inst{1} = 1;
-  let Inst{0} = 1;
+  let Inst{6-0} = 0b0101011;
 }
 
 def ESP_LP_COUNTI: EspLoopInst<(outs), (ins uimm1:$id, uimm12:$count),
-                   "esp.lp.counti\t $id, $count", []> 
-{
+                   "esp.lp.counti\t $id, $count", []>,
+                   Sched<[WriteJmp]> {
   bits<1> id;
   bits<5> rs1;
   bits<12> count;
@@ -131,23 +96,15 @@ def ESP_LP_COUNTI: EspLoopInst<(outs), (ins uimm1:$id, uimm12:$count),
   
   let Inst{31-20} = count{11-0};
   let Inst{19-15} = 0xb00000;
-  let Inst{14} = 0;
-  let Inst{13} = 1;
-  let Inst{12} = 1;
+  let Inst{14-12} = 0b011;
   let Inst{11-8} = 0xb0000;
   let Inst{7} = id;
-  let Inst{6} = 0;
-  let Inst{5} = 1;
-  let Inst{4} = 0;
-  let Inst{3} = 1;
-  let Inst{2} = 0;
-  let Inst{1} = 1;
-  let Inst{0} = 1;
+  let Inst{6-0} = 0b0101011;
 }
 
 def ESP_LP_COUNT: EspLoopInst<(outs), (ins uimm1:$id, GPR:$rs1),
-                   "esp.lp.count\t $id, $rs1", []> 
-{
+                   "esp.lp.count\t $id, $rs1", []>,
+                   Sched<[WriteJmp, ReadIALU]> {
   bits<1> id;
   bits<5> rs1;
   bits<13> offset;
@@ -157,16 +114,8 @@ def ESP_LP_COUNT: EspLoopInst<(outs), (ins uimm1:$id, GPR:$rs1),
   
   let Inst{31-20} = 0xb000000000000;
   let Inst{19-15} = rs1{4-0};
-  let Inst{14} = 0;
-  let Inst{13} = 1;
-  let Inst{12} = 0;
+  let Inst{14-12} = 0b010;
   let Inst{11-8} = 0xb0000;
   let Inst{7} = id;
-  let Inst{6} = 0;
-  let Inst{5} = 1;
-  let Inst{4} = 0;
-  let Inst{3} = 1;
-  let Inst{2} = 0;
-  let Inst{1} = 1;
-  let Inst{0} = 1;
+  let Inst{6-0} = 0b0101011;
 }

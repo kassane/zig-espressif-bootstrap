@@ -53,25 +53,6 @@ static unsigned toCallerWindow(unsigned Reg) {
   return Reg;
 }
 
-static const MCPhysReg VecRegs[] = {Xtensa::AED0, Xtensa::AED1, Xtensa::AED2,
-                                    Xtensa::AED3};
-
-static const MVT VectorIntTypes[] = {
-    MVT::v2i32,
-    MVT::v1i32,
-    MVT::v4i16,
-    MVT::v1i64,
-};
-
-template <typename VT> static bool isVecVT(VT ValVT) {
-  for (const auto &V : VectorIntTypes) {
-    auto VV = VT(V);
-    if (VV == ValVT)
-      return true;
-  }
-  return false;
-}
-
 XtensaTargetLowering::XtensaTargetLowering(const TargetMachine &TM,
                                            const XtensaSubtarget &STI)
     : TargetLowering(TM, STI), Subtarget(STI) {
@@ -89,54 +70,12 @@ XtensaTargetLowering::XtensaTargetLowering(const TargetMachine &TM,
 
   if (Subtarget.hasBoolean()) {
     addRegisterClass(MVT::v1i1, &Xtensa::BRRegClass);
-    if (Subtarget.hasHIFI3()) {
-      addRegisterClass(MVT::v2i1, &Xtensa::BR2RegClass);
-      addRegisterClass(MVT::v4i1, &Xtensa::BR4RegClass);
-    }
     setOperationAction(ISD::Constant, MVT::v2i1, Expand);
     setOperationAction(ISD::Constant, MVT::v1i1, Expand);
-    setTargetDAGCombine(ISD::STORE);
-    setTargetDAGCombine(ISD::BITCAST);
-    setTargetDAGCombine(ISD::EXTRACT_SUBVECTOR);
- 
     setOperationAction(ISD::STORE, MVT::v1i1, Legal);
-    if (Subtarget.hasHIFI3()) {
-      setOperationAction(ISD::STORE, MVT::v2i1, Legal);
-      setOperationAction(ISD::STORE, MVT::v4i1, Legal);
-    }
     setOperationAction(ISD::LOAD, MVT::v1i1, Legal);
-    if (Subtarget.hasHIFI3()) {
-      setOperationAction(ISD::LOAD, MVT::v2i1, Legal);
-      setOperationAction(ISD::LOAD, MVT::v4i1, Legal);
-    }
   }
 
-  if (Subtarget.hasHIFI3()) {
-    for (MVT VT : VectorIntTypes) {
-      addRegisterClass(VT, &Xtensa::AE_DRRegClass);
-      setOperationAction(ISD::VECTOR_SHUFFLE, VT, Expand);
-      // handle bicast v8i8 to VEC_VT
-      setOperationAction(ISD::BITCAST, VT, Custom);
-    }
-    addRegisterClass(MVT::v8i8, &Xtensa::AE_VALIGNRegClass);
-    // handle bicast VEC_VT to v8i8
-    setOperationAction(ISD::BITCAST, MVT::v8i8, Expand);
-
-    setOperationAction(ISD::SIGN_EXTEND, MVT::v1i32, Expand);
-    setOperationAction(ISD::ZERO_EXTEND, MVT::v1i32, Expand);
-    setOperationAction(ISD::ANY_EXTEND, MVT::v1i32, Expand);
-    setOperationAction(ISD::BUILD_VECTOR, MVT::v1i64, Legal);
-
-    setTargetDAGCombine(ISD::BUILD_VECTOR);
-    setOperationAction(ISD::MUL, MVT::v1i64, Expand);
-  }
-
-  // Used by legalize types to correctly generate the setcc result.
-  // AddPromotedToType(ISD::SETCC, MVT::i1, MVT::i32);
-  if (!Subtarget.hasBoolean())
-    setOperationPromotedToType(ISD::SETCC, MVT::i1, MVT::i32);
-  setOperationPromotedToType(ISD::BR_CC, MVT::i1, MVT::i32);
-  
   // Set up special registers.
   setStackPointerRegisterToSaveRestore(Xtensa::SP);
 
@@ -275,8 +214,8 @@ XtensaTargetLowering::XtensaTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::CTPOP, MVT::i32, Custom);
   setOperationAction(ISD::CTTZ, MVT::i32, Expand);
   setOperationAction(ISD::CTLZ, MVT::i32, Expand);
-  setOperationAction(ISD::CTTZ_ZERO_UNDEF, MVT::i32, Expand);
-  setOperationAction(ISD::CTLZ_ZERO_UNDEF, MVT::i32, Expand);
+  setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i32, Expand);
+  setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i32, Expand);
 
   setOperationAction({ISD::SMIN, ISD::SMAX, ISD::UMIN, ISD::UMAX}, MVT::i32,
                      Subtarget.hasMINMAX() ? Legal : Expand);
@@ -401,6 +340,16 @@ XtensaTargetLowering::XtensaTargetLowering(const TargetMachine &TM,
   computeRegisterProperties(STI.getRegisterInfo());
 }
 
+Register XtensaTargetLowering::getExceptionPointerRegister(
+    const Constant *PersonalityFn) const {
+  return Xtensa::A2;
+}
+
+Register XtensaTargetLowering::getExceptionSelectorRegister(
+    const Constant *PersonalityFn) const {
+  return Xtensa::A3;
+}
+
 bool XtensaTargetLowering::isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
                                                       EVT VT) const {
   if (!VT.isSimple())
@@ -414,20 +363,6 @@ bool XtensaTargetLowering::isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
   }
 
   return false;
-}
-
-/// If a physical register, this returns the register that receives the
-/// exception address on entry to an EH pad.
-Register XtensaTargetLowering::getExceptionPointerRegister(
-    const Constant *PersonalityFn) const {
-  return Xtensa::A2;
-}
-
-/// If a physical register, this returns the register that receives the
-/// exception typeid on entry to a landing pad.
-Register XtensaTargetLowering::getExceptionSelectorRegister(
-    const Constant *PersonalityFn) const {
-  return Xtensa::A3;
 }
 
 bool XtensaTargetLowering::isOffsetFoldingLegal(
@@ -641,108 +576,6 @@ static SDValue PerformHWLoopCombine(SDNode *N, SelectionDAG &DAG,
   return SDValue();
 }
 
-static SDValue PerformBUILD_VECTORCombine(SDNode *N, SelectionDAG &DAG,
-                                          TargetLowering::DAGCombinerInfo &DCI,
-                                          const XtensaSubtarget &Subtarget) {
-  SDLoc DL(N);
-  EVT VT = N->getValueType(0);
-  SDValue Op0 = N->getOperand(0);
-  ConstantSDNode *Const = dyn_cast<ConstantSDNode>(Op0);
-  if (VT == MVT::v1i64 && Const) {
-    int64_t Val = Const->getSExtValue();
-    if (Val <= std::numeric_limits<uint32_t>::max())
-      return DAG.getNode(XtensaISD::BUILD_VEC, DL, MVT::v1i64,
-                         DAG.getConstant(Val, DL, MVT::i32));
-  }
-  return SDValue();
-}
-
-static SDValue PerformBITCASTCombine(SDNode *N, SelectionDAG &DAG,
-                                     TargetLowering::DAGCombinerInfo &DCI,
-                                     const XtensaSubtarget &Subtarget) {
-  // (vNi1 (bitcast (iN (trunc i32)))) -> (vNi1 (xtensa_bitcast i32))
-  SDLoc DL(N);
-  SDValue Op = N->getOperand(0);
-
-  if (N->getOpcode() != ISD::BITCAST || Op.getOpcode() != ISD::TRUNCATE)
-    return SDValue();
-
-  SDValue Int = Op.getOperand(0);
-  llvm::EVT BoolVT = N->getValueType(0);
-
-  if (!BoolVT.isVector() || BoolVT.getVectorElementType() != MVT::i1 ||
-      Int.getValueType() != MVT::i32)
-    return SDValue();
-
-  SDValue Trunc = DAG.getNode(XtensaISD::TRUNC, DL, BoolVT, Int);
-
-  return Trunc;
-}
-
-static SDValue
-PerformExtractSubvectorCombine(SDNode *N, SelectionDAG &DAG,
-                               TargetLowering::DAGCombinerInfo &DCI,
-                               const XtensaSubtarget &Subtarget) {
-  // (vNi1 (extract_subvector (v8i1 (load x))) -> (vNi1 (load x))
-  SDLoc DL(N);
-  SDValue Load = N->getOperand(0);
-
-  if (N->getOpcode() != ISD::EXTRACT_SUBVECTOR)
-    return SDValue();
-
-  EVT LoadVT = Load.getValueType();
-  EVT BoolVT = N->getValueType(0);
-
-  if (!BoolVT.isVector() || BoolVT.getVectorElementType() != MVT::i1)
-    return SDValue();
-
-  if (Load.getOpcode() != ISD::LOAD)
-    return SDValue();
-
-  LoadSDNode *LdNode = cast<LoadSDNode>(Load.getNode());
-
-  if (!LoadVT.isVector() || LoadVT.getVectorElementType() != MVT::i1)
-    return SDValue();
-
-  SDValue NewLoad =
-      DAG.getLoad(BoolVT, DL, LdNode->getChain(), LdNode->getBasePtr(),
-                  LdNode->getPointerInfo(), LdNode->getBaseAlign(),
-                  LdNode->getMemOperand()->getFlags());
-
-  return NewLoad;
-}
-
-static SDValue PerformSTORECombine(SDNode *N, SelectionDAG &DAG,
-                                   TargetLowering::DAGCombinerInfo &DCI,
-                                   const XtensaSubtarget &Subtarget) {
-  // (store (v8i1 (concat_vector (vNi1 elt) undef )) addr off)
-  //  -> (store (vNi1 elt) addr off)
-  SDLoc DL(N);
-
-  if (N->getOpcode() != ISD::STORE)
-    return SDValue();
-
-  StoreSDNode *StNode = cast<StoreSDNode>(N);
-
-  SDValue Concat = N->getOperand(1);
-  EVT BoolVT = Concat.getValueType();
-
-  if ((Concat.getOpcode() != ISD::CONCAT_VECTORS) || !BoolVT.isVector() ||
-      (BoolVT.getVectorElementType() != MVT::i1))
-    return SDValue();
-
-  SDValue Val = Concat.getNode()->getOperand(0);
-  EVT ValVT = Val.getValueType();
-
-  if (!ValVT.isVector() || ValVT.getVectorElementType() != MVT::i1 ||
-      ValVT.getSizeInBits() > 8) {
-    return SDValue();
-  }
-
-  return DAG.getStore(StNode->getChain(), DL, Val, StNode->getBasePtr(),
-                      StNode->getMemOperand());
-}
-
 SDValue XtensaTargetLowering::PerformDAGCombine(SDNode *N,
                                                 DAGCombinerInfo &DCI) const {
   SelectionDAG &DAG = DCI.DAG;
@@ -753,14 +586,6 @@ SDValue XtensaTargetLowering::PerformDAGCombine(SDNode *N,
     break;
   case ISD::BR_CC:
     return PerformHWLoopCombine(N, DAG, DCI, Subtarget);
-  case ISD::BUILD_VECTOR:
-    return PerformBUILD_VECTORCombine(N, DAG, DCI, Subtarget);
-  case ISD::BITCAST:
-    return PerformBITCASTCombine(N, DAG, DCI, Subtarget);
-  case ISD::EXTRACT_SUBVECTOR:
-    return PerformExtractSubvectorCombine(N, DAG, DCI, Subtarget);
-  case ISD::STORE:
-    return PerformSTORECombine(N, DAG, DCI, Subtarget);
   }
 
   return SDValue();
@@ -770,6 +595,7 @@ SDValue XtensaTargetLowering::PerformDAGCombine(SDNode *N,
 // Calling conventions
 //===----------------------------------------------------------------------===//
 
+#define GET_CALLING_CONV_IMPL
 #include "XtensaGenCallingConv.inc"
 
 static const MCPhysReg IntRegs[] = {Xtensa::A2, Xtensa::A3, Xtensa::A4,
@@ -779,18 +605,6 @@ static bool CC_Xtensa_Custom(unsigned ValNo, MVT ValVT, MVT LocVT,
                              CCValAssign::LocInfo LocInfo,
                              ISD::ArgFlagsTy ArgFlags, Type *OrigTy,
                              CCState &State) {
-  static const MCPhysReg BoolRegs[] = {
-      Xtensa::B0,  Xtensa::B1,  Xtensa::B2,  Xtensa::B3,
-      Xtensa::B4,  Xtensa::B5,  Xtensa::B6,  Xtensa::B7,
-      Xtensa::B8,  Xtensa::B9,  Xtensa::B10, Xtensa::B11,
-      Xtensa::B12, Xtensa::B13, Xtensa::B14, Xtensa::B15};
-
-  ArrayRef<MCPhysReg> BR2Regs(Xtensa::BR2RegClass.begin(),
-                              Xtensa::BR2RegClass.end());
-
-  ArrayRef<MCPhysReg> BR4Regs(Xtensa::BR4RegClass.begin(),
-                              Xtensa::BR4RegClass.end());
-
   if (ArgFlags.isByVal()) {
     Align ByValAlign = ArgFlags.getNonZeroByValAlign();
     unsigned ByValSize = ArgFlags.getByValSize();
@@ -847,19 +661,9 @@ static bool CC_Xtensa_Custom(unsigned ValNo, MVT ValVT, MVT LocVT,
       Register = State.AllocateReg(IntRegs);
     State.AllocateReg(IntRegs);
     LocVT = MVT::i32;
-  } else if (ValVT == MVT::v1i1) {
-    Register = State.AllocateReg(BoolRegs);
-    LocVT = ValVT;
-  } else if (ValVT == MVT::v2i1) {
-    Register = State.AllocateReg(BR2Regs);
-    LocVT = ValVT;
-  } else if (ValVT == MVT::v4i1) {
-    Register = State.AllocateReg(BR4Regs);
-  } else if (isVecVT(ValVT)) {
-    Register = State.AllocateReg(VecRegs);
-    LocVT = ValVT;
-  } else
-    llvm_unreachable("Cannot handle this ValVT.");
+  } else {
+    report_fatal_error("Cannot handle this ValVT.");
+  }
 
   if (!Register) {
     unsigned Offset = State.AllocateStack(ValVT.getStoreSize(), OrigAlign);
@@ -909,20 +713,9 @@ SDValue XtensaTargetLowering::LowerFormalArguments(
     // Arguments stored on registers
     if (VA.isRegLoc()) {
       EVT RegVT = VA.getLocVT();
-      const TargetRegisterClass *RC = &Xtensa::ARRegClass;
 
-      if (RegVT == MVT::i32) {
-        RC = &Xtensa::ARRegClass;
-      } else if (RegVT == MVT::v1i1) {
-        RC = &Xtensa::BRRegClass;
-      } else if (RegVT == MVT::v2i1) {
-        RC = &Xtensa::BR2RegClass;
-      } else if (RegVT == MVT::v4i1) {
-        RC = &Xtensa::BR4RegClass;
-      } else if (isVecVT(RegVT)) {
-        RC = &Xtensa::AE_DRRegClass;
-      } else
-        llvm_unreachable("RegVT not supported by FormalArguments Lowering");
+      if (RegVT != MVT::i32)
+        report_fatal_error("RegVT not supported by FormalArguments Lowering");
 
       // Transform the arguments stored on
       // physical registers into virtual ones
@@ -932,10 +725,10 @@ SDValue XtensaTargetLowering::LowerFormalArguments(
       // Argument passed in FrameReg in Windowed ABI we save in A8 (in
       // emitPrologue), so load argument from A8
       if (Subtarget.isWindowedABI() && (VA.getLocReg() == FrameReg)) {
-        Reg = MF.addLiveIn(Xtensa::A8, RC);
+        Reg = MF.addLiveIn(Xtensa::A8, &Xtensa::ARRegClass);
         XtensaFI->setSaveFrameRegister();
       } else {
-        Reg = MF.addLiveIn(VA.getLocReg(), RC);
+        Reg = MF.addLiveIn(VA.getLocReg(), &Xtensa::ARRegClass);
       }
 
       SDValue ArgValue = DAG.getCopyFromReg(Chain, DL, Reg, RegVT);
@@ -1124,8 +917,9 @@ XtensaTargetLowering::LowerCall(CallLoweringInfo &CLI,
       SDValue Address = DAG.getNode(ISD::ADD, DL, PtrVT, StackPtr,
                                     DAG.getIntPtrConstant(Offset, DL));
       SDValue SizeNode = DAG.getConstant(Flags.getByValSize(), DL, MVT::i32);
+      Align Alignment = Flags.getNonZeroByValAlign();
       SDValue Memcpy = DAG.getMemcpy(
-          Chain, DL, Address, ArgValue, SizeNode, Flags.getNonZeroByValAlign(),
+          Chain, DL, Address, ArgValue, SizeNode, Alignment, Alignment,
           /*isVolatile=*/false, /*AlwaysInline=*/false,
           /*CI=*/nullptr, std::nullopt, MachinePointerInfo(),
           MachinePointerInfo());
@@ -1233,8 +1027,7 @@ XtensaTargetLowering::LowerCall(CallLoweringInfo &CLI,
   Glue = Chain.getValue(1);
 
   // Mark the end of the call, which is glued to the call itself.
-  Chain = DAG.getCALLSEQ_END(Chain, DAG.getConstant(NumBytes, DL, PtrVT, true),
-                             DAG.getConstant(0, DL, PtrVT, true), Glue, DL);
+  Chain = DAG.getCALLSEQ_END(Chain, NextStackOffset, 0, Glue, DL);
   Glue = Chain.getValue(1);
 
   // Assign locations to each value returned by this call.
@@ -1395,9 +1188,6 @@ SDValue XtensaTargetLowering::LowerSELECT_CC(SDValue Op,
   SDValue FalseValue = Op.getOperand(3);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op->getOperand(4))->get();
 
-  if (TrueValue.getValueType().isVector())
-    return Op;
-
   if (LHS.getValueType() == MVT::i32) {
     unsigned BrOpcode = getBranchOpcode(CC);
     SDValue TargetCC = DAG.getConstant(BrOpcode, DL, MVT::i32);
@@ -1406,7 +1196,6 @@ SDValue XtensaTargetLowering::LowerSELECT_CC(SDValue Op,
                               FalseValue, TargetCC, Op->getFlags());
     return Res;
   }
-
   assert(LHS.getValueType() == MVT::f32 &&
          "We expect MVT::f32 type of the LHS Operand in SELECT_CC");
   unsigned BrOpcode;
@@ -1606,34 +1395,68 @@ SDValue XtensaTargetLowering::getAddrPCRel(SDValue Op,
   return DAG.getNode(XtensaISD::PCREL_WRAPPER, DL, Ty, Op);
 }
 
+// Return true if Ptr is the address of an L32R literal, i.e.
+// (XtensaISD::PCREL_WRAPPER tconstpool), optionally plus a constant offset.
+static bool isPCRelWrapperAddr(SDValue Ptr) {
+  if ((Ptr.getOpcode() == ISD::ADD || Ptr.getOpcode() == ISD::OR) &&
+      isa<ConstantSDNode>(Ptr.getOperand(1)))
+    Ptr = Ptr.getOperand(0);
+  return Ptr.getOpcode() == XtensaISD::PCREL_WRAPPER;
+}
+
+bool XtensaTargetLowering::shouldReduceLoadWidth(
+    SDNode *Load, ISD::LoadExtType ExtTy, EVT NewVT,
+    std::optional<unsigned> ByteOffset) const {
+  // (load (PCREL_WRAPPER tconstpool)) is selected as a single L32R. The
+  // wrapper is the address of the literal and cannot be used as a base
+  // register, so narrowing such a load (e.g. for `(unsigned)&g & 0xff`)
+  // to L8UI/L16UI/L16SI at literal+N has no correct selection: it used to
+  // read memory at the global (espressif/llvm-project#139). Keep these
+  // loads full width; the AND/SRL/SRA is then done on the loaded value.
+  if (const auto *LD = dyn_cast<LoadSDNode>(Load))
+    if (isPCRelWrapperAddr(LD->getBasePtr()))
+      return false;
+
+  return TargetLowering::shouldReduceLoadWidth(Load, ExtTy, NewVT, ByteOffset);
+}
+
 SDValue XtensaTargetLowering::LowerConstantPool(SDValue Op,
                                                 SelectionDAG &DAG) const {
   EVT PtrVT = Op.getValueType();
   ConstantPoolSDNode *CP = cast<ConstantPoolSDNode>(Op);
   auto C = const_cast<Constant *>(CP->getConstVal());
-  auto T = const_cast<Type *>(CP->getType());
   SDValue Result;
 
-  // Do not use constant pool for aggregate or vector constant types,
-  // in such cases create global variable
-  if (T->isAggregateType() || T->isVectorTy()) {
-    auto AFI = DAG.getMachineFunction().getInfo<XtensaMachineFunctionInfo>();
-    auto M = const_cast<Module *>(
-        DAG.getMachineFunction().getFunction().getParent());
-    auto GV = new GlobalVariable(
-        *M, T, /*isConstant=*/true, GlobalVariable::InternalLinkage, C,
-        Twine(DAG.getDataLayout().getPrivateGlobalPrefix()) + "CP" +
-            Twine(DAG.getMachineFunction().getFunctionNumber()) + "_" +
-            Twine(AFI->createCPLabelId()));
-    Result = DAG.getTargetConstantPool(GV, PtrVT, Align(4));
-  } else if (!CP->isMachineConstantPoolEntry()) {
+  if (!CP->isMachineConstantPoolEntry()) {
     Result =
         DAG.getTargetConstantPool(C, PtrVT, CP->getAlign(), CP->getOffset());
   } else {
     report_fatal_error("This constantpool type is not supported yet");
   }
 
-  return getAddrPCRel(Result, DAG);
+  SDValue Wrapper = getAddrPCRel(Result, DAG);
+
+  // Aggregate and vector entries are emitted out of line and their L32R
+  // literal holds the entry's address (39a5993). PCREL_WRAPPER is the
+  // literal's address, so the entry's address is the value loaded from it,
+  // exactly as in LowerGlobalAddress. Returning the bare wrapper relied on
+  // a fallback pattern that selected PCREL_WRAPPER as the literal's
+  // contents, which is wrong for every other literal
+  // (espressif/llvm-project#139).
+  // NOTE: this predicate must match the one the AsmPrinter uses to emit an
+  // entry out of line.
+  if (!CP->isMachineConstantPoolEntry()) {
+    Type *Ty = CP->getConstVal()->getType();
+    if (Ty->isAggregateType() || Ty->isVectorTy()) {
+      MachineFunction &MF = DAG.getMachineFunction();
+      return DAG.getLoad(PtrVT, SDLoc(Op), DAG.getEntryNode(), Wrapper,
+                         MachinePointerInfo::getConstantPool(MF), Align(4),
+                         MachineMemOperand::MOInvariant |
+                             MachineMemOperand::MODereferenceable);
+    }
+  }
+
+  return Wrapper;
 }
 
 SDValue XtensaTargetLowering::LowerSTACKSAVE(SDValue Op,
@@ -1779,7 +1602,8 @@ SDValue XtensaTargetLowering::LowerVACOPY(SDValue Op, SelectionDAG &DAG) const {
 
   return DAG.getMemcpy(Chain, DL, DstPtr, SrcPtr,
                        DAG.getConstant(VAListSize, SDLoc(Op), MVT::i32),
-                       Align(4), /*isVolatile*/ false, /*AlwaysInline*/ true,
+                       Align(4), Align(4), /*isVolatile*/ false,
+                       /*AlwaysInline*/ true,
                        /*CI=*/nullptr, std::nullopt, MachinePointerInfo(DstSV),
                        MachinePointerInfo(SrcSV));
 }
@@ -1988,14 +1812,6 @@ bool XtensaTargetLowering::decomposeMulByConstant(LLVMContext &Context, EVT VT,
   return false;
 }
 
-SDValue XtensaTargetLowering::LowerBitVecLOAD(SDValue Op,
-                                              SelectionDAG &DAG) const {
-  SDLoc DL(Op);
-  EVT VT = Op.getValueType();
-  assert(VT.isVector() && VT.getSizeInBits() <= 8);
-  return SDValue(); // Expand
-}
-
 SDValue XtensaTargetLowering::LowerOperation(SDValue Op,
                                              SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
@@ -2042,15 +1858,13 @@ SDValue XtensaTargetLowering::LowerOperation(SDValue Op,
   case ISD::FSHL:
   case ISD::FSHR:
     return LowerFunnelShift(Op, DAG);
-  case ISD::BITCAST:
-    return LowerBITCAST(Op, DAG);
   default:
     report_fatal_error("Unexpected node to lower");
   }
 }
 
 TargetLowering::AtomicExpansionKind
-XtensaTargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *AI) const {
+XtensaTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *AI) const {
   return AtomicExpansionKind::CmpXChg;
 }
 
@@ -2483,51 +2297,7 @@ MachineBasicBlock *XtensaTargetLowering::EmitInstrWithCustomInserter(
     MI.eraseFromParent();
     return MBB;
   }
-  case Xtensa::MOVBA_P:
-  case Xtensa::MOVBA2_P: {
-    const TargetRegisterClass *AR = getRegClassFor(MVT::i32);
-
-    Register Dst1 = MRI.createVirtualRegister(AR);
-    Register Dst2 = MRI.createVirtualRegister(AR);
-    MachineOperand Breg = MI.getOperand(0);
-    MachineOperand Src = MI.getOperand(1);
-
-    /*
-      MOVBA_P2 Breg, Dst1, Dest2, Src
-    */
-
-    unsigned TargetOpcode;
-    switch (MI.getOpcode()) {
-    case Xtensa::MOVBA_P:
-      TargetOpcode = Xtensa::MOVBA_P2;
-      break;
-    case Xtensa::MOVBA2_P:
-      TargetOpcode = Xtensa::MOVBA2_P2;
-      break;
-    case Xtensa::MOVBA4_P:
-      TargetOpcode = Xtensa::MOVBA4_P2;
-      break;
-    default:
-      llvm_unreachable("Unknown opcode");
-    }
-    BuildMI(*MBB, MI, DL, TII.get(TargetOpcode), Breg.getReg())
-        .addReg(Dst1, RegState::Define | RegState::EarlyClobber)
-        .addReg(Dst2, RegState::Define | RegState::EarlyClobber)
-        .addReg(Src.getReg());
-
-    MI.eraseFromParent();
-
-    return MBB;
-  }
   default:
     return EmitDSPInstrWithCustomInserter(MI, MBB, TII, MF, MRI, DL);
   }
-}
-
-SDValue XtensaTargetLowering::LowerBITCAST(SDValue Op,
-                                           SelectionDAG &DAG) const {
-  assert(Op.getValueType().isVector());
-  if (Op.getOperand(0).getValueType() == MVT::v8i8)
-    return SDValue(); // Expand
-  return Op;          // Legal
 }

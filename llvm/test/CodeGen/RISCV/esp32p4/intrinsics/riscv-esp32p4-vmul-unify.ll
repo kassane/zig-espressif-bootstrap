@@ -50,11 +50,11 @@ entry:
 define dso_local void @test_vmul_s8_st_incp(ptr noundef %src1, ptr noundef %src2, ptr noundef %Qu, ptr noundef %dst_ptr, ptr noundef %qv_src, i32 noundef %sar_val) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vmul_s8_st_incp:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    esp.movx.w.sar a5
-; ASM-NEXT:    esp.vmul.s8.st.incp q2, a3, q0, q0, q1
+; ASM-NEXT:    esp.vmul.s8.st.incp q2, a3, q0, q1, q0
 ; ASM-NEXT:    ret
 entry:
   %vld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)

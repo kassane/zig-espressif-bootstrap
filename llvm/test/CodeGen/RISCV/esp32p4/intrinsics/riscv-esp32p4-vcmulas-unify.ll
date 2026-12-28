@@ -4,10 +4,10 @@
 define dso_local void @test_vcmulas_s8_qacc_h(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_vcmulas_s8_qacc_h:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
-; ASM-NEXT:    esp.vcmulas.s8.qacc.h q0, q1
+; ASM-NEXT:    esp.vcmulas.s8.qacc.h q1, q0
 ; ASM-NEXT:    esp.st.qacc.h.l.128.ip a2, 16
 ; ASM-NEXT:    esp.st.qacc.h.h.128.ip a2, 16
 ; ASM-NEXT:    ret

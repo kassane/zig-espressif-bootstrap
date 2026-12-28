@@ -67,14 +67,14 @@ enum XtensaFeatureKind : uint64_t {
   XF_MISCSR = 1ULL << 36,
   XF_EXPSTATE = 1ULL << 37,
   XF_ESP32S2OPS = 1ULL << 38,
-  XF_ESP32S3OPS = 1ULL << 39,
-  XF_HIFI3 = 1ULL << 40
+  XF_ESP32S3OPS = 1ULL << 39
 };
 
-CPUKind parseCPUKind(StringRef CPU);
-StringRef getBaseName(StringRef CPU);
-void getCPUFeatures(StringRef CPU, SmallVectorImpl<StringRef> &Features);
-void fillValidCPUList(SmallVectorImpl<StringRef> &Values);
+LLVM_ABI CPUKind parseCPUKind(StringRef CPU);
+LLVM_ABI StringRef getBaseName(StringRef CPU);
+LLVM_ABI void getCPUFeatures(StringRef CPU,
+                             SmallVectorImpl<StringRef> &Features);
+LLVM_ABI void fillValidCPUList(SmallVectorImpl<StringRef> &Values);
 
 } // namespace Xtensa
 } // namespace llvm

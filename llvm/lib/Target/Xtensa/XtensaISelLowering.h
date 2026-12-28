@@ -41,22 +41,27 @@ public:
     return VT.changeVectorElementTypeToInteger();
   }
 
-  bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
-                                  EVT VT) const override;
-
-  /// If a physical register, this returns the register that receives the
-  /// exception address on entry to an EH pad.
   Register
   getExceptionPointerRegister(const Constant *PersonalityFn) const override;
-  /// If a physical register, this returns the register that receives the
-  /// exception typeid on entry to a landing pad.
+
   Register
   getExceptionSelectorRegister(const Constant *PersonalityFn) const override;
+
+  bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
+                                  EVT VT) const override;
 
   bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override;
 
   bool isFPImmLegal(const APFloat &Imm, EVT VT,
                     bool ForCodeSize) const override;
+
+  /// Loads from XtensaISD::PCREL_WRAPPER read an L32R literal. They must
+  /// never be narrowed: a narrowed load would leave a bare PCREL_WRAPPER
+  /// as an address operand, which has no correct selection
+  /// (espressif/llvm-project#139).
+  bool shouldReduceLoadWidth(
+      SDNode *Load, ISD::LoadExtType ExtTy, EVT NewVT,
+      std::optional<unsigned> ByteOffset = std::nullopt) const override;
 
   std::pair<unsigned, const TargetRegisterClass *>
   getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
@@ -109,7 +114,8 @@ public:
     return true;
   }
 
-  AtomicExpansionKind shouldExpandAtomicRMWInIR(AtomicRMWInst *) const override;
+  AtomicExpansionKind
+  shouldExpandAtomicRMWInIR(const AtomicRMWInst *) const override;
 
   bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
                               SDValue C) const override;
@@ -166,12 +172,6 @@ private:
   SDValue LowerShiftRightParts(SDValue Op, SelectionDAG &DAG, bool IsSRA) const;
 
   SDValue LowerFunnelShift(SDValue Op, SelectionDAG &DAG) const;
-
-  SDValue LowerVectorShift(SDValue Op, SelectionDAG &DAG) const;
-
-  SDValue LowerBITCAST(SDValue Op, SelectionDAG &DAG) const;
-
-  SDValue LowerBitVecLOAD(SDValue Op, SelectionDAG &DAG) const;
 
   SDValue getAddrPCRel(SDValue Op, SelectionDAG &DAG) const;
 

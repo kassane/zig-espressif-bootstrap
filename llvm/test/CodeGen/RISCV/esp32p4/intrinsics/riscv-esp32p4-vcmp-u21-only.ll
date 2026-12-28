@@ -6,9 +6,9 @@
 define dso_local void @test_vcmp_eq_u8(ptr %src1, ptr %src2, ptr %dst) {
 ; ESP21-LABEL: test_vcmp_eq_u8:
 ; ESP21:       # %bb.0:
-; ESP21-NEXT:    esp.vld.128.ip q0, a0, 16
-; ESP21-NEXT:    esp.vld.128.ip q1, a1, 16
-; ESP21-NEXT:    esp.vcmp.eq.u8 q0, q0, q1
+; ESP21-NEXT:    esp.vld.128.ip q0, a1, 16
+; ESP21-NEXT:    esp.vld.128.ip q1, a0, 16
+; ESP21-NEXT:    esp.vcmp.eq.u8 q0, q1, q0
 ; ESP21-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ESP21-NEXT:    ret
   %ld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)
@@ -23,9 +23,9 @@ define dso_local void @test_vcmp_eq_u8(ptr %src1, ptr %src2, ptr %dst) {
 define dso_local void @test_vcmp_gt_u16(ptr %src1, ptr %src2, ptr %dst) {
 ; ESP21-LABEL: test_vcmp_gt_u16:
 ; ESP21:       # %bb.0:
-; ESP21-NEXT:    esp.vld.128.ip q0, a0, 16
-; ESP21-NEXT:    esp.vld.128.ip q1, a1, 16
-; ESP21-NEXT:    esp.vcmp.gt.u16 q0, q0, q1
+; ESP21-NEXT:    esp.vld.128.ip q0, a1, 16
+; ESP21-NEXT:    esp.vld.128.ip q1, a0, 16
+; ESP21-NEXT:    esp.vcmp.gt.u16 q0, q1, q0
 ; ESP21-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ESP21-NEXT:    ret
   %ld1 = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr %src1, i32 16)

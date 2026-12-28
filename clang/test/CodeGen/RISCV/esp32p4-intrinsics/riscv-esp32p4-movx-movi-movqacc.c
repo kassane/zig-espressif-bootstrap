@@ -236,7 +236,7 @@ esp_vld_res_t Res;
 
 // MOV.S8.QACC
 // CHECK-LABEL: define dso_local void @test_mov_s8_qacc(
-// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr noundef [[DST_L:%.*]], ptr noundef readnone captures(none) [[DST_H:%.*]]) local_unnamed_addr #[[ATTR6]] {
+// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr noundef [[DST_L:%.*]], ptr nofree noundef readnone captures(none) [[DST_H:%.*]]) local_unnamed_addr #[[ATTR6]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -355,4 +355,3 @@ esp_vld_res_t Res;
     __builtin_riscv_esp_st_qacc_h_l_128_ip(qacc_res.v2, dst_h_low, 16);
     __builtin_riscv_esp_st_qacc_h_h_128_ip(qacc_res.v3, dst_h_high, 16);
 }
-

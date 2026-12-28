@@ -69,8 +69,8 @@ define dso_local ptr @test_bitrev_with_fft_bit_width(ptr noundef %Rs1, ptr nound
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    esp.movx.w.fft.bit.width a2
 ; ASM-NEXT:    esp.fft.bitrev q0, a0
+; ASM-NEXT:    esp.vst.128.ip q0, a1, 16
 ; ASM-NEXT:    mv a0, a1
-; ASM-NEXT:    esp.vst.128.ip q0, a0, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_bitrev_with_fft_bit_width:

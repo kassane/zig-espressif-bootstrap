@@ -1,4 +1,4 @@
-//=== RISCVEsp32P4MemIntrin.h - ESP32-P4 Memory Intrinsics ===//
+//=== RISCVEsp32P4MemIntrin.h - ESP32-P4 Memory Intrinsics ----------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -115,19 +115,14 @@
 #include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Pass.h"
-#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Transforms/IPO/AlwaysInliner.h"
-#include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
-#include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/GVN.h"
 #include "llvm/Transforms/Scalar/Reassociate.h"
-#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -163,6 +158,7 @@ class MemorySSA;
 class MemorySSAUpdater;
 class MemSetInst;
 class PostDominatorTree;
+class RISCVTargetMachine;
 class StoreInst;
 class TargetLibraryInfo;
 class TypeSize;
@@ -247,6 +243,7 @@ protected:
   uint64_t SrcAlignValue = 0; // Source address alignment value
   uint64_t DstAlignValue = 0; // Destination address alignment value
   uint64_t Len = 0;           // Length of the memory copy array
+  bool ChangedCFG = false;    // A memcpy expansion split a block
   Value *SizeValue = nullptr; // Size value of the memory copy array
   bool useExistingHelperFunction(MemCpyInst *M, IRBuilder<> &Builder,
                                  const std::string &FuncName, Value *DstAddr,
@@ -256,31 +253,10 @@ protected:
                                  const std::string &FuncName, Value *DstAddr,
                                  Value *SrcAddr, Value *Size);
 
-  Function *createMemCpyHelperFunction(IRBuilder<> &Builder,
-                                       const std::string &FuncName,
-                                       Value *DstAddr, Value *SrcAddr,
-                                       Value *Size, bool isInline = true);
-
-  Function *createMemCpyHelperFunction(IRBuilder<> &Builder,
-                                       const std::string &FuncName,
-                                       Value *DstAddr, Value *SrcAddr,
-                                       bool isInline = true);
-
   Function *createMemCpyHelperFunctionPtr(IRBuilder<> &Builder,
                                           const std::string &FuncName,
                                           Value *DstAddr, Value *SrcAddr,
-                                          Value *Size, bool isInline = true);
-  /// (ptr, ptr) -> void, no Size. For const-size helpers.
-  Function *createMemCpyHelperFunctionPtrNoSize(IRBuilder<> &Builder,
-                                                const std::string &FuncName,
-                                                Value *Dst, Value *Src,
-                                                bool isInline = true);
-
-  Function *createMemCpyHelperFunctionGeneric(IRBuilder<> &Builder,
-                                              const std::string &FuncName,
-                                              Value *DstAddr, Value *SrcAddr,
-                                              Value *Size, bool isInline = true,
-                                              bool usePointers = false);
+                                          Value *Size);
   void createLoopBlocks(Function *F, BasicBlock *&EntryBB,
                         BasicBlock *&ForBodyBB, BasicBlock *&ForCleanupBB);
   void setLoopMetadata(Instruction *TermInst);
@@ -304,8 +280,6 @@ protected:
   inline bool isNotDivisibleBy16Or8(uint64_t value) {
     return !isDivisibleBy8(value);
   }
-
-  void inlineEsp32P4MemCpy();
 };
 
 class RISCVEsp32P4MemIntrin : public RISCVEsp32P4MemIntrinBase {
@@ -321,17 +295,8 @@ public:
   Value *createEspVstH64Ip(IRBuilder<> &Builder, Value *VectorData, Value *Dst);
   Value *createEspVstL64Ip(IRBuilder<> &Builder, Value *VectorData, Value *Dst);
 
-  // Legacy interface - implicit vector register state (deprecated, for
-  // migration)
-  Value *createEspVld128Ip(IRBuilder<> &Builder, Value *Src, int Index);
-  Value *createEspVst128Ip(IRBuilder<> &Builder, Value *Dst, int Index);
-  Value *createEspVldH64Ip(IRBuilder<> &Builder, Value *Src, int Index);
-  Value *createEspVldL64Ip(IRBuilder<> &Builder, Value *Src, int Index);
-  Value *createEspVstH64Ip(IRBuilder<> &Builder, Value *Dst, int Index);
-  Value *createEspVstL64Ip(IRBuilder<> &Builder, Value *Dst, int Index);
   std::tuple<Value *, Value *, Value *>
   createEspLd128UsarIp(IRBuilder<> &Builder, Value *Src);
-  Value *createEspLd128UsarIp(IRBuilder<> &Builder, Value *Src, int Index);
   // _m version: (SarBytes, Qy, Qw, SrcPtr, Imm) -> (QwNew, QuNew, UpdatedPtr).
   // SrcPtr can be ptr or i32; returns UpdatedPtr as ptr.
   std::tuple<Value *, Value *, Value *>
@@ -340,8 +305,6 @@ public:
   /// _m version: (SarBytes, Qy, Qw) -> Qz (shift result). For tail processing.
   Value *createEspSrcQM(IRBuilder<> &Builder, Value *SarBytes, Value *Qy,
                         Value *Qw);
-  void inline createEspSrcQ(IRBuilder<> &Builder, int index0, int index1,
-                            int index2);
   std::pair<Value *, Value *> generateLoadInstructions(IRBuilder<> &Builder,
                                                        Value *SrcAddr,
                                                        MemCpyType Type);
@@ -355,9 +318,12 @@ public:
 struct RISCVEsp32P4MemIntrinPass
     : public PassInfoMixin<RISCVEsp32P4MemIntrinPass>,
       public RISCVEsp32P4MemIntrin {
+  const RISCVTargetMachine *TM = nullptr;
+
 public:
+  explicit RISCVEsp32P4MemIntrinPass(const RISCVTargetMachine *TM) : TM(TM) {}
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
-  static bool isRequired() { return true; }
 
   bool runImpl(Function &F, TargetLibraryInfo *TLI_, AAResults *AA_,
                AssumptionCache *AC_, DominatorTree *DT_,
@@ -367,6 +333,9 @@ public:
 
   bool processMemCpyToSIMD(MemCpyInst *M, BasicBlock::iterator &BI,
                            MemCpyType Type);
+  /// Source or destination not 8-byte aligned: aligned-only PIE expansion.
+  bool processUnalignCopy(MemCpyInst *M);
+  Function *getOrCreateUnalignHelper(Function &Caller, unsigned DstAlign);
   void processMemCpyFrom0To15(MemCpyInst *M, BasicBlock::iterator &BI,
                               MemCpyType Type);
 
@@ -394,11 +363,6 @@ public:
   bool processSrc16Dst8Var(MemCpyInst *M);
   bool processSrc8Dst16Var(MemCpyInst *M);
   bool processSrc8Dst8Var(MemCpyInst *M);
-  bool processSrc16DstUnalignConst16(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrc16DstUnalignConst8(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrc16DstUnalignOtherConst(MemCpyInst *M,
-                                        BasicBlock::iterator &BI);
-  bool processSrc16DstUnalignVar(MemCpyInst *M, BasicBlock::iterator &BI);
   bool processSrc8Dst16Const16(MemCpyType Type, MemCpyInst *M,
                                BasicBlock::iterator &BI);
 
@@ -413,38 +377,12 @@ public:
   bool processSrc8Dst8OtherConst(MemCpyInst *M, BasicBlock::iterator &BI);
   bool processSrc8Dst8Var(MemCpyInst *M, BasicBlock::iterator &BI);
 
-  bool processSrcUnalignDst16Const16(MemCpyInst *M, BasicBlock::iterator &BI);
-
-  bool processSrcUnalignDst16ConstDiv48(MemCpyInst *M, BasicBlock::iterator &BI,
-                                        uint64_t Quotient);
-  bool processSrcUnalignDst16ConstMod48From32To47(MemCpyInst *M,
-                                                  BasicBlock::iterator &BI,
-                                                  uint64_t Quotient,
-                                                  uint64_t Remainder);
-  bool processSrcUnalignDst16ConstMod48From16To31(MemCpyInst *M,
-                                                  BasicBlock::iterator &BI,
-                                                  uint64_t Quotient,
-                                                  uint64_t Remainder);
-  bool processSrcUnalignDst16ConstMod48From1To15(MemCpyInst *M,
-                                                 BasicBlock::iterator &BI,
-                                                 uint64_t Quotient,
-                                                 uint64_t Remainder);
-  bool processSrcUnalignDst16Const8(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrcUnalignDst16OtherConst(MemCpyInst *M,
-                                        BasicBlock::iterator &BI);
-  bool processSrcUnalignDst16Var(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrcUnalignDst8Const16(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrcUnalignDst8Const8(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrcUnalignDst8OtherConst(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrcUnalignDst8Var(MemCpyInst *M, BasicBlock::iterator &BI);
-  bool processSrcUnalignDstUnalignConst(MemCpyInst *M,
-                                        BasicBlock::iterator &BI);
-
-  bool processSrcUnalignDstUnalignVar(MemCpyInst *M, BasicBlock::iterator &BI);
   bool processSrcUnalignDst16ConstMod48(MemCpyInst *M, BasicBlock::iterator &BI,
                                         uint64_t Quotient, uint64_t Remainder,
                                         uint64_t RemainderThreshold);
 
+  void emitTrailing8Bytes(IRBuilder<> &Builder, MemCpyType Type,
+                          Value *&SrcAddr, Value *&DstAddr);
   bool processMemCpyWithAlignment(MemCpyType Type, MemCpyInst *M,
                                   BasicBlock::iterator &BBI,
                                   const std::string &FuncName,
@@ -452,37 +390,16 @@ public:
                                   uint64_t chunkSize = 16);
   bool processOtherConstAlign(MemCpyInst *M, BasicBlock::iterator &BI,
                               uint64_t dstAlign, uint64_t srcAlign);
-  bool processSrcUnalignDst16Common(MemCpyInst *M, BasicBlock::iterator &BBI,
-                                    bool isInline);
 
   bool processMemCpyWithAlignmentVar(MemCpyInst *M, std::string srcdstcase,
                                      unsigned SrcAlign, unsigned DstAlign);
-  void processMemCpyVarFrom1To15(IRBuilder<> &Builder,
-                                 const std::string &FuncName, Value *Dst,
-                                 Value *Src, Value *Size, bool isInline,
-                                 MemCpyType Type);
-
-  void processSrc16Dst16From1To15Var(IRBuilder<> &Builder, Value *Dst,
-                                     Value *Src, Value *Size, bool isInline,
-                                     MemCpyType Type);
-  void processSrc16Dst16From1To7Var(IRBuilder<> &Builder, Value *Dst,
-                                    Value *Src, Value *Size, bool isInline);
 
   void processSrcUnalignOrDstUnalignFrom0To15Const(MemCpyInst *M,
                                                    BasicBlock::iterator &BBI);
 
   void processMemCpyVarFrom1To7(IRBuilder<> &Builder,
                                 const std::string &FuncName, Value *Dst,
-                                Value *Src, Value *Size, bool isInline);
-
-  bool processFromSrcUnalignDstUnalign1To15Const(MemCpyInst *M,
-                                                 BasicBlock::iterator &BBI);
-
-  bool processSrc8DstUnalignConst16(MemCpyInst *M, BasicBlock::iterator &BBI);
-  bool processSrc8DstUnalignConst8(MemCpyInst *M, BasicBlock::iterator &BBI);
-  bool processSrc8DstUnalignOtherConst(MemCpyInst *M,
-                                       BasicBlock::iterator &BBI);
-  bool processSrc8DstUnalignVar(MemCpyInst *M, BasicBlock::iterator &BBI);
+                                Value *Src, Value *Size);
 
   void handleRemainingBytes(IRBuilder<> &Builder, Type *I16TimesTy, Type *I8Ty,
                             Value *&CurrentSrc, Value *&CurrentDst,

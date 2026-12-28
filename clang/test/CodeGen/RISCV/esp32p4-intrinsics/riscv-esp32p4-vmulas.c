@@ -2,6 +2,8 @@
 // Test IR generation (Builtin -> Intrinsic)
 // RUN: %clang_cc1 -internal-isystem %S/../../../../lib/Headers -triple riscv32 -target-feature +xespv2p1 -emit-llvm -O1 -o - %s \
 // RUN: | FileCheck %s
+// RUN: %clang_cc1 -internal-isystem %S/../../../../lib/Headers -triple riscv32 -target-feature +xespv -emit-llvm -O1 -o - %s \
+// RUN: | FileCheck %s
 
 
 #include <stdint.h>
@@ -258,4 +260,3 @@ esp_vmulas_qacc_ld_res_t Res;
   Res.Ptr = UpdatedPtr;
     return Res.Ptr;
 }
-

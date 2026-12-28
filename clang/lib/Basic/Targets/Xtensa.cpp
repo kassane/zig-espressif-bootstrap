@@ -26,14 +26,12 @@ static constexpr llvm::StringTable BuiltinStrings =
     CLANG_BUILTIN_STR_TABLE_START
 #define BUILTIN CLANG_BUILTIN_STR_TABLE
 #include "clang/Basic/BuiltinsXtensa.def"
-#include "clang/Basic/BuiltinsXtensaHIFI.def"
     ;
 
 static constexpr auto BuiltinInfos = Builtin::MakeInfos<NumBuiltins>({
 #define BUILTIN CLANG_BUILTIN_ENTRY
 #define LIBBUILTIN CLANG_LIBBUILTIN_ENTRY
 #include "clang/Basic/BuiltinsXtensa.def"
-#include "clang/Basic/BuiltinsXtensaHIFI.def"
 });
 
 llvm::SmallVector<Builtin::InfosShard>
@@ -113,7 +111,6 @@ bool XtensaTargetInfo::hasFeature(StringRef Feature) const {
       .Case("fp", HasFP)
       .Case("windowed", HasWindowed)
       .Case("bool", HasBoolean)
-      .Case("hifi3", HasHIFI3)
       .Case("+density", HasDensity)
       .Case("+loop", HasLoop)
       .Case("+sext", HasSEXT)
@@ -158,12 +155,10 @@ bool XtensaTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
   for (const auto &Feature : Features) {
     if (Feature == "+fp")
       HasFP = true;
-    else if (Feature == "+bool")
-      HasBoolean = true;
     else if (Feature == "+windowed")
       HasWindowed = true;
-    else if (Feature == "+hifi3")
-      HasHIFI3 = true;
+    else if (Feature == "+bool")
+      HasBoolean = true;
     else if (Feature == "+density")
       HasDensity = true;
     else if (Feature == "+loop")

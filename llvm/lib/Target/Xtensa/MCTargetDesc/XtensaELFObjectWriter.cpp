@@ -8,6 +8,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/XtensaFixupKinds.h"
 #include "MCTargetDesc/XtensaMCAsmInfo.h"
 #include "MCTargetDesc/XtensaMCTargetDesc.h"
 #include "llvm/ADT/STLExtras.h"
@@ -16,6 +17,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCFixup.h"
 #include "llvm/MC/MCObjectWriter.h"
+#include "llvm/MC/MCSymbolELF.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <cassert>
@@ -48,10 +50,19 @@ unsigned XtensaObjectWriter::getRelocType(const MCFixup &Fixup,
                                           bool IsPCRel) const {
   uint8_t Specifier = Target.getSpecifier();
 
+  // Symbols referenced through a TLS specifier must be typed STT_TLS even
+  // when undefined in this object (GAS does the same); GNU ld rejects a
+  // TLS definition matched against an untyped reference.
+  if (Specifier == Xtensa::S_TPOFF)
+    if (auto *SA = const_cast<MCSymbol *>(Target.getAddSym()))
+      static_cast<MCSymbolELF *>(SA)->setType(ELF::STT_TLS);
+
   switch ((unsigned)Fixup.getKind()) {
   case FK_Data_4:
     return Specifier == Xtensa::S_TPOFF ? ELF::R_XTENSA_TLS_TPOFF
                                         : ELF::R_XTENSA_32;
+  case Xtensa::fixup_xtensa_asm_expand:
+    return ELF::R_XTENSA_ASM_EXPAND;
   default:
     return ELF::R_XTENSA_SLOT0_OP;
   }

@@ -40,8 +40,8 @@ define dso_local i32 @test_vmulas_s16_xacc(i32 noundef %init_val, ptr noundef re
 ; ASM-LABEL: test_vmulas_s16_xacc:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
+; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.movx.r.xacc.h a1
 ; ASM-NEXT:    zext.b a1, a1
@@ -68,8 +68,8 @@ define dso_local i32 @test_vmulas_s8_xacc(i32 noundef %init_val, ptr noundef rea
 ; ASM-LABEL: test_vmulas_s8_xacc:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
+; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.movx.r.xacc.h a1
 ; ASM-NEXT:    zext.b a1, a1
@@ -96,8 +96,8 @@ define dso_local i32 @test_vmulas_u16_xacc(i32 noundef %init_val, ptr noundef re
 ; ASM-LABEL: test_vmulas_u16_xacc:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
+; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.movx.r.xacc.h a1
 ; ASM-NEXT:    zext.b a1, a1
@@ -124,8 +124,8 @@ define dso_local i32 @test_vmulas_u8_xacc(i32 noundef %init_val, ptr noundef rea
 ; ASM-LABEL: test_vmulas_u8_xacc:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
+; ASM-NEXT:    esp.movx.w.xacc.h a3
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.movx.r.xacc.h a1
 ; ASM-NEXT:    zext.b a1, a1
@@ -152,11 +152,11 @@ define dso_local i32 @test_srs_s_xacc(i32 noundef %init_val, i32 noundef %shift_
 ; ASM-LABEL: test_srs_s_xacc:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a2, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a2
-; ASM-NEXT:    esp.movx.r.xacc.h a2
-; ASM-NEXT:    zext.b a2, a2
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
 ; ASM-NEXT:    esp.movx.w.xacc.h a2
+; ASM-NEXT:    esp.movx.r.xacc.h a0
+; ASM-NEXT:    zext.b a0, a0
+; ASM-NEXT:    esp.movx.w.xacc.h a0
 ; ASM-NEXT:    esp.srs.s.xacc a0, a1
 ; ASM-NEXT:    esp.movx.r.xacc.l a0
 ; ASM-NEXT:    ret
@@ -176,11 +176,11 @@ define dso_local i32 @test_srs_u_xacc(i32 noundef %init_val, i32 noundef %shift_
 ; ASM-LABEL: test_srs_u_xacc:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a2, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a2
-; ASM-NEXT:    esp.movx.r.xacc.h a2
-; ASM-NEXT:    zext.b a2, a2
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
 ; ASM-NEXT:    esp.movx.w.xacc.h a2
+; ASM-NEXT:    esp.movx.r.xacc.h a0
+; ASM-NEXT:    zext.b a0, a0
+; ASM-NEXT:    esp.movx.w.xacc.h a0
 ; ASM-NEXT:    esp.srs.u.xacc a0, a1
 ; ASM-NEXT:    esp.movx.r.xacc.l a0
 ; ASM-NEXT:    ret
@@ -237,12 +237,12 @@ define dso_local i32 @test_vmulas_s16_xacc_st_ip(i32 noundef %init_val, ptr noun
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.w.xacc.l a5
+; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.s16.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.s16.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -262,12 +262,12 @@ define dso_local i32 @test_vmulas_s16_xacc_st_xp(i32 noundef %init_val, ptr noun
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.w.xacc.l t3
+; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.s16.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.s16.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -321,12 +321,12 @@ define dso_local i32 @test_vmulas_s8_xacc_st_ip(i32 noundef %init_val, ptr nound
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.w.xacc.l a5
+; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.s8.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.s8.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -346,12 +346,12 @@ define dso_local i32 @test_vmulas_s8_xacc_st_xp(i32 noundef %init_val, ptr nound
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.w.xacc.l t3
+; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.s8.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.s8.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -405,12 +405,12 @@ define dso_local i32 @test_vmulas_u16_xacc_st_ip(i32 noundef %init_val, ptr noun
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.w.xacc.l a5
+; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.u16.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.u16.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -430,12 +430,12 @@ define dso_local i32 @test_vmulas_u16_xacc_st_xp(i32 noundef %init_val, ptr noun
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.w.xacc.l t3
+; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.u16.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.u16.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -489,12 +489,12 @@ define dso_local i32 @test_vmulas_u8_xacc_st_ip(i32 noundef %init_val, ptr nound
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.w.xacc.l a5
+; ASM-NEXT:    esp.movx.w.xacc.h a5
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.u8.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.u8.xacc.st.ip q0, a4, 16, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6
@@ -514,12 +514,12 @@ define dso_local i32 @test_vmulas_u8_xacc_st_xp(i32 noundef %init_val, ptr nound
 ; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
 ; ASM-NEXT:    esp.vld.128.ip q1, a2, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a3, 0
-; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.w.xacc.l t3
+; ASM-NEXT:    esp.movx.w.xacc.h t3
 ; ASM-NEXT:    esp.movx.r.xacc.l a1
 ; ASM-NEXT:    esp.movx.w.xacc.l a0
-; ASM-NEXT:    esp.vmulas.u8.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.vmulas.u8.xacc.st.xp q0, a4, a5, q1, q2
 ; ASM-NEXT:    ret
 entry:
   %Qu = load <16 x i8>, ptr %0, align 16, !tbaa !6

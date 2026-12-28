@@ -11,10 +11,10 @@ define dso_local ptr @test_ld_st_s_xacc_ip_m(ptr noundef %src, ptr noundef %dst)
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    esp.zero.xacc
 ; ASM-NEXT:    esp.ld.xacc.ip a0, 8
-; ASM-NEXT:    esp.st.s.xacc.ip a1, 8
-; ASM-NEXT:    lui a0, %hi(test_ld_st_s_xacc_ip_m.ptr_out)
-; ASM-NEXT:    sw a1, %lo(test_ld_st_s_xacc_ip_m.ptr_out)(a0)
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.st.s.xacc.ip a0, 8
+; ASM-NEXT:    lui a1, %hi(test_ld_st_s_xacc_ip_m.ptr_out)
+; ASM-NEXT:    sw a0, %lo(test_ld_st_s_xacc_ip_m.ptr_out)(a1)
 ; ASM-NEXT:    ret
 entry:
   %v1 = tail call { i32, i32 } @llvm.riscv.esp.zero.xacc()
@@ -36,10 +36,10 @@ define dso_local ptr @test_ld_st_u_xacc_ip_m(ptr noundef %src, ptr noundef %dst)
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    esp.zero.xacc
 ; ASM-NEXT:    esp.ld.xacc.ip a0, 8
-; ASM-NEXT:    esp.st.u.xacc.ip a1, 8
-; ASM-NEXT:    lui a0, %hi(test_ld_st_u_xacc_ip_m.ptr_out)
-; ASM-NEXT:    sw a1, %lo(test_ld_st_u_xacc_ip_m.ptr_out)(a0)
 ; ASM-NEXT:    mv a0, a1
+; ASM-NEXT:    esp.st.u.xacc.ip a0, 8
+; ASM-NEXT:    lui a1, %hi(test_ld_st_u_xacc_ip_m.ptr_out)
+; ASM-NEXT:    sw a0, %lo(test_ld_st_u_xacc_ip_m.ptr_out)(a1)
 ; ASM-NEXT:    ret
 entry:
   %v1 = tail call { i32, i32 } @llvm.riscv.esp.zero.xacc()

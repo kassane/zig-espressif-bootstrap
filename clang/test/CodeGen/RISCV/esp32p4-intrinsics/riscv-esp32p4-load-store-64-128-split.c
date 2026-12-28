@@ -176,7 +176,7 @@ void* test_128_to_64_xp(void *src, void *dst, int stride_reg) {
 // Test ESP.MOVI.8.A - Extract 8-bit elements from 128-bit vector (testing subregister support)
 // This tests extraction from both QR_L (low 64-bit) and QR_H (high 64-bit) subregisters
 // CHECK-LABEL: define dso_local void @test_movi_8_a_subregister(
-// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr noundef writeonly captures(none) initializes((0, 24)) [[DST:%.*]]) local_unnamed_addr #[[ATTR4:[0-9]+]] {
+// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr nofree noundef writeonly captures(none) initializes((0, 24)) [[DST:%.*]]) local_unnamed_addr #[[ATTR4:[0-9]+]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -236,7 +236,7 @@ esp_vld_res_t Res;
 // Test ESP.MOVI.16.A - Extract 16-bit elements from 128-bit vector (testing subregister support)
 // This tests extraction from both QR_L (low 64-bit) and QR_H (high 64-bit) subregisters
 // CHECK-LABEL: define dso_local void @test_movi_16_a_subregister(
-// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr noundef writeonly captures(none) initializes((0, 24)) [[DST:%.*]]) local_unnamed_addr #[[ATTR4]] {
+// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr nofree noundef writeonly captures(none) initializes((0, 24)) [[DST:%.*]]) local_unnamed_addr #[[ATTR4]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -289,7 +289,7 @@ esp_vld_res_t Res;
 // Test ESP.MOVI.32.A - Extract 32-bit elements from 128-bit vector (testing subregister support)
 // This tests extraction from both QR_L (low 64-bit) and QR_H (high 64-bit) subregisters
 // CHECK-LABEL: define dso_local void @test_movi_32_a_subregister(
-// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr noundef writeonly captures(none) initializes((0, 16)) [[DST:%.*]]) local_unnamed_addr #[[ATTR4]] {
+// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr nofree noundef writeonly captures(none) initializes((0, 16)) [[DST:%.*]]) local_unnamed_addr #[[ATTR4]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -330,7 +330,7 @@ esp_vld_res_t Res;
 // Test ESP.MOVI.*.A with 64-bit subregister vectors (testing subregister support)
 // This tests extraction from 128-bit vector constructed from 64-bit subregisters
 // CHECK-LABEL: define dso_local void @test_movi_from_64bit_subregister(
-// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr noundef writeonly captures(none) initializes((0, 48)) [[DST:%.*]]) local_unnamed_addr #[[ATTR6:[0-9]+]] {
+// CHECK-SAME: ptr noundef [[SRC:%.*]], ptr nofree noundef writeonly captures(none) initializes((0, 48)) [[DST:%.*]]) local_unnamed_addr #[[ATTR6:[0-9]+]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <8 x i8>, ptr } @llvm.riscv.esp.vld.l.64.ip(ptr [[SRC]], i32 8)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <8 x i8>, ptr } [[TMP0]], 0
@@ -430,8 +430,8 @@ esp_vld_64_res_t ResH;
 }
 
 //.
-// CHECK: [[TBAA6]] = !{[[META7:![0-9]+]], [[META7]], i64 0}
-// CHECK: [[META7]] = !{!"int", [[META8:![0-9]+]], i64 0}
+// CHECK: [[META7:![0-9]+]] = !{!"int", [[META8:![0-9]+]], i64 0}
 // CHECK: [[META8]] = !{!"omnipotent char", [[META9:![0-9]+]], i64 0}
 // CHECK: [[META9]] = !{!"Simple C/C++ TBAA"}
+// CHECK: [[TBAA6]] = !{[[META7]], [[META7]], i64 0}
 //.

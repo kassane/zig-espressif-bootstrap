@@ -312,6 +312,9 @@ def int_xtensa_xt_addexpm_s: ClangBuiltin<"__builtin_xtensa_xt_addexpm_s">,
 def int_xtensa_xt_ceil_s: ClangBuiltin<"__builtin_xtensa_xt_ceil_s">,
   Intrinsic<[llvm_i32_ty], [llvm_float_ty, llvm_i32_ty], [ImmArg<ArgIndex<1>>, IntrNoMem]>;
 
+def int_xtensa_xt_conjc_s: ClangBuiltin<"__builtin_xtensa_xt_conjc_s">,
+  Intrinsic<[llvm_v2f32_ty], [llvm_v2f32_ty], [IntrNoMem]>;
+
 def int_xtensa_xt_div0_s: ClangBuiltin<"__builtin_xtensa_xt_div0_s">,
   Intrinsic<[llvm_float_ty], [llvm_float_ty], [IntrNoMem]>;
 
@@ -414,23 +417,4 @@ def int_xtensa_xt_wur_fsr: ClangBuiltin<"__builtin_xtensa_xt_wur_fsr">,
 // Generated code
 // ---------------
 include "llvm/IR/IntrinsicsXtensaESP32S3.td"
-
-//===----------------------------------------------------------------------===//
-// HiFi3 Intrinsics
-//===----------------------------------------------------------------------===//
-
-//Extended Access
-def int_xtensa_xt_l32ex: ClangBuiltin<"__builtin_xtensa_xt_l32ex">,
-  Intrinsic<[llvm_i32_ty], [LLVMQualPointerType<0>],[]>;
-
-def int_xtensa_xt_s32ex:
-  Intrinsic<[llvm_i32_ty], [llvm_i32_ty, LLVMQualPointerType<0>],[]>;
-
-def int_xtensa_xt_getex:
-  Intrinsic<[llvm_i32_ty], [llvm_i32_ty],[]>;
-
-def int_xtensa_xt_clrex: ClangBuiltin<"__builtin_xtensa_xt_clrex">,
-  Intrinsic<[], [],[]>;
-
-include "llvm/IR/IntrinsicsXtensaHIFI.td"
 }

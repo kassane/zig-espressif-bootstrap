@@ -321,7 +321,7 @@ esp_vsmulas_qacc_res_t Res;
 
 // VSMULAS S8 QACC LD.INCP
 // CHECK-LABEL: define dso_local ptr @test_vsmulas_s8_qacc_ld_incp(
-// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr noundef readnone captures(none) [[SRC2:%.*]], ptr noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4:[0-9]+]] {
+// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr nofree noundef readnone captures(none) [[SRC2:%.*]], ptr nofree noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4:[0-9]+]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC1]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -470,7 +470,7 @@ esp_vsmulas_qacc_res_t Res;
 
 // VSMULAS S16 QACC LD.INCP
 // CHECK-LABEL: define dso_local ptr @test_vsmulas_s16_qacc_ld_incp(
-// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr noundef readnone captures(none) [[SRC2:%.*]], ptr noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4]] {
+// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr nofree noundef readnone captures(none) [[SRC2:%.*]], ptr nofree noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC1]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -527,7 +527,7 @@ esp_vmulas_qacc_ld_res_t Res;
 
 // VSMULAS U16 QACC LD.INCP
 // CHECK-LABEL: define dso_local ptr @test_vsmulas_u16_qacc_ld_incp(
-// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr noundef readnone captures(none) [[SRC2:%.*]], ptr noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4]] {
+// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr nofree noundef readnone captures(none) [[SRC2:%.*]], ptr nofree noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC1]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -584,7 +584,7 @@ esp_vmulas_qacc_ld_res_t Res;
 
 // VSMULAS U8 QACC LD.INCP
 // CHECK-LABEL: define dso_local ptr @test_vsmulas_u8_qacc_ld_incp(
-// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr noundef readnone captures(none) [[SRC2:%.*]], ptr noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4]] {
+// CHECK-SAME: ptr noundef [[SRC1:%.*]], ptr nofree noundef readnone captures(none) [[SRC2:%.*]], ptr nofree noundef readnone captures(none) [[SRC3:%.*]], ptr noundef [[DST:%.*]], i32 noundef [[SHIFT_AMOUNT:%.*]]) local_unnamed_addr #[[ATTR4]] {
 // CHECK-NEXT:  [[ENTRY:.*:]]
 // CHECK-NEXT:    [[TMP0:%.*]] = tail call { <16 x i8>, ptr } @llvm.riscv.esp.vld.128.ip(ptr [[SRC1]], i32 16)
 // CHECK-NEXT:    [[TMP1:%.*]] = extractvalue { <16 x i8>, ptr } [[TMP0]], 0
@@ -892,4 +892,3 @@ esp_vld_res_t res_qw;
 // ASM: esp.srcmb.s16.qacc
 // ASM: esp.vst.128.ip
 // ASM: ret
-

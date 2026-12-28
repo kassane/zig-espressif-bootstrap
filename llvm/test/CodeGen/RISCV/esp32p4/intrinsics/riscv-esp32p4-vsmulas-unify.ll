@@ -4,11 +4,11 @@
 define dso_local void @test_vsmulas_s8_qacc(ptr %src1, ptr %src2, ptr %dst) {
 ; ASM-LABEL: test_vsmulas_s8_qacc:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    esp.zero.qacc
 ; ASM-NEXT:    li a0, 1
-; ASM-NEXT:    esp.vsmulas.s8.qacc q0, q1, a0
+; ASM-NEXT:    esp.vsmulas.s8.qacc q1, q0, a0
 ; ASM-NEXT:    esp.st.qacc.l.l.128.ip a2, 16
 ; ASM-NEXT:    ret
 ;

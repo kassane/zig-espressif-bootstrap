@@ -12,6 +12,9 @@
 
 #include "RISCVESPVISelLowering.h"
 #include "RISCV.h"
+#include "RISCVESP32P4MemOptUtils.h"
+#include "RISCVESP32P4Memmove.h"
+#include "RISCVEsp32P4MemIntrin.h"
 #include "RISCVISelLowering.h"
 #include "RISCVRegisterInfo.h"
 #include "RISCVSelectionDAGInfo.h"
@@ -23,6 +26,7 @@
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicsRISCV.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
@@ -1016,8 +1020,6 @@ static SDValue LowerLDUASTATEIP(SDValue Op, SelectionDAG &DAG,
                                 unsigned ISDOpcode);
 static SDValue LowerSTUASTATEIP(SDValue Op, SelectionDAG &DAG,
                                 unsigned ISDOpcode);
-static SDValue LowerVMULASQACCLDIPLegacy(SDValue Op, SelectionDAG &DAG,
-                                         unsigned ISDOpcode);
 static SDValue lowerVmulasQaccCompute(SDValue Op, SelectionDAG &DAG,
                                       const RISCVSubtarget &Subtarget,
                                       unsigned ISD21, unsigned ISD22);
@@ -4419,38 +4421,6 @@ SDValue lowerESPVectorShuffle(SDValue Op, SelectionDAG &DAG,
   return SDValue();
 }
 
-static SDValue LowerVMULASQACCLDIPLegacy(SDValue Op, SelectionDAG &DAG,
-                                         unsigned ISDOpcode) {
-  SDLoc DL(Op);
-  SDValue Chain = Op.getOperand(0);
-  SDValue V0In = Op.getOperand(2);
-  SDValue V1In = Op.getOperand(3);
-  SDValue V2In = Op.getOperand(4);
-  SDValue V3In = Op.getOperand(5);
-  SDValue QX = Op.getOperand(6);
-  SDValue QY = Op.getOperand(7);
-  SDValue Ptr = Op.getOperand(8);
-  SDValue Offset = Op.getOperand(9);
-
-  EVT PtrVT = Ptr.getValueType();
-  EVT MemVT = MVT::v16i8;
-  SmallVector<EVT, 7> VTList = {MVT::v16i8, PtrVT,      MVT::v16i8, MVT::v16i8,
-                                MVT::v16i8, MVT::v16i8, MVT::Other};
-  SDVTList VTs = DAG.getVTList(VTList);
-  SDValue Ops[] = {Chain, V0In, V1In, V2In, V3In, QX, QY, Ptr, Offset};
-  auto *MemIntr = cast<MemIntrinsicSDNode>(Op.getNode());
-  MachineMemOperand *MMO = MemIntr->getMemOperand();
-  SDValue Node = DAG.getMemIntrinsicNode(ISDOpcode, DL, VTs, Ops, MemVT, MMO);
-  SDValue Qu = Node.getValue(0);
-  SDValue PtrOut = Node.getValue(1);
-  SDValue V0 = Node.getValue(2);
-  SDValue V1 = Node.getValue(3);
-  SDValue V2 = Node.getValue(4);
-  SDValue V3 = Node.getValue(5);
-  Chain = Node.getValue(6);
-  return DAG.getMergeValues({PtrOut, Qu, V0, V1, V2, V3, Chain}, DL);
-}
-
 static SDValue lowerVmulasQaccCompute(SDValue Op, SelectionDAG &DAG,
                                       const RISCVSubtarget &Subtarget,
                                       unsigned ISD21, unsigned ISD22) {
@@ -5078,6 +5048,917 @@ static SDValue lowerVsmulasQaccCompute(SDValue Op, SelectionDAG &DAG,
                               DL);
   }
   return SDValue();
+}
+
+/// QR / sub-QR tile integer vectors (no RVV generic isel): memory is
+/// scalarized as 32-bit lanes on RV32.
+bool isESPVI32ChunkTileVectorType(MVT VT) {
+  switch (VT.SimpleTy) {
+  case MVT::v16i8:
+  case MVT::v8i16:
+  case MVT::v4i32:
+  case MVT::v8i32:
+  case MVT::v16i32:
+  case MVT::v8i8:
+  case MVT::v4i16:
+  case MVT::v2i32:
+  case MVT::v32i8:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool needESPVI32ChunkMemLowering(const RISCVSubtarget &Subtarget) {
+  return Subtarget.hasVendorXespv2p2() || Subtarget.hasESPVTargetLowering();
+}
+
+/// ESPV 128-bit vector mem intrinsics require 16-byte alignment. Unaligned
+/// v4i32/v8i16/v16i8 accesses must use scalar i32 lane loads/stores instead.
+bool preferESPVScalarChunkMemOps(SelectionDAG &DAG, EVT MemVT,
+                                 unsigned AddrSpace, Align Alignment,
+                                 MachineMemOperand::Flags Flags) {
+  const RISCVSubtarget &Subtarget = DAG.getSubtarget<RISCVSubtarget>();
+  if (!Subtarget.hasESPVTargetLowering())
+    return false;
+  const RISCVTargetLowering *TLI = Subtarget.getTargetLowering();
+  return !TLI->allowsMemoryAccessForAlignment(*DAG.getContext(),
+                                              DAG.getDataLayout(), MemVT,
+                                              AddrSpace, Alignment, Flags);
+}
+
+/// ESPV without RVV: a misaligned QR tile copy (a tile load feeding a tile
+/// store) must not materialize a QR value at all. Scalarized lanes are rebuilt
+/// into a QR register through an aligned stack slot, so the copy still emits
+/// esp.vld/esp.vst around the scalar lanes even though neither user pointer is
+/// 16-byte aligned. Rewrite the pair into i32 chunk load/store pairs before
+/// legalization, which is what the non-ESPV lowering already produces.
+/// Copies with alignment below 4 bytes are intentionally left to the generic
+/// lowering: the i32 chunks used here require 4-byte alignment.
+SDValue combineESPVUnalignedTileCopy(StoreSDNode *Store, SelectionDAG &DAG,
+                                     const RISCVSubtarget &Subtarget) {
+  if (!Subtarget.hasESPVTargetLowering() || Subtarget.hasVInstructions())
+    return SDValue();
+  if (!ISD::isNormalStore(Store) || !Store->isSimple())
+    return SDValue();
+
+  EVT MemVT = Store->getMemoryVT();
+  if (!MemVT.isSimple() || !isESPVI32ChunkTileVectorType(MemVT.getSimpleVT()))
+    return SDValue();
+  unsigned TotalBits = MemVT.getFixedSizeInBits();
+  if (TotalBits % 32 != 0)
+    return SDValue();
+
+  auto *Load = dyn_cast<LoadSDNode>(Store->getValue());
+  if (!Load || !ISD::isNormalLoad(Load) || !Load->isSimple() ||
+      Load->getMemoryVT() != MemVT)
+    return SDValue();
+  // Both results must be single-use so that no QR value survives the rewrite.
+  if (!Load->hasNUsesOfValue(1, 0) || !Load->hasNUsesOfValue(1, 1) ||
+      Store->getChain() != SDValue(Load, 1))
+    return SDValue();
+
+  Align LoadAlign = Load->getBaseAlign();
+  Align StoreAlign = Store->getBaseAlign();
+  auto LoadFlags = Load->getMemOperand()->getFlags();
+  auto StoreFlags = Store->getMemOperand()->getFlags();
+  // Aligned copies keep the native 128-bit ESPV memory ops.
+  if (!preferESPVScalarChunkMemOps(DAG, MemVT, Load->getAddressSpace(),
+                                   LoadAlign, LoadFlags) &&
+      !preferESPVScalarChunkMemOps(DAG, MemVT, Store->getAddressSpace(),
+                                   StoreAlign, StoreFlags))
+    return SDValue();
+  // i32 chunks need 4-byte alignment on both sides; smaller alignments are
+  // intentionally deferred to the generic lowering.
+  if (LoadAlign < Align(4) || StoreAlign < Align(4))
+    return SDValue();
+
+  SDLoc DL(Store);
+  SDValue SrcPtr = Load->getBasePtr();
+  SDValue DstPtr = Store->getBasePtr();
+  unsigned NumChunks = TotalBits / 32;
+
+  // Keep every load ahead of every store: source and destination may overlap.
+  SDValue Chain = Load->getChain();
+  SmallVector<SDValue, 8> Vals;
+  SmallVector<SDValue, 8> LoadChains;
+  Vals.reserve(NumChunks);
+  LoadChains.reserve(NumChunks);
+  for (unsigned I = 0; I < NumChunks; ++I) {
+    SDValue Ptr =
+        DAG.getMemBasePlusOffset(SrcPtr, TypeSize::getFixed(I * 4), DL);
+    SDValue Ld = DAG.getLoad(
+        MVT::i32, DL, Chain, Ptr, Load->getPointerInfo().getWithOffset(I * 4),
+        commonAlignment(LoadAlign, 4), LoadFlags, Load->getAAInfo());
+    Vals.push_back(Ld.getValue(0));
+    LoadChains.push_back(Ld.getValue(1));
+  }
+  Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, LoadChains);
+  for (unsigned I = 0; I < NumChunks; ++I) {
+    SDValue Ptr =
+        DAG.getMemBasePlusOffset(DstPtr, TypeSize::getFixed(I * 4), DL);
+    Chain = DAG.getStore(
+        Chain, DL, Vals[I], Ptr, Store->getPointerInfo().getWithOffset(I * 4),
+        commonAlignment(StoreAlign, 4), StoreFlags, Store->getAAInfo());
+  }
+  return Chain;
+}
+/// Recursively pair ISD::CONCAT_VECTORS so wide ESPV tiles only use valid MVTs
+/// (never v12i32, etc.).
+static SDValue concatESPVQRVectorBlocks(SelectionDAG &DAG, const SDLoc &DL,
+                                        MVT EltVT, ArrayRef<SDValue> Parts) {
+  if (Parts.size() == 1)
+    return Parts[0];
+  assert((Parts.size() % 2) == 0 && "Expected an even number of sub-vectors");
+  SmallVector<SDValue, 8> Paired;
+  Paired.reserve(Parts.size() / 2);
+  for (unsigned I = 0; I < Parts.size(); I += 2) {
+    assert(Parts[I].getSimpleValueType() == Parts[I + 1].getSimpleValueType());
+    unsigned NPer = Parts[I].getSimpleValueType().getVectorNumElements();
+    MVT PairVT = MVT::getVectorVT(EltVT, NPer * 2);
+    Paired.push_back(
+        DAG.getNode(ISD::CONCAT_VECTORS, DL, PairVT, Parts[I], Parts[I + 1]));
+  }
+  return concatESPVQRVectorBlocks(DAG, DL, EltVT, Paired);
+}
+
+/// Materialize a tile MVT from in-register lane values without BUILD_VECTOR.
+/// BUILD_VECTOR on ESPV QR/tile MVTs is Expanded via the stack and can loop
+/// with chunk vector loads.
+SDValue spillLaneValuesToTileQRVector(SelectionDAG &DAG, const SDLoc &DL,
+                                      MVT VecMVT, ArrayRef<SDValue> LaneVals,
+                                      SDValue Chain) {
+  assert(VecMVT.getVectorNumElements() == LaneVals.size());
+  MachineFunction &MF = DAG.getMachineFunction();
+  SDValue SpillPtr = DAG.CreateStackTemporary(VecMVT);
+  int FI = cast<FrameIndexSDNode>(SpillPtr.getNode())->getIndex();
+  MachinePointerInfo PtrInfo = MachinePointerInfo::getFixedStack(MF, FI);
+  MVT EltVT = VecMVT.getVectorElementType();
+  unsigned EltBytes = EltVT.getStoreSize().getFixedValue();
+  Align StackAlign = DAG.getEVTAlign(VecMVT);
+
+  for (unsigned I = 0, E = LaneVals.size(); I < E; ++I) {
+    SDValue Addr = DAG.getMemBasePlusOffset(
+        SpillPtr, TypeSize::getFixed(I * EltBytes), DL);
+    Chain = DAG.getStore(Chain, DL, LaneVals[I], Addr,
+                         PtrInfo.getWithOffset(I * EltBytes),
+                         commonAlignment(StackAlign, EltBytes));
+  }
+  SDValue Ld = DAG.getLoad(VecMVT, DL, Chain, SpillPtr, PtrInfo, StackAlign);
+  return DAG.getMergeValues({Ld.getValue(0), Ld.getValue(1)}, DL);
+}
+
+/// Plain (non-extending) loads of ESPV QR/tile vectors: use ESPV vector loads
+/// (matching lowerESPVI32ChunkVectorStore). Wider-than-128b tiles use a
+/// post-increment ESP_VLD_128_IP_M sequence and paired CONCAT_VECTORS.  Using
+/// scalar i32 lanes + BUILD_VECTOR for these MVTs re-enters Expand/stack
+/// legalization and can loop.
+SDValue lowerESPVI32ChunkVectorLoad(LoadSDNode *Load, SelectionDAG &DAG,
+                                    const RISCVSubtarget &Subtarget) {
+  if (!RISCV::needESPVI32ChunkMemLowering(Subtarget))
+    return SDValue();
+  MVT VT = Load->getSimpleValueType(0);
+  if (!RISCV::isESPVI32ChunkTileVectorType(VT))
+    return SDValue();
+  if (Load->getExtensionType() != ISD::NON_EXTLOAD)
+    return SDValue();
+
+  SDLoc DL(Load);
+  unsigned TotalBits = VT.getFixedSizeInBits();
+  SDValue Chain = Load->getChain();
+  SDValue Ptr = Load->getBasePtr();
+  EVT PtrVT = Ptr.getValueType();
+  MachineMemOperand *MMO = Load->getMemOperand();
+  Align MemAlign = Load->getAlign();
+  bool ScalarMem = RISCV::preferESPVScalarChunkMemOps(
+      DAG, Load->getMemoryVT(), Load->getAddressSpace(), MemAlign,
+      MMO->getFlags());
+
+  if (!ScalarMem && TotalBits == 128) {
+    SDVTList VTs = DAG.getVTList(MVT::v16i8, PtrVT, MVT::Other);
+    SDValue Imm0 = DAG.getConstant(0, DL, MVT::i32);
+    SDValue Ops[] = {Chain, Ptr, Imm0};
+    SDValue Node = DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_128_IP_M, DL, VTs,
+                                           Ops, MVT::v16i8, MMO);
+    SDValue Vec8 = Node.getValue(0);
+    Chain = Node.getValue(2);
+    SDValue Result = DAG.getNode(ISD::BITCAST, DL, VT, Vec8);
+    return DAG.getMergeValues({Result, Chain}, DL);
+  }
+
+  if (!ScalarMem && TotalBits == 64) {
+    SDVTList VTs = DAG.getVTList(MVT::v8i8, PtrVT, MVT::Other);
+    SDValue Imm0 = DAG.getConstant(0, DL, MVT::i32);
+    SDValue Ops[] = {Chain, Ptr, Imm0};
+    SDValue Node = DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_L_64_IP_M, DL, VTs,
+                                           Ops, MVT::v8i8, MMO);
+    SDValue Vec8 = Node.getValue(0);
+    Chain = Node.getValue(2);
+    SDValue Result = DAG.getNode(ISD::BITCAST, DL, VT, Vec8);
+    return DAG.getMergeValues({Result, Chain}, DL);
+  }
+
+  // Pairwise CONCAT requires a power-of-two block count; otherwise fall back.
+  if (!ScalarMem && TotalBits > 128 && (TotalBits % 128) == 0 &&
+      isPowerOf2_32(TotalBits / 128)) {
+    unsigned NumBlocks = TotalBits / 128;
+    SDVTList VTs = DAG.getVTList(MVT::v16i8, PtrVT, MVT::Other);
+    SDValue Imm16 = DAG.getConstant(16, DL, MVT::i32);
+    SDValue PtrCur = Ptr;
+    SDValue ChainCur = Chain;
+    SmallVector<SDValue, 8> BlockVals;
+    BlockVals.reserve(NumBlocks);
+    for (unsigned Rem = NumBlocks; Rem != 0; --Rem) {
+      SDValue Ops[] = {ChainCur, PtrCur, Imm16};
+      SDValue N = DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_128_IP_M, DL, VTs,
+                                          Ops, MVT::v16i8, MMO);
+      BlockVals.push_back(N.getValue(0));
+      PtrCur = N.getValue(1);
+      ChainCur = N.getValue(2);
+    }
+    MVT BlockVecVT = MVT::getVectorVT(VT.getVectorElementType(),
+                                      VT.getVectorNumElements() / NumBlocks);
+    SmallVector<SDValue, 8> Parts;
+    for (SDValue Bv : BlockVals)
+      Parts.push_back(DAG.getNode(ISD::BITCAST, DL, BlockVecVT, Bv));
+    SDValue Res =
+        concatESPVQRVectorBlocks(DAG, DL, VT.getVectorElementType(), Parts);
+    assert(Res.getSimpleValueType() == VT && "Wide tile load concat mismatch");
+    return DAG.getMergeValues({Res, ChainCur}, DL);
+  }
+
+  // Fallback: i32 lane loads + BUILD_VECTOR (unexpected tile bit-width).
+  assert(TotalBits % 32 == 0 && "ESPV chunk types are 32-bit aligned");
+  unsigned NumChunks = TotalBits / 32;
+  auto MMOFlags = MMO->getFlags();
+  AAMDNodes AAInfo = Load->getAAInfo();
+
+  MVT VecI32VT = MVT::getVectorVT(MVT::i32, NumChunks);
+  SmallVector<SDValue, 16> Elts;
+  Elts.reserve(NumChunks);
+  for (unsigned I = 0; I < NumChunks; ++I) {
+    SDValue EltPtr =
+        DAG.getMemBasePlusOffset(Ptr, TypeSize::getFixed(I * 4), DL);
+    SDValue Ld =
+        DAG.getLoad(MVT::i32, DL, Chain, EltPtr,
+                    Load->getPointerInfo().getWithOffset(I * 4),
+                    commonAlignment(MemAlign, I * 4), MMOFlags, AAInfo);
+    Chain = Ld.getValue(1);
+    Elts.push_back(Ld.getValue(0));
+  }
+  // Elts are i32 memory chunks; spill only when chunk count matches i32 lanes
+  // (e.g. unaligned v4i32). v8i8/v8i16 tiles need bitcast from v2i32/v4i32.
+  if (VT.getVectorElementType() == MVT::i32 &&
+      NumChunks == VT.getVectorNumElements())
+    return spillLaneValuesToTileQRVector(DAG, DL, VT, Elts, Chain);
+  SDValue VecI32 = DAG.getBuildVector(VecI32VT, DL, Elts);
+  SDValue Result = DAG.getNode(ISD::BITCAST, DL, VT, VecI32);
+  return DAG.getMergeValues({Result, Chain}, DL);
+}
+
+/// Plain (non-truncating) stores of ESPV QR/tile vectors: use ESPV vector
+/// stores. Wider-than-128b tiles use a post-increment ESP_VST_128_IP_M
+/// sequence.
+SDValue lowerESPVI32ChunkVectorStore(StoreSDNode *Store, SelectionDAG &DAG,
+                                     const RISCVSubtarget &Subtarget) {
+  if (!RISCV::needESPVI32ChunkMemLowering(Subtarget))
+    return SDValue();
+  if (Store->isTruncatingStore())
+    return SDValue();
+
+  SDValue StoredVal = Store->getValue();
+  MVT VT = StoredVal.getSimpleValueType();
+  if (!RISCV::isESPVI32ChunkTileVectorType(VT))
+    return SDValue();
+
+  SDLoc DL(Store);
+  unsigned TotalBits = VT.getFixedSizeInBits();
+  SDValue Chain = Store->getChain();
+  SDValue Ptr = Store->getBasePtr();
+  EVT PtrVT = Ptr.getValueType();
+  MachineMemOperand *MMO = Store->getMemOperand();
+  Align MemAlign = Store->getAlign();
+  bool ScalarMem = RISCV::preferESPVScalarChunkMemOps(
+      DAG, Store->getMemoryVT(), Store->getAddressSpace(), MemAlign,
+      MMO->getFlags());
+
+  auto isConstIntegerBuildVector = [](SDValue V) -> bool {
+    while (V.getOpcode() == ISD::BITCAST)
+      V = V.getOperand(0);
+    auto *BV = dyn_cast<BuildVectorSDNode>(V.getNode());
+    if (!BV)
+      return false;
+    for (unsigned I = 0, E = BV->getNumOperands(); I != E; ++I) {
+      if (!isa<ConstantSDNode>(BV->getOperand(I).getNode()))
+        return false;
+    }
+    return true;
+  };
+
+  SDValue Imm0 = DAG.getConstant(0, DL, MVT::i32);
+  if (!ScalarMem && TotalBits == 128) {
+    if (!isConstIntegerBuildVector(StoredVal)) {
+      EVT MemVT = MVT::v16i8;
+      SDValue Vec = DAG.getNode(ISD::BITCAST, DL, MemVT, StoredVal);
+      SDVTList VTs = DAG.getVTList(PtrVT, MVT::Other);
+      SDValue Ops[] = {Chain, Vec, Ptr, Imm0};
+      SDValue Node = DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_128_IP_M, DL,
+                                             VTs, Ops, MemVT, MMO);
+      return Node.getValue(1);
+    }
+  }
+
+  if (!ScalarMem && TotalBits == 64) {
+    if (!isConstIntegerBuildVector(StoredVal)) {
+      EVT MemVT = MVT::v8i8;
+      SDValue Vec = DAG.getNode(ISD::BITCAST, DL, MemVT, StoredVal);
+      SDVTList VTs = DAG.getVTList(PtrVT, MVT::Other);
+      SDValue Ops[] = {Chain, Vec, Ptr, Imm0};
+      SDValue Node = DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_L_64_IP_M, DL,
+                                             VTs, Ops, MemVT, MMO);
+      return Node.getValue(1);
+    }
+  }
+
+  // Wider tile vectors: 128-bit QR stores in 16-byte steps so store-merge
+  // combine does not recreate the wide store and re-enter custom lowering.
+  if (!ScalarMem && TotalBits % 128 == 0) {
+    unsigned NumBlocks = TotalBits / 128;
+    MVT VecBytesVT = MVT::getVectorVT(MVT::i8, TotalBits / 8);
+    SDValue VecBytes = DAG.getNode(ISD::BITCAST, DL, VecBytesVT, StoredVal);
+    SDVTList VTs = DAG.getVTList(PtrVT, MVT::Other);
+    SDValue PtrCur = Ptr;
+    SDValue ChainCur = Chain;
+    SDValue Imm16 = DAG.getConstant(16, DL, MVT::i32);
+    for (unsigned B = 0; B < NumBlocks; ++B) {
+      SDValue Idx = DAG.getConstant(B * 16, DL, MVT::i32);
+      SDValue Block =
+          DAG.getNode(ISD::EXTRACT_SUBVECTOR, DL, MVT::v16i8, VecBytes, Idx);
+      SDValue Ops[] = {ChainCur, Block, PtrCur, Imm16};
+      SDValue Node = DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_128_IP_M, DL,
+                                             VTs, Ops, MVT::v16i8, MMO);
+      PtrCur = Node.getValue(0);
+      ChainCur = Node.getValue(1);
+    }
+    return ChainCur;
+  }
+
+  // Fallback: scalarize into i32 chunk stores for unhandled widths.
+  assert(TotalBits % 32 == 0 && "ESPV chunk types are 32-bit aligned");
+  unsigned NumChunks = TotalBits / 32;
+  auto MMOFlags = MMO->getFlags();
+  AAMDNodes AAInfo = Store->getAAInfo();
+
+  SmallVector<SDValue, 4> Chunks;
+  Chunks.reserve(NumChunks);
+  if (TotalBits == 64) {
+    // Avoid EXTRACT_VECTOR_ELT (Expand) and illegal i64 BITCAST on RV32:
+    // spill StoredVal to an 8-byte aligned stack slot via ESP_VST_L_64_IP_M
+    // directly, then reload two legal i32 words for the scalar stores.
+    MachineFunction &MF = DAG.getMachineFunction();
+    SDValue SpillPtr =
+        DAG.CreateStackTemporary(TypeSize::getFixed(8), Align(8));
+    int FI = cast<FrameIndexSDNode>(SpillPtr.getNode())->getIndex();
+    MachinePointerInfo SpillInfo = MachinePointerInfo::getFixedStack(MF, FI);
+    MachineMemOperand *SpillMMO = MF.getMachineMemOperand(
+        SpillInfo, MachineMemOperand::MOStore, 8, Align(8));
+    SDValue Vec = DAG.getNode(ISD::BITCAST, DL, MVT::v8i8, StoredVal);
+    SDVTList VTs = DAG.getVTList(PtrVT, MVT::Other);
+    SDValue Ops[] = {Chain, Vec, SpillPtr, Imm0};
+    SDValue SpillSt = DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_L_64_IP_M, DL,
+                                              VTs, Ops, MVT::v8i8, SpillMMO);
+    Chain = SpillSt.getValue(1);
+    for (unsigned I = 0; I < 2; ++I) {
+      SDValue Addr =
+          DAG.getMemBasePlusOffset(SpillPtr, TypeSize::getFixed(I * 4), DL);
+      SDValue Ld =
+          DAG.getLoad(MVT::i32, DL, Chain, Addr, SpillInfo.getWithOffset(I * 4),
+                      commonAlignment(Align(8), I * 4));
+      Chain = Ld.getValue(1);
+      Chunks.push_back(Ld.getValue(0));
+    }
+  } else {
+    MVT VecI32VT = MVT::getVectorVT(MVT::i32, NumChunks);
+    SDValue VecI32 = DAG.getNode(ISD::BITCAST, DL, VecI32VT, StoredVal);
+    for (unsigned I = 0; I < NumChunks; ++I)
+      Chunks.push_back(DAG.getExtractVectorElt(DL, MVT::i32, VecI32, I));
+  }
+  for (unsigned I = 0; I < NumChunks; ++I) {
+    SDValue EltPtr =
+        DAG.getMemBasePlusOffset(Ptr, TypeSize::getFixed(I * 4), DL);
+    Chain = DAG.getStore(Chain, DL, Chunks[I], EltPtr,
+                         Store->getPointerInfo().getWithOffset(I * 4),
+                         commonAlignment(MemAlign, I * 4), MMOFlags, AAInfo);
+  }
+  return Chain;
+}
+
+/// ESPV vector memory opcodes address the internal space only. A non-zero
+/// address space (e.g. p1 external RAM) must never claim these accesses as
+/// legal, or legalization forms an esp.vld/vst against a foreign pointer.
+bool espvVectorMemBlockedByAddrSpace(unsigned AddrSpace, unsigned *Fast) {
+  if (AddrSpace != 0) {
+    if (Fast)
+      *Fast = 0;
+    return true;
+  }
+  return false;
+}
+
+/// ESPV 64/128-bit and wider tile vector loads/stores require natural
+/// alignment (8B/16B) regardless of hardware CFG[1:0]; never form
+/// overlapping misaligned vector memops.
+bool espvVectorMemRequiresNaturalAlignment(bool HasESPVTargetLowering, EVT VT,
+                                           unsigned *Fast) {
+  if (HasESPVTargetLowering && VT.isFixedLengthVector() &&
+      VT.getFixedSizeInBits() >= 64) {
+    if (Fast)
+      *Fast = 0;
+    return true;
+  }
+  return false;
+}
+
+static cl::opt<bool>
+    EnableESPVISelMemOp("riscv-espv-isel-memop", cl::Hidden, cl::init(true),
+                        cl::desc("Enable ESPV ISel memop lowering hooks"));
+
+static cl::opt<bool> EnableESPVChainedMemOp(
+    "riscv-espv-chained-memop", cl::Hidden, cl::init(true),
+    cl::desc("Enable ESPV chained post-increment PIE memcpy/memmove lowering"));
+
+static bool isESPVMemOpEnabled(bool IsMemmove) {
+  if (!EnableESPVISelMemOp)
+    return false;
+  if (IsMemmove)
+    return EnableEsp32P4MemOpt || EnableRISCVESP32P4Memmove;
+  return EnableEsp32P4MemOpt || EnableRISCVEsp32P4MemIntrin;
+}
+
+static unsigned countESPVTailOps(uint64_t Tail) {
+  return static_cast<unsigned>((Tail / 4) + ((Tail & 2) ? 1 : 0) + (Tail & 1));
+}
+
+// Non-OptSize aligned PIE memcpy inlines up to this many stores (256B for
+// 16B aligned, 128B for 8B aligned); OptSize and memmove keep the target
+// store limit. Admission receives Limit from
+// getMaxStoresPerMemcpy(shouldOptForSize()) and emission recomputes the same
+// value, so making the budget a pure function of Limit (these constants
+// mirror the MaxStoresPerMemcpy defaults in RISCVProcessors.td: non-OptSize
+// 8, OptSize 4) keeps the two gates from drifting apart.
+constexpr unsigned ESPVDefaultMaxStoresPerMemcpy = 8;
+constexpr unsigned ESPVMaxChainedStores = 16;
+
+static unsigned getESPVChainedMemOpBudget(bool IsMemmove, unsigned Limit) {
+  if (IsMemmove || Limit == ~0U)
+    return Limit;
+  return Limit >= ESPVDefaultMaxStoresPerMemcpy
+             ? std::max(Limit, ESPVMaxChainedStores)
+             : Limit;
+}
+
+// Block/remainder/tail decomposition shared by admission
+// (canEmitESPVChainedMemOp) and emission (emitESPVChainedMemOp) so the two
+// paths cannot drift apart.
+struct ESPVChainedMemOpPlan {
+  uint64_t NumBlocks16 = 0;
+  uint64_t Rem16 = 0;
+  bool HasBlock8 = false;
+  uint64_t ScalarTail = 0;
+  bool Dst16 = false;
+  bool Src16 = false;
+  uint64_t NumStores = 0;
+};
+
+static ESPVChainedMemOpPlan
+computeESPVChainedMemOpPlan(uint64_t Size, Align DstAlign, Align SrcAlign) {
+  ESPVChainedMemOpPlan Plan;
+  Plan.Dst16 = DstAlign >= Align(16);
+  Plan.Src16 = SrcAlign >= Align(16);
+  Plan.NumBlocks16 = Size / 16;
+  Plan.Rem16 = Size % 16;
+  Plan.HasBlock8 = Plan.Rem16 >= 8;
+  Plan.ScalarTail = Plan.Rem16 % 8;
+  Plan.NumStores = Plan.NumBlocks16 * (Plan.Dst16 ? 1 : 2) +
+                   (Plan.HasBlock8 ? 1 : 0) + countESPVTailOps(Plan.ScalarTail);
+  return Plan;
+}
+
+static bool canEmitESPVChainedMemOp(bool IsMemmove, uint64_t Size,
+                                    Align DstAlign, Align SrcAlign,
+                                    unsigned MaxStores) {
+  if (Size < 16 || DstAlign < Align(8) || SrcAlign < Align(8))
+    return false;
+  ESPVChainedMemOpPlan Plan =
+      computeESPVChainedMemOpPlan(Size, DstAlign, SrcAlign);
+  if (Plan.NumStores > MaxStores)
+    return false;
+  // Memmove loads all blocks before any store; cap at 4 Q registers to prevent
+  // stack spills.
+  if (IsMemmove && Plan.NumBlocks16 + (Plan.HasBlock8 ? 1 : 0) > 4)
+    return false;
+  return true;
+}
+
+EVT getESPVOptimalMemOpType(LLVMContext &, const MemOp &Op,
+                            const AttributeList &FuncAttributes) {
+  if (!EnableESPVISelMemOp || Op.isVolatile() || !Op.isMemcpyOrMemmove())
+    return MVT::Other;
+
+  if (!isESPVMemOpEnabled(Op.isMemmove()) ||
+      !isEligibleForESPVMemOpt(FuncAttributes))
+    return MVT::Other;
+
+  if (!Op.isFixedDstAlign())
+    return MVT::Other;
+
+  Align CommonAlign = std::min(Op.getDstAlign(), Op.getSrcAlign());
+  if (Op.size() >= 16 && CommonAlign >= Align(16))
+    return MVT::v16i8;
+  if (Op.size() >= 8 && CommonAlign >= Align(8))
+    return MVT::v8i8;
+
+  return MVT::Other;
+}
+
+bool findESPVOptimalMemOpLowering(
+    const TargetLowering &TLI, LLVMContext &Context, std::vector<EVT> &MemOps,
+    unsigned Limit, const MemOp &Op, unsigned DstAS, unsigned SrcAS,
+    const AttributeList &FuncAttributes, EVT *LargestVT) {
+  // TargetLowering::getOptimalMemOpType does not receive DstAS/SrcAS on MemOp.
+  // Adding NoImplicitFloat to FuncAttributes signals getESPVOptimalMemOpType to
+  // decline PIE vector ops for non-zero address spaces without changing the
+  // generic TargetLowering hook signature.
+  if (EnableESPVISelMemOp &&
+      (DstAS != 0 || (Op.isMemcpyOrMemmove() && SrcAS != 0))) {
+    AttributeList GuardedAttrs =
+        FuncAttributes.addFnAttribute(Context, Attribute::NoImplicitFloat);
+    return TLI.TargetLowering::findOptimalMemOpLowering(
+        Context, MemOps, Limit, Op, DstAS, SrcAS, GuardedAttrs, LargestVT);
+  }
+  if (EnableESPVISelMemOp &&
+      shouldUseESPVTargetMemOp(Op, Limit, FuncAttributes))
+    return false;
+  if (!TLI.TargetLowering::findOptimalMemOpLowering(
+          Context, MemOps, Limit, Op, DstAS, SrcAS, FuncAttributes, LargestVT))
+    return false;
+  // Inline memmove issues all loads before any stores. Cap PIE vector memmove
+  // plans at 4 ops so 128-bit memmove (<= 64B) stays within 4 of q0..q7 without
+  // spilling, without regressing scalar non-PIE memmoves.
+  if (EnableESPVISelMemOp && Op.isMemmove() && MemOps.size() > 4 &&
+      llvm::any_of(MemOps, [](EVT VT) { return VT.isVector(); })) {
+    // A PIE plan over the cap falls back to a scalar plan when one fits
+    // the caller's limit, instead of forcing a libcall.
+    MemOps.clear();
+    AttributeList ScalarAttrs =
+        FuncAttributes.addFnAttribute(Context, Attribute::NoImplicitFloat);
+    return TLI.TargetLowering::findOptimalMemOpLowering(
+        Context, MemOps, Limit, Op, DstAS, SrcAS, ScalarAttrs, LargestVT);
+  }
+  return true;
+}
+
+bool shouldUseESPVTargetMemOp(const MemOp &Op, unsigned Limit,
+                              const AttributeList &FuncAttributes) {
+  if (!EnableESPVChainedMemOp)
+    return false;
+  if (Op.isVolatile() || Limit == ~0U || !Op.isFixedDstAlign() ||
+      !Op.isMemcpyOrMemmove())
+    return false;
+  bool IsMemmove = Op.isMemmove();
+  if (!isESPVMemOpEnabled(IsMemmove) ||
+      !isEligibleForESPVMemOpt(FuncAttributes))
+    return false;
+  unsigned Budget = getESPVChainedMemOpBudget(IsMemmove, Limit);
+  return canEmitESPVChainedMemOp(IsMemmove, Op.size(), Op.getDstAlign(),
+                                 Op.getSrcAlign(), Budget);
+}
+
+static SDValue emitESPVChainedMemOp(SelectionDAG &DAG, const SDLoc &DL,
+                                    SDValue Chain, SDValue Dst, SDValue Src,
+                                    SDValue Size, Align DstAlign,
+                                    Align SrcAlign, bool IsVolatile,
+                                    bool IsMemmove,
+                                    MachinePointerInfo DstPtrInfo,
+                                    MachinePointerInfo SrcPtrInfo) {
+  if (IsVolatile)
+    return SDValue();
+  // Admission (shouldUseESPVTargetMemOp) checks the flag, but emission is
+  // also reached as a second chance when generic expansion declines a large
+  // copy; honour -riscv-espv-chained-memop=false here too.
+  if (!EnableESPVChainedMemOp)
+    return SDValue();
+  if (DstPtrInfo.getAddrSpace() != 0 || SrcPtrInfo.getAddrSpace() != 0)
+    return SDValue();
+
+  MachineFunction &MF = DAG.getMachineFunction();
+  if (!isESPVMemOpEnabled(IsMemmove) ||
+      !isEligibleForESPVMemOpt(MF.getFunction().getAttributes()))
+    return SDValue();
+
+  const auto *ConstSize = dyn_cast<ConstantSDNode>(Size);
+  if (!ConstSize)
+    return SDValue();
+  uint64_t NumBytes = ConstSize->getZExtValue();
+
+  // Mirror getMemcpyLoadsAndStores/getMemmoveLoadsAndStores source alignment
+  // inference, and apply the same inference to the destination, so admission
+  // matches shouldUseESPVTargetMemOp even when the caller passed a weaker
+  // alignment than the pointer provenance guarantees (e.g. a frame object).
+  SrcAlign = std::max(SrcAlign, DAG.InferPtrAlign(Src).valueOrOne());
+  DstAlign = std::max(DstAlign, DAG.InferPtrAlign(Dst).valueOrOne());
+
+  const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+  bool OptSize = DAG.shouldOptForSize();
+  unsigned RawMaxStores = IsMemmove ? TLI.getMaxStoresPerMemmove(OptSize)
+                                    : TLI.getMaxStoresPerMemcpy(OptSize);
+  unsigned MaxStores = getESPVChainedMemOpBudget(IsMemmove, RawMaxStores);
+  if (!canEmitESPVChainedMemOp(IsMemmove, NumBytes, DstAlign, SrcAlign,
+                               MaxStores))
+    return SDValue();
+
+  if (Src.isUndef())
+    return Chain;
+
+  ESPVChainedMemOpPlan Plan =
+      computeESPVChainedMemOpPlan(NumBytes, DstAlign, SrcAlign);
+  bool Src16 = Plan.Src16;
+  bool Dst16 = Plan.Dst16;
+  uint64_t NumBlocks16 = Plan.NumBlocks16;
+  uint64_t Rem16 = Plan.Rem16;
+  bool HasBlock8 = Plan.HasBlock8;
+  uint64_t ScalarTail = Plan.ScalarTail;
+  EVT PtrVT = Dst.getValueType();
+  SDVTList Load128VTs = DAG.getVTList(MVT::v16i8, PtrVT, MVT::Other);
+  SDVTList Load64VTs = DAG.getVTList(MVT::v8i8, PtrVT, MVT::Other);
+  SDVTList StoreVTs = DAG.getVTList(PtrVT, MVT::Other);
+  SDValue Step16 = DAG.getTargetConstant(16, DL, MVT::i32);
+  SDValue Step8 = DAG.getTargetConstant(8, DL, MVT::i32);
+  SDValue Step0 = DAG.getTargetConstant(0, DL, MVT::i32);
+
+  SmallVector<std::pair<uint64_t, MVT>, 4> TailPieces;
+  uint64_t TailRem = ScalarTail;
+  uint64_t TailOff = 0;
+  while (TailRem > 0) {
+    MVT PieceVT;
+    uint64_t PieceSize;
+    if (TailRem >= 4) {
+      PieceVT = MVT::i32;
+      PieceSize = 4;
+    } else if (TailRem >= 2) {
+      PieceVT = MVT::i16;
+      PieceSize = 2;
+    } else {
+      PieceVT = MVT::i8;
+      PieceSize = 1;
+    }
+    TailPieces.push_back({TailOff, PieceVT});
+    TailOff += PieceSize;
+    TailRem -= PieceSize;
+  }
+
+  SDValue SrcPtr = Src;
+  SDValue DstPtr = Dst;
+  SDValue CurChain = Chain;
+  LLVMContext &Ctx = *DAG.getContext();
+
+  // Emit 16-byte post-increment loads/stores in batches of at most 4 Q
+  // registers. For memmove, NumBlocks16 + HasBlock8 <= 4 so all loads
+  // (including any 8B and scalar tail) complete before any store executes,
+  // preserving overlap semantics.
+  constexpr uint64_t MaxBatchBlocks = 4;
+  SmallVector<SDValue, 4> Vecs128;
+  SmallVector<std::pair<SDValue, SDValue>, 4> Vecs64;
+  SDValue Vec8;
+  SmallVector<SDValue, 4> TailVals;
+  for (uint64_t BaseBlock = 0; BaseBlock < NumBlocks16;
+       BaseBlock += MaxBatchBlocks) {
+    uint64_t BatchCount = std::min(MaxBatchBlocks, NumBlocks16 - BaseBlock);
+    Vecs128.clear();
+    Vecs64.clear();
+    for (uint64_t i = 0; i < BatchCount; ++i) {
+      uint64_t BlockIdx = BaseBlock + i;
+      uint64_t Offset = BlockIdx * 16;
+      bool IsLast16 = (BlockIdx + 1 == NumBlocks16);
+      bool HasMore = !IsLast16 || Rem16 > 0;
+      if (Src16) {
+        SDValue Step = HasMore ? Step16 : Step0;
+        MachineMemOperand *LoadMMO = MF.getMachineMemOperand(
+            SrcPtrInfo.getWithOffset(Offset), MachineMemOperand::MOLoad, 16,
+            commonAlignment(SrcAlign, Offset));
+        SDValue Ops[] = {CurChain, SrcPtr, Step};
+        SDValue Ld =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_128_IP_M, DL, Load128VTs,
+                                    Ops, MVT::v16i8, LoadMMO);
+        SDValue V128 = Ld.getValue(0);
+        if (Dst16) {
+          Vecs128.push_back(V128);
+        } else {
+          SDValue L64 = DAG.getNode(ISD::EXTRACT_SUBVECTOR, DL, MVT::v8i8, V128,
+                                    DAG.getConstant(0, DL, MVT::i32));
+          SDValue H64 = DAG.getNode(ISD::EXTRACT_SUBVECTOR, DL, MVT::v8i8, V128,
+                                    DAG.getConstant(8, DL, MVT::i32));
+          Vecs64.push_back({L64, H64});
+        }
+        SrcPtr = Ld.getValue(1);
+        CurChain = Ld.getValue(2);
+      } else {
+        MachineMemOperand *LoadMMOL = MF.getMachineMemOperand(
+            SrcPtrInfo.getWithOffset(Offset), MachineMemOperand::MOLoad, 8,
+            commonAlignment(SrcAlign, Offset));
+        SDValue OpsL[] = {CurChain, SrcPtr, Step8};
+        SDValue LdL =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_L_64_IP_M, DL, Load64VTs,
+                                    OpsL, MVT::v8i8, LoadMMOL);
+        SrcPtr = LdL.getValue(1);
+        CurChain = LdL.getValue(2);
+        SDValue StepH = HasMore ? Step8 : Step0;
+        MachineMemOperand *LoadMMOH = MF.getMachineMemOperand(
+            SrcPtrInfo.getWithOffset(Offset + 8), MachineMemOperand::MOLoad, 8,
+            commonAlignment(SrcAlign, Offset + 8));
+        SDValue OpsH[] = {CurChain, SrcPtr, StepH};
+        SDValue LdH =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_H_64_IP_M, DL, Load64VTs,
+                                    OpsH, MVT::v8i8, LoadMMOH);
+        if (Dst16) {
+          SDValue V128 = DAG.getNode(ISD::CONCAT_VECTORS, DL, MVT::v16i8,
+                                     LdL.getValue(0), LdH.getValue(0));
+          Vecs128.push_back(V128);
+        } else {
+          Vecs64.push_back({LdL.getValue(0), LdH.getValue(0)});
+        }
+        SrcPtr = LdH.getValue(1);
+        CurChain = LdH.getValue(2);
+      }
+    }
+
+    if (IsMemmove && Rem16 > 0) {
+      assert(BaseBlock + BatchCount == NumBlocks16 &&
+             "memmove must fit in a single 4-block batch");
+      if (HasBlock8) {
+        uint64_t Off8 = NumBlocks16 * 16;
+        SDValue Step = (ScalarTail > 0) ? Step8 : Step0;
+        MachineMemOperand *LoadMMO = MF.getMachineMemOperand(
+            SrcPtrInfo.getWithOffset(Off8), MachineMemOperand::MOLoad, 8,
+            commonAlignment(SrcAlign, Off8));
+        SDValue Ops[] = {CurChain, SrcPtr, Step};
+        SDValue Ld =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_L_64_IP_M, DL, Load64VTs,
+                                    Ops, MVT::v8i8, LoadMMO);
+        Vec8 = Ld.getValue(0);
+        SrcPtr = Ld.getValue(1);
+        CurChain = Ld.getValue(2);
+      }
+      if (ScalarTail > 0) {
+        uint64_t TailBaseOff = NumBlocks16 * 16 + (HasBlock8 ? 8 : 0);
+        for (auto [RelOff, PieceVT] : TailPieces) {
+          uint64_t AbsOff = TailBaseOff + RelOff;
+          EVT NVT = TLI.getTypeToTransformTo(Ctx, PieceVT);
+          SDValue Addr =
+              DAG.getObjectPtrOffset(DL, SrcPtr, TypeSize::getFixed(RelOff));
+          SDValue Ld = DAG.getExtLoad(ISD::EXTLOAD, DL, NVT, CurChain, Addr,
+                                      SrcPtrInfo.getWithOffset(AbsOff), PieceVT,
+                                      commonAlignment(SrcAlign, AbsOff));
+          TailVals.push_back(Ld);
+          CurChain = Ld.getValue(1);
+        }
+      }
+    }
+
+    for (uint64_t i = 0; i < BatchCount; ++i) {
+      uint64_t BlockIdx = BaseBlock + i;
+      uint64_t Offset = BlockIdx * 16;
+      bool IsLast16 = (BlockIdx + 1 == NumBlocks16);
+      bool HasMore = !IsLast16 || Rem16 > 0;
+      if (Dst16) {
+        SDValue Step = HasMore ? Step16 : Step0;
+        MachineMemOperand *StoreMMO = MF.getMachineMemOperand(
+            DstPtrInfo.getWithOffset(Offset), MachineMemOperand::MOStore, 16,
+            commonAlignment(DstAlign, Offset));
+        SDValue Ops[] = {CurChain, Vecs128[i], DstPtr, Step};
+        SDValue St =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_128_IP_M, DL, StoreVTs,
+                                    Ops, MVT::v16i8, StoreMMO);
+        DstPtr = St.getValue(0);
+        CurChain = St.getValue(1);
+      } else {
+        MachineMemOperand *StoreMMOL = MF.getMachineMemOperand(
+            DstPtrInfo.getWithOffset(Offset), MachineMemOperand::MOStore, 8,
+            commonAlignment(DstAlign, Offset));
+        SDValue OpsL[] = {CurChain, Vecs64[i].first, DstPtr, Step8};
+        SDValue StL =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_L_64_IP_M, DL, StoreVTs,
+                                    OpsL, MVT::v8i8, StoreMMOL);
+        DstPtr = StL.getValue(0);
+        CurChain = StL.getValue(1);
+        SDValue StepH = HasMore ? Step8 : Step0;
+        MachineMemOperand *StoreMMOH = MF.getMachineMemOperand(
+            DstPtrInfo.getWithOffset(Offset + 8), MachineMemOperand::MOStore, 8,
+            commonAlignment(DstAlign, Offset + 8));
+        SDValue OpsH[] = {CurChain, Vecs64[i].second, DstPtr, StepH};
+        SDValue StH =
+            DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_H_64_IP_M, DL, StoreVTs,
+                                    OpsH, MVT::v8i8, StoreMMOH);
+        DstPtr = StH.getValue(0);
+        CurChain = StH.getValue(1);
+      }
+    }
+  }
+
+  if (HasBlock8) {
+    uint64_t Off8 = NumBlocks16 * 16;
+    SDValue Step = (ScalarTail > 0) ? Step8 : Step0;
+    if (!IsMemmove) {
+      MachineMemOperand *LoadMMO = MF.getMachineMemOperand(
+          SrcPtrInfo.getWithOffset(Off8), MachineMemOperand::MOLoad, 8,
+          commonAlignment(SrcAlign, Off8));
+      SDValue Ops[] = {CurChain, SrcPtr, Step};
+      SDValue Ld = DAG.getMemIntrinsicNode(RISCVISD::ESP_VLD_L_64_IP_M, DL,
+                                           Load64VTs, Ops, MVT::v8i8, LoadMMO);
+      Vec8 = Ld.getValue(0);
+      SrcPtr = Ld.getValue(1);
+      CurChain = Ld.getValue(2);
+    }
+    MachineMemOperand *StoreMMO = MF.getMachineMemOperand(
+        DstPtrInfo.getWithOffset(Off8), MachineMemOperand::MOStore, 8,
+        commonAlignment(DstAlign, Off8));
+    SDValue Ops[] = {CurChain, Vec8, DstPtr, Step};
+    SDValue St = DAG.getMemIntrinsicNode(RISCVISD::ESP_VST_L_64_IP_M, DL,
+                                         StoreVTs, Ops, MVT::v8i8, StoreMMO);
+    DstPtr = St.getValue(0);
+    CurChain = St.getValue(1);
+  }
+  if (ScalarTail > 0) {
+    uint64_t TailBaseOff = NumBlocks16 * 16 + (HasBlock8 ? 8 : 0);
+    for (size_t i = 0; i < TailPieces.size(); ++i) {
+      auto [RelOff, PieceVT] = TailPieces[i];
+      uint64_t AbsOff = TailBaseOff + RelOff;
+      SDValue Val;
+      if (IsMemmove) {
+        Val = TailVals[i];
+      } else {
+        EVT NVT = TLI.getTypeToTransformTo(Ctx, PieceVT);
+        SDValue SrcAddr =
+            DAG.getObjectPtrOffset(DL, SrcPtr, TypeSize::getFixed(RelOff));
+        SDValue Ld = DAG.getExtLoad(ISD::EXTLOAD, DL, NVT, CurChain, SrcAddr,
+                                    SrcPtrInfo.getWithOffset(AbsOff), PieceVT,
+                                    commonAlignment(SrcAlign, AbsOff));
+        Val = Ld;
+        CurChain = Ld.getValue(1);
+      }
+      SDValue DstAddr =
+          DAG.getObjectPtrOffset(DL, DstPtr, TypeSize::getFixed(RelOff));
+      CurChain = DAG.getTruncStore(CurChain, DL, Val, DstAddr,
+                                   DstPtrInfo.getWithOffset(AbsOff), PieceVT,
+                                   commonAlignment(DstAlign, AbsOff));
+    }
+  }
+
+  return CurChain;
+}
+
+SDValue emitESPVTargetCodeForMemcpy(SelectionDAG &DAG, const SDLoc &DL,
+                                    SDValue Chain, SDValue Dst, SDValue Src,
+                                    SDValue Size, Align DstAlign,
+                                    Align SrcAlign, bool IsVolatile, bool,
+                                    MachinePointerInfo DstPtrInfo,
+                                    MachinePointerInfo SrcPtrInfo) {
+  return emitESPVChainedMemOp(DAG, DL, Chain, Dst, Src, Size, DstAlign,
+                              SrcAlign, IsVolatile, /*IsMemmove=*/false,
+                              DstPtrInfo, SrcPtrInfo);
+}
+
+SDValue emitESPVTargetCodeForMemmove(SelectionDAG &DAG, const SDLoc &DL,
+                                     SDValue Chain, SDValue Dst, SDValue Src,
+                                     SDValue Size, Align DstAlign,
+                                     Align SrcAlign, bool IsVolatile,
+                                     MachinePointerInfo DstPtrInfo,
+                                     MachinePointerInfo SrcPtrInfo) {
+  return emitESPVChainedMemOp(DAG, DL, Chain, Dst, Src, Size, DstAlign,
+                              SrcAlign, IsVolatile, /*IsMemmove=*/true,
+                              DstPtrInfo, SrcPtrInfo);
+}
+
+bool canESPVMergeStoresTo(unsigned AS, EVT MemVT, const MachineFunction &MF) {
+  if (!MemVT.isVector())
+    return true;
+  // DAGCombiner can merge two 128-bit ESPV loads/stores into one v32i8
+  // (256-bit) memory op. There is no single native 256-bit load/store; v32i8 is
+  // lowered via Custom LOAD/STORE. Blocking wide merge keeps 128-bit ops and
+  // avoids legalization/assert issues on store-of-load chains.
+  if (MemVT.getSizeInBits() > 128)
+    return false;
+  if (!EnableESPVISelMemOp)
+    return true;
+  // Gate implicit 64/128-bit PIE vector store-merging behind the memopt opt-in
+  // and RTOS/sanitizer/address-space safety contract so DAGCombiner cannot
+  // synthesize PIE q-register ops when memopt is off or under noimplicitfloat.
+  if (!EnableEsp32P4MemOpt && !EnableRISCVEsp32P4MemIntrin &&
+      !EnableRISCVESP32P4Memmove)
+    return false;
+  if (AS != 0 || !isEligibleForESPVMemOpt(MF.getFunction()))
+    return false;
+  return true;
 }
 } // namespace RISCV
 } // namespace llvm

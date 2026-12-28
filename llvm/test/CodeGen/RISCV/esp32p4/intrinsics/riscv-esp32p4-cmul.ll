@@ -280,26 +280,26 @@ declare { <8 x i16>, ptr } @llvm.riscv.esp.cmul.u16.st.incp.m(<8 x i16>, <8 x i1
 define dso_local void @test_cmul_s16_st_incp(ptr noundef %src1, ptr noundef %src2, ptr noundef %src3, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_cmul_s16_st_incp:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    mv a4, a0
-; ASM-NEXT:    esp.vld.128.ip q0, a4, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    mv a1, a0
 ; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
 ; ASM-NEXT:    li a1, 0
 ; ASM-NEXT:    esp.movx.w.sar a1
-; ASM-NEXT:    esp.cmul.s16.ld.incp q2, a0, q3, q0, q1, 3
+; ASM-NEXT:    esp.cmul.s16.ld.incp q2, a0, q3, q1, q0, 3
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
-; ASM-NEXT:    esp.cmul.s16.st.incp q2, a3, q3, q0, q1, 3
+; ASM-NEXT:    esp.cmul.s16.st.incp q2, a3, q3, q1, q0, 3
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_cmul_s16_st_incp:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    mv a4, a0
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a4, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    mv a1, a0
 ; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
 ; ASM2P2-NEXT:    li a1, 0
 ; ASM2P2-NEXT:    esp.movx.w.sar a1
-; ASM2P2-NEXT:    esp.cmul.s16.ld.incp q2, a0, q3, q0, q1, 3
+; ASM2P2-NEXT:    esp.cmul.s16.ld.incp q2, a0, q3, q1, q0, 3
 ; ASM2P2-NEXT:    esp.vld.128.ip q2, a2, 16
-; ASM2P2-NEXT:    esp.cmul.s16.st.incp q2, a3, q3, q0, q1, 3
+; ASM2P2-NEXT:    esp.cmul.s16.st.incp q2, a3, q3, q1, q0, 3
 ; ASM2P2-NEXT:    ret
 ; MIR2P2-LABEL: name: test_cmul_s16_st_incp
 ; MIR2P2: bb.0.entry:
@@ -396,26 +396,26 @@ declare { <16 x i8>, ptr } @llvm.riscv.esp.cmul.u8.st.incp.m(<16 x i8>, <16 x i8
 define dso_local void @test_cmul_s8_st_incp(ptr noundef %src1, ptr noundef %src2, ptr noundef %src3, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_cmul_s8_st_incp:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    mv a4, a0
-; ASM-NEXT:    esp.vld.128.ip q0, a4, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    mv a1, a0
 ; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
 ; ASM-NEXT:    li a1, 0
 ; ASM-NEXT:    esp.movx.w.sar a1
-; ASM-NEXT:    esp.cmul.s8.ld.incp q2, a0, q3, q0, q1, 3
+; ASM-NEXT:    esp.cmul.s8.ld.incp q2, a0, q3, q1, q0, 3
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
-; ASM-NEXT:    esp.cmul.s8.st.incp q2, a3, q3, q0, q1, 3
+; ASM-NEXT:    esp.cmul.s8.st.incp q2, a3, q3, q1, q0, 3
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_cmul_s8_st_incp:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    mv a4, a0
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a4, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    mv a1, a0
 ; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
 ; ASM2P2-NEXT:    li a1, 0
 ; ASM2P2-NEXT:    esp.movx.w.sar a1
-; ASM2P2-NEXT:    esp.cmul.s8.ld.incp q2, a0, q3, q0, q1, 3
+; ASM2P2-NEXT:    esp.cmul.s8.ld.incp q2, a0, q3, q1, q0, 3
 ; ASM2P2-NEXT:    esp.vld.128.ip q2, a2, 16
-; ASM2P2-NEXT:    esp.cmul.s8.st.incp q2, a3, q3, q0, q1, 3
+; ASM2P2-NEXT:    esp.cmul.s8.st.incp q2, a3, q3, q1, q0, 3
 ; ASM2P2-NEXT:    ret
 ; MIR2P2-LABEL: name: test_cmul_s8_st_incp
 ; MIR2P2: bb.0.entry:
@@ -510,23 +510,23 @@ declare <8 x i16> @llvm.riscv.esp.cmul.s16(<8 x i16>, <8 x i16>, <8 x i16>, i32 
 define dso_local void @test_cmul_s16_rmw(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #0 {
 ; ASM-LABEL: test_cmul_s16_rmw:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM-NEXT:    li a0, 0
 ; ASM-NEXT:    esp.movx.w.sar a0
-; ASM-NEXT:    esp.cmul.s16 q2, q0, q1, 0
-; ASM-NEXT:    esp.cmul.s16 q2, q0, q1, 1
+; ASM-NEXT:    esp.cmul.s16 q2, q1, q0, 0
+; ASM-NEXT:    esp.cmul.s16 q2, q1, q0, 1
 ; ASM-NEXT:    esp.vst.128.ip q2, a2, 16
 ; ASM-NEXT:    ret
 ;
 ; ASM2P2-LABEL: test_cmul_s16_rmw:
 ; ASM2P2:       # %bb.0: # %entry
-; ASM2P2-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM2P2-NEXT:    esp.vld.128.ip q1, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM2P2-NEXT:    esp.vld.128.ip q1, a0, 16
 ; ASM2P2-NEXT:    li a0, 0
 ; ASM2P2-NEXT:    esp.movx.w.sar a0
-; ASM2P2-NEXT:    esp.cmul.s16 q2, q0, q1, 0
-; ASM2P2-NEXT:    esp.cmul.s16 q2, q0, q1, 1
+; ASM2P2-NEXT:    esp.cmul.s16 q2, q1, q0, 0
+; ASM2P2-NEXT:    esp.cmul.s16 q2, q1, q0, 1
 ; ASM2P2-NEXT:    esp.vst.128.ip q2, a2, 16
 ; ASM2P2-NEXT:    ret
 ; MIR2P2-LABEL: name: test_cmul_s16_rmw

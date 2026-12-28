@@ -8,9 +8,9 @@
 define dso_local void @test_fft_r2bf_s16_m(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst1, ptr noundef %dst2) local_unnamed_addr #0 {
 ; ASM-LABEL: test_fft_r2bf_s16_m:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.fft.r2bf.s16 q0, q1, q0, q1, 0
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.fft.r2bf.s16 q0, q1, q1, q0, 0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    esp.vst.128.ip q1, a3, 16
 ; ASM-NEXT:    ret
@@ -57,10 +57,10 @@ define dso_local void @test_fft_ams_s16_ld_incp_m(ptr noundef %src, ptr noundef 
 ; ASM-LABEL: test_fft_ams_s16_ld_incp_m:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    mv a2, a0
+; ASM-NEXT:    addi a3, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q0, a2, 16
-; ASM-NEXT:    addi a2, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a2, 16
 ; ASM-NEXT:    addi a2, a0, 32
+; ASM-NEXT:    esp.vld.128.ip q1, a3, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    li a2, 0
 ; ASM-NEXT:    esp.movx.w.sar a2
@@ -94,10 +94,10 @@ define dso_local void @test_fft_ams_s16_ld_r32_decp_m(ptr noundef %src, ptr noun
 ; ASM-LABEL: test_fft_ams_s16_ld_r32_decp_m:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    mv a2, a0
+; ASM-NEXT:    addi a3, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q0, a2, 16
-; ASM-NEXT:    addi a2, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a2, 16
 ; ASM-NEXT:    addi a2, a0, 32
+; ASM-NEXT:    esp.vld.128.ip q1, a3, 16
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 16
 ; ASM-NEXT:    li a2, 0
 ; ASM-NEXT:    esp.movx.w.sar a2
@@ -170,9 +170,9 @@ define dso_local void @test_fft_cmul_s16_ld_xp_m(ptr noundef %src, ptr noundef %
 ; ASM-LABEL: test_fft_cmul_s16_ld_xp_m:
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    mv a3, a0
+; ASM-NEXT:    addi a4, a0, 16
 ; ASM-NEXT:    esp.vld.128.ip q0, a3, 16
-; ASM-NEXT:    addi a3, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a3, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a4, 16
 ; ASM-NEXT:    li a3, 0
 ; ASM-NEXT:    esp.movx.w.sar a3
 ; ASM-NEXT:    esp.fft.cmul.s16.ld.xp q1, a0, a1, q0, q1, q0, 0
@@ -198,12 +198,12 @@ declare { <8 x i16>, <16 x i8>, ptr } @llvm.riscv.esp.fft.cmul.s16.ld.xp(<8 x i1
 define dso_local void @test_fft_cmul_s16_st_xp_m(ptr noundef readonly captures(none) %0, ptr noundef readonly captures(none) %1, ptr noundef readonly captures(none) %2, ptr noundef %dst, ptr noundef %rs2) local_unnamed_addr #0 {
 ; ASM-LABEL: test_fft_cmul_s16_st_xp_m:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 0
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 0
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 0
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 0
 ; ASM-NEXT:    esp.vld.128.ip q2, a2, 0
 ; ASM-NEXT:    li a0, 0
 ; ASM-NEXT:    esp.movx.w.sar a0
-; ASM-NEXT:    esp.fft.cmul.s16.st.xp q1, q0, q2, a3, a4, 0, 0, 0
+; ASM-NEXT:    esp.fft.cmul.s16.st.xp q0, q1, q2, a3, a4, 0, 0, 0
 ; ASM-NEXT:    ret
 entry:
   %Qx = load <8 x i16>, ptr %0, align 16, !tbaa !36
@@ -233,9 +233,9 @@ declare ptr @llvm.riscv.esp.fft.vst.r32.decp.m(<16 x i8>, ptr, i32) #2
 define dso_local void @test_fft_pipeline_complete_m(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst1, ptr noundef %dst2) local_unnamed_addr #0 {
 ; ASM-LABEL: test_fft_pipeline_complete_m:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.vld.128.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.fft.r2bf.s16 q0, q1, q0, q1, 0
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.vld.128.ip q1, a0, 16
+; ASM-NEXT:    esp.fft.r2bf.s16 q0, q1, q1, q0, 0
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    esp.vst.128.ip q1, a3, 16
 ; ASM-NEXT:    ret

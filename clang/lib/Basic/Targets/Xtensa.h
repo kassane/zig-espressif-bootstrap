@@ -37,7 +37,6 @@ protected:
   bool HasFP = false;
   bool HasWindowed = false;
   bool HasBoolean = false;
-  bool HasHIFI3 = false;
   bool HasDensity = false;
   bool HasLoop = false;
   bool HasSEXT = false;
@@ -139,7 +138,7 @@ public:
     return llvm::Xtensa::parseCPUKind(Name) != llvm::Xtensa::CK_INVALID;
   }
 
-  bool setCPU(const std::string &Name) override {
+  bool setCPU(StringRef Name) override {
     CPU = Name;
     return isValidCPUName(Name);
   }

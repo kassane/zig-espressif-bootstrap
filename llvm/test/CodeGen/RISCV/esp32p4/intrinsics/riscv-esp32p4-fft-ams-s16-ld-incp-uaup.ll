@@ -8,9 +8,9 @@ define dso_local void @test_fft_ams_s16_ld_incp_uaup(ptr noundef %src, ptr nound
 ; ASM:       # %bb.0: # %entry
 ; ASM-NEXT:    li a2, 0
 ; ASM-NEXT:    mv a3, a0
+; ASM-NEXT:    mv a4, a0
 ; ASM-NEXT:    esp.ld.ua.state.ip a3, 16
-; ASM-NEXT:    mv a3, a0
-; ASM-NEXT:    esp.vld.128.ip q0, a3, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a4, 16
 ; ASM-NEXT:    esp.movx.w.sar a2
 ; ASM-NEXT:    esp.movx.w.sar.bytes a2
 ; ASM-NEXT:    esp.fft.ams.s16.ld.incp.uaup q0, a0, q1, q2, q0, q0, q0, 0

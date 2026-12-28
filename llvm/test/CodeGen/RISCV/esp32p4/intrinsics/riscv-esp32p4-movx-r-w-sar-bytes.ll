@@ -48,9 +48,9 @@ entry:
 define dso_local void @test_src_q_with_sar_bytes(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst) local_unnamed_addr #3 {
 ; ASM-LABEL: test_src_q_with_sar_bytes:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.ld.128.usar.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.src.q q0, q1, q0
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.ld.128.usar.ip q1, a0, 16
+; ASM-NEXT:    esp.src.q q0, q0, q1
 ; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
 ; ASM-NEXT:    ret
 entry:
@@ -92,11 +92,11 @@ entry:
 define dso_local void @test_src_q_ld_xp_with_sar_bytes(ptr noundef %src1, ptr noundef %src2, ptr noundef %src3, ptr noundef %dst_qw, ptr noundef %dst_qu, i32 noundef %incr) local_unnamed_addr #3 {
 ; ASM-LABEL: test_src_q_ld_xp_with_sar_bytes:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.ld.128.usar.xp q0, a0, a5
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.src.q.ld.xp q0, a2, a5, q1, q0
-; ASM-NEXT:    esp.vst.128.ip q1, a3, 16
-; ASM-NEXT:    esp.vst.128.ip q0, a4, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.ld.128.usar.xp q1, a0, a5
+; ASM-NEXT:    esp.src.q.ld.xp q1, a2, a5, q0, q1
+; ASM-NEXT:    esp.vst.128.ip q0, a3, 16
+; ASM-NEXT:    esp.vst.128.ip q1, a4, 16
 ; ASM-NEXT:    ret
 entry:
   %v1 = tail call { <16 x i8>, ptr, i32 } @llvm.riscv.esp.ld.128.usar.xp(ptr %src1, i32 %incr)
@@ -115,11 +115,11 @@ entry:
 define dso_local void @test_src_q_qup_with_sar_bytes(ptr noundef %src1, ptr noundef %src2, ptr noundef %dst_qz, ptr noundef %dst_qw) local_unnamed_addr #3 {
 ; ASM-LABEL: test_src_q_qup_with_sar_bytes:
 ; ASM:       # %bb.0: # %entry
-; ASM-NEXT:    esp.ld.128.usar.ip q0, a0, 16
-; ASM-NEXT:    esp.vld.128.ip q1, a1, 16
-; ASM-NEXT:    esp.src.q.qup q0, q1, q0
-; ASM-NEXT:    esp.vst.128.ip q0, a2, 16
-; ASM-NEXT:    esp.vst.128.ip q1, a3, 16
+; ASM-NEXT:    esp.vld.128.ip q0, a1, 16
+; ASM-NEXT:    esp.ld.128.usar.ip q1, a0, 16
+; ASM-NEXT:    esp.src.q.qup q1, q0, q1
+; ASM-NEXT:    esp.vst.128.ip q1, a2, 16
+; ASM-NEXT:    esp.vst.128.ip q0, a3, 16
 ; ASM-NEXT:    ret
 entry:
   %v1 = tail call { <16 x i8>, ptr, i32 } @llvm.riscv.esp.ld.128.usar.ip(ptr %src1, i32 16)

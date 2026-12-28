@@ -67,43 +67,9 @@ bool Xtensa::isValidAddrOffsetForOpcode(unsigned Opcode, int64_t Offset) {
     break;
   case Xtensa::LEA_ADD:
     return (Offset >= -128 && Offset <= 127);
-  case Xtensa::AE_L64_I:
-  case Xtensa::AE_S64_I:
-  case Xtensa::AE_S32X2_I:
-  case Xtensa::AE_L32X2_I:
-  case Xtensa::AE_S16X4_I:
-  case Xtensa::AE_L16X4_I:
-  case Xtensa::AE_LALIGN64_I:
-  case Xtensa::AE_SALIGN64_I:
-    return (Offset >= -64 && Offset <= 56);
-  case Xtensa::AE_S64_IP:
-  case Xtensa::AE_L64_IP:
-  case Xtensa::AE_S32X2_IP:
-  case Xtensa::AE_L32X2_IP:
-  case Xtensa::AE_S16X4_IP:
-  case Xtensa::AE_L16X4_IP:
-    return (Offset >= 0 && Offset <= 56);
-  case Xtensa::AE_L16X2M_I:
-  case Xtensa::AE_L16X2M_IU:
-  case Xtensa::AE_L32F24_I:
-  case Xtensa::AE_L32F24_IP:
-  case Xtensa::AE_L32M_I:
-  case Xtensa::AE_L32M_IU:
-  case Xtensa::AE_L32_I:
-  case Xtensa::AE_L32_IP:
-  case Xtensa::AE_S16X2M_I:
-  case Xtensa::AE_S16X2M_IU:
-  case Xtensa::AE_S24RA64S_I:
-  case Xtensa::AE_S24RA64S_IP:
-  case Xtensa::AE_S32F24_L_I:
-  case Xtensa::AE_S32F24_L_IP:
-  case Xtensa::AE_S32M_I:
-  case Xtensa::AE_S32M_IU:
-  case Xtensa::AE_S32RA64S_I:
-  case Xtensa::AE_S32RA64S_IP:
-  case Xtensa::AE_S32_L_I:
-  case Xtensa::AE_S32_L_IP:
-    return (Offset >= -32 && Offset <= 28);
+  case Xtensa::LD_QR:
+  case Xtensa::ST_QR:
+    return (Offset >= -128 && Offset <= 112 && ((Offset & 0xf) == 0));
   default:
     // assume that MI is 32-bit load/store operation
     Scale = 4;
@@ -340,7 +306,7 @@ MCRegister Xtensa::getUserRegister(unsigned Code, const MCRegisterInfo &MRI, con
 static MCAsmInfo *createXtensaMCAsmInfo(const MCRegisterInfo &MRI,
                                         const Triple &TT,
                                         const MCTargetOptions &Options) {
-  MCAsmInfo *MAI = new XtensaMCAsmInfo(TT);
+  MCAsmInfo *MAI = new XtensaMCAsmInfo(TT, Options);
   MCCFIInstruction Inst = MCCFIInstruction::cfiDefCfa(
       nullptr, MRI.getDwarfRegNum(Xtensa::SP, true), 0);
   MAI->addInitialFrameState(Inst);
@@ -363,7 +329,7 @@ static MCInstPrinter *createXtensaMCInstPrinter(const Triple &TT,
 
 static MCRegisterInfo *createXtensaMCRegisterInfo(const Triple &TT) {
   MCRegisterInfo *X = new MCRegisterInfo();
-  InitXtensaMCRegisterInfo(X, Xtensa::SP);
+  InitXtensaMCRegisterInfo(X, Xtensa::A0);
   return X;
 }
 
@@ -428,5 +394,5 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeXtensaTargetMC() {
 
   // Register the null target streamer.
   TargetRegistry::RegisterNullTargetStreamer(getTheXtensaTarget(),
-                                              createXtensaNullTargetStreamer);
+                                             createXtensaNullTargetStreamer);
 }

@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_TARGET_XTENSA_XTENSAASMPRINTER_H
 #define LLVM_LIB_TARGET_XTENSA_XTENSAASMPRINTER_H
 
+#include "XtensaConstantPoolValue.h"
 #include "XtensaTargetMachine.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
@@ -36,7 +37,8 @@ public:
 
   explicit XtensaAsmPrinter(TargetMachine &TM,
                             std::unique_ptr<MCStreamer> Streamer)
-      : AsmPrinter(TM, std::move(Streamer), ID), STI(TM.getMCSubtargetInfo()) {}
+      : AsmPrinter(TM, std::move(Streamer), ID), STI(&TM.getMCSubtargetInfo()) {
+  }
 
   StringRef getPassName() const override { return "Xtensa Assembly Printer"; }
   void emitInstruction(const MachineInstr *MI) override;
@@ -68,6 +70,8 @@ public:
 
   // Return an MCOperand for MO.  Return an empty operand if MO is implicit.
   MCOperand lowerOperand(const MachineOperand &MO, unsigned Offset = 0) const;
+
+  MCSymbol *getMCSymbol(XtensaConstantPoolValue *XCPV) const;
 };
 } // end namespace llvm
 
